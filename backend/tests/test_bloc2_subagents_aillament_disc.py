@@ -13,15 +13,15 @@ from httpx import ASGITransport, AsyncClient
 from app.core.config import settings
 from app.main import app
 from app.models.models import Empresa, Usuari
+from app.services.copilot.handlers.auditoria_marge import SubagentAuditoriaMarge
+from app.services.copilot.handlers.client_telegram import SubagentClientTelegram
+from app.services.copilot.handlers.flota import SubagentFlotaDespatx
+from app.services.copilot.handlers.general_rag import SubagentGeneralRag
+from app.services.copilot.handlers.logistica import SubagentLogisticaEstoc
+from app.services.copilot.handlers.ocr_vision import SubagentOcrVision
+from app.services.copilot.handlers.peritatge import SubagentPeritatgeCamp
+from app.services.copilot.handlers.planificacio import SubagentPlanificacioEquip
 from app.services.sovereign_storage import SovereignStorageGateway
-from app.services.subagents.subagent_auditoria_marge import SubagentAuditoriaMarge
-from app.services.subagents.subagent_client_telegram import SubagentClientTelegram
-from app.services.subagents.subagent_flota_despatx import SubagentFlotaDespatx
-from app.services.subagents.subagent_general_rag import SubagentGeneralRag
-from app.services.subagents.subagent_logistica_estoc import SubagentLogisticaEstoc
-from app.services.subagents.subagent_ocr_vision import SubagentOcrVision
-from app.services.subagents.subagent_peritatge_camp import SubagentPeritatgeCamp
-from app.services.subagents.subagent_planificacio_equip import SubagentPlanificacioEquip
 
 
 def _token(usuari_id: uuid.UUID, empresa_id: uuid.UUID, rol: str, **extra: Any) -> str:
@@ -669,7 +669,7 @@ async def test_bloc2_503_zero_fallback_i_xat_amb_prompt_i_feedback_disc(
                 "art_live",
                 {"id": "art_live", "nom": "Vàlvula Motor 2 polzades", "referencia_inventari": "VLV-2P", "estoc_disponible": 42.0},
             )
-            from app.services.copilot_config_service import save_strict_copilot_config
+            from tests.wss_test_helpers import save_test_copilot_v4 as save_strict_copilot_config
 
             await save_strict_copilot_config(
                 db=admin_session,
@@ -769,7 +769,7 @@ async def test_bloc2_fallback_de_node_ia_local_a_tunel_disc_dur_i_prioritat_dock
         )
     )
     await admin_session.flush()
-    from app.services.copilot_config_service import save_strict_copilot_config
+    from tests.wss_test_helpers import save_test_copilot_v4 as save_strict_copilot_config
 
     await save_strict_copilot_config(
         db=admin_session,
@@ -777,6 +777,7 @@ async def test_bloc2_fallback_de_node_ia_local_a_tunel_disc_dur_i_prioritat_dock
         system_prompt="Copilot sobirà dedicat d'Empresa Tunel WSS SL.",
         rag_prompt="",
         subagent_prompts={},
+        disk_a=tmp_path / "disc_fbk",
     )
 
     tok = _token(boss_id, emp_id, "BOSS")

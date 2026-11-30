@@ -195,7 +195,7 @@ async def test_protocols_interns_i_system_prompt_disc_client(
     )
     assert resp_conf.status_code == 404, resp_conf.text
 
-    from app.services.copilot_config_service import save_strict_copilot_config
+    from tests.wss_test_helpers import save_test_copilot_v4 as save_strict_copilot_config
 
     await save_strict_copilot_config(
         db=admin_session,

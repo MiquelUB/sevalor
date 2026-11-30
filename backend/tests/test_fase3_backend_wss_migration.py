@@ -360,8 +360,8 @@ async def test_fase3_onboarding_wss_unic_i_bootstrap_automatic(tmp_path: Path) -
 
                 emp_json = disk_a / "11_configuracio_i_backups" / "identitat_camaleo" / "empresa.json"
                 boss_json = disk_a / "11_configuracio_i_backups" / "identitat_camaleo" / "boss.json"
-                profile_json = disk_a / "09_copilot_ia" / "prompt_sistema" / "copilot_profile.json"
-                await _wait_for(lambda: emp_json.exists() and boss_json.exists() and profile_json.exists(), timeout=8.0)
+                harness_md = disk_a / "09_copilot_ia" / "prompt_sistema" / "Copilot.md"
+                await _wait_for(lambda: emp_json.exists() and boss_json.exists() and harness_md.exists(), timeout=8.0)
 
                 # Totes les 38 carpetes creades a Disc A i mirall Disc B inicialitzat
                 for rel_dir in MAPA_CARPETES_CLIENT.values():
@@ -464,7 +464,7 @@ async def test_fase3_copilot_diagnostics_i_xat_via_wss(admin_session, tmp_path: 
     admin_session.add(boss)
     await admin_session.commit()
 
-    from app.services.copilot_config_service import save_strict_copilot_config
+    from tests.wss_test_helpers import save_test_copilot_v4 as save_strict_copilot_config
 
     await save_strict_copilot_config(
         db=admin_session,

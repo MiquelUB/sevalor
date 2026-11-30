@@ -17,9 +17,8 @@ from httpx import ASGITransport, AsyncClient
 from app.core.config import settings
 from app.main import app
 from app.models.models import Empresa, Usuari
-from app.services.sovereign_storage import SovereignStorageGateway
-from app.services.subagents import (
-    CopilotDispatcher,
+from app.services.copilot.engine import CopilotEngine
+from app.services.copilot.handlers import (
     SubagentAuditoriaMarge,
     SubagentClientTelegram,
     SubagentFlotaDespatx,
@@ -28,7 +27,12 @@ from app.services.subagents import (
     SubagentOcrVision,
     SubagentPeritatgeCamp,
 )
-from tests.wss_test_helpers import live_empresa_wss_context
+from app.services.copilot.templates import build_default_skills_bundle
+from app.services.sovereign_storage import SovereignStorageGateway
+from tests.wss_test_helpers import (
+    live_empresa_wss_context,
+    save_test_copilot_v4 as save_strict_copilot_config,
+)
 
 
 def generar_token(usuari_id: uuid.UUID, empresa_id: uuid.UUID, rol: str) -> str:
@@ -43,51 +47,56 @@ def generar_token(usuari_id: uuid.UUID, empresa_id: uuid.UUID, rol: str) -> str:
 
 @pytest.mark.asyncio
 async def test_subagents_dispatcher_intent_routing():
-    """Verifica que el dispatcher classifica la intenció cap al subagent especialitzat corresponent."""
-    dispatcher = CopilotDispatcher()
+    """Verifica que el motor v4 classifica la intenció cap al handler de domini corresponent."""
+    engine = CopilotEngine()
+    bundle = [fm for fm, _ in build_default_skills_bundle("SEVALOR")]
+
+    def _pick(q: str, rol: str):
+        allowed = [fm for fm in bundle if fm.is_allowed_for_role(rol)]
+        return engine._select_fallback_handler(q, rol, allowed)
 
     # 1. Logística / Estoc
-    sub_estoc = dispatcher.select_subagent("Quant de cable 6mm ens queda al magatzem?", "BOSS")
+    sub_estoc = _pick("Quant de cable 6mm ens queda al magatzem?", "BOSS")
     assert isinstance(sub_estoc, SubagentLogisticaEstoc)
     assert sub_estoc.id == "subagent_logistica_estoc"
 
     # 2. Flota / Desplaçaments
-    sub_flota = dispatcher.select_subagent(
+    sub_flota = _pick(
         "Quin vehicle o furgoneta està més a prop de l'obra a 41.38, 2.17?", "ENGINYER"
     )
     assert isinstance(sub_flota, SubagentFlotaDespatx)
     assert sub_flota.id == "subagent_flota_despatx"
 
     # 3. Peritatge / Garanties
-    sub_perit = dispatcher.select_subagent(
+    sub_perit = _pick(
         "Aquesta avaria de fuita en bomba està en garantia?", "ENGINYER"
     )
     assert isinstance(sub_perit, SubagentPeritatgeCamp)
     assert sub_perit.id == "subagent_peritatge_camp"
 
     # 4. OCR / Digitalització
-    sub_ocr = dispatcher.select_subagent(
+    sub_ocr = _pick(
         "Extreu les línies d'aquest albarà de proveïdor amb NIF B12345678", "SECRETARIA"
     )
     assert isinstance(sub_ocr, SubagentOcrVision)
     assert sub_ocr.id == "subagent_ocr_vision"
 
     # 5. Telegram Concierge
-    sub_tg = dispatcher.select_subagent(
+    sub_tg = _pick(
         "Envia un avís de notificació d'arribada tècnic per Telegram al client", "SECRETARIA"
     )
     assert isinstance(sub_tg, SubagentClientTelegram)
     assert sub_tg.id == "subagent_client_telegram"
 
     # 6. Auditoria Marge (BOSS)
-    sub_marge = dispatcher.select_subagent(
+    sub_marge = _pick(
         "Calcula els diners no facturats i la desviació de marge del mes", "BOSS"
     )
     assert isinstance(sub_marge, SubagentAuditoriaMarge)
     assert sub_marge.id == "subagent_auditoria_marge"
 
     # 7. General RAG
-    sub_gen = dispatcher.select_subagent(
+    sub_gen = _pick(
         "Com és el protocol general de seguretat laboral?", "ENGINYER"
     )
     assert isinstance(sub_gen, SubagentGeneralRag)
@@ -153,7 +162,7 @@ async def test_subagents_rbac_double_barrier(admin_session, tmp_path: Path):
     )
     await admin_session.flush()
 
-    from app.services.copilot_config_service import save_strict_copilot_config
+    # save_strict_copilot_config ja importat via wss_test_helpers.save_test_copilot_v4
 
     await save_strict_copilot_config(
         db=admin_session,
@@ -194,7 +203,7 @@ async def test_subagents_rbac_double_barrier(admin_session, tmp_path: Path):
             )
             assert res_boss_fin.status_code == 200
             data_boss = res_boss_fin.json()
-            assert data_boss["subagent_utilitzat"] == "subagent_auditoria_marge"
+            assert data_boss["subagent_utilitzat"] == "auditoria_marge"
             assert "resposta" in data_boss
 
 
@@ -235,7 +244,7 @@ async def test_subagent_logistica_and_flota_execution(admin_session, boss_token,
     )
     await admin_session.flush()
 
-    from app.services.copilot_config_service import save_strict_copilot_config
+    # save_strict_copilot_config ja importat via wss_test_helpers.save_test_copilot_v4
 
     await save_strict_copilot_config(
         db=admin_session,
@@ -295,7 +304,7 @@ async def test_subagent_logistica_and_flota_execution(admin_session, boss_token,
             )
             assert res_estoc.status_code == 200
             data_estoc = res_estoc.json()
-            assert data_estoc["subagent_utilitzat"] == "subagent_logistica_estoc"
+            assert data_estoc["subagent_utilitzat"] == "logistica_estoc"
             assert data_estoc["tool_utilitzada"] == "get_real_stock"
             assert "140" in data_estoc["resposta"]  # 150 física - 10 reservada = 140 disponible
 
@@ -307,6 +316,6 @@ async def test_subagent_logistica_and_flota_execution(admin_session, boss_token,
             )
             assert res_veh.status_code == 200
             data_veh = res_veh.json()
-            assert data_veh["subagent_utilitzat"] == "subagent_flota_despatx"
+            assert data_veh["subagent_utilitzat"] == "flota_despatx"
             assert data_veh["tool_utilitzada"] == "get_vehicle_info"
             assert "Renault" in data_veh["resposta"]

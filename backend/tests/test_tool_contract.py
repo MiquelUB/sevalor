@@ -14,7 +14,17 @@ from httpx import ASGITransport, AsyncClient
 
 from app.main import app
 from app.models.models import Empresa, Usuari
-from app.services.copilot_config_service import save_strict_copilot_config
+from app.services.copilot.engine import CopilotEngine, _es_salutacio_pura
+from app.services.copilot.handlers.client_telegram import SubagentClientTelegram
+from app.services.copilot.templates import build_default_skills_bundle
+from app.services.copilot.tools_registry import (
+    FORBIDDEN_LLM_ARG_NAMES,
+    TOOL_REGISTRY,
+    build_skill_router_json_schema,
+    get_specs_for_tool_names,
+    inline_strict_schema,
+    validate_tool_args,
+)
 from app.services.llm_utils import (
     conte_narracio_eina,
     escape_data_block,
@@ -23,16 +33,10 @@ from app.services.llm_utils import (
     xifres_inventades,
 )
 from app.services.sovereign_storage import SovereignStorageGateway
-from app.services.subagents.dispatcher import CopilotDispatcher
-from app.services.subagents.subagent_client_telegram import SubagentClientTelegram
-from app.services.subagents.tools_registry import (
-    FORBIDDEN_LLM_ARG_NAMES,
-    TOOL_REGISTRY,
-    build_router_json_schema,
-    inline_strict_schema,
-    validate_tool_args,
+from tests.wss_test_helpers import (
+    live_empresa_wss_context,
+    save_test_copilot_v4 as save_strict_copilot_config,
 )
-from tests.wss_test_helpers import live_empresa_wss_context
 
 
 def _has_forbidden_schema_keys(node: Any) -> bool:
@@ -49,8 +53,8 @@ def _has_forbidden_schema_keys(node: Any) -> bool:
 def test_tool_contract_matches_subagent_handler_and_security(tool_name: str) -> None:
     """Verifica paritat 100% entre el registre Pydantic, els handlers reals i les regles de seguretat."""
     spec = TOOL_REGISTRY[tool_name]
-    dispatcher = CopilotDispatcher()
-    subagent_map = {s.id: s for s in dispatcher.subagents}
+    engine = CopilotEngine()
+    subagent_map = {s.id: s for s in engine.handlers.all_handlers}
 
     assert spec.subagent_id in subagent_map, f"Subagent inexistent per {tool_name}: {spec.subagent_id}"
     subagent = subagent_map[spec.subagent_id]
@@ -81,51 +85,46 @@ def test_tool_contract_matches_subagent_handler_and_security(tool_name: str) -> 
 
 
 def test_router_schema_and_prompts_have_no_tool_leaks() -> None:
-    """Cap prompt de subagent pot esmentar noms d'eines en prosa i el router schema ha de ser pla."""
-    dispatcher = CopilotDispatcher()
+    """Cap cos de skill/handler pot filtrar noms d'eines en prosa i el router schema ha de ser pla."""
+    engine = CopilotEngine()
     all_tool_names = set(TOOL_REGISTRY.keys())
 
-    for sub in dispatcher.subagents:
+    for sub in engine.handlers.all_handlers:
         prompt_low = (sub.system_prompt or "").lower()
         for tname in all_tool_names:
             assert tname not in prompt_low, (
                 f"El system_prompt de '{sub.id}' conté el nom d'eina '{tname}' en prosa!"
             )
 
-    router_schema = build_router_json_schema(list(TOOL_REGISTRY.values())[:6])
+    router_schema = build_skill_router_json_schema(
+        skill_ids=["logistica_estoc", "flota_despatx"],
+        specs=list(TOOL_REGISTRY.values())[:6],
+    )
     assert not _has_forbidden_schema_keys(router_schema)
     assert router_schema["properties"]["calls"]["maxItems"] == 3
 
 
 def test_rbac_and_subagent_selection_without_general_rag_bloat() -> None:
-    """Verifica eliminació del +0.5 fix, selecció multi-subagent real i blindatge RBAC estricte."""
-    dispatcher = CopilotDispatcher()
+    """Verifica salutacions pures, encaminament declaratiu v4 i doble barrera RBAC financera."""
+    engine = CopilotEngine()
+    bundle = [fm for fm, _ in build_default_skills_bundle("SEVALOR")]
 
-    # 1. Consulta d'un sol domini: només Logística (NO arrossega subagent_general_rag!)
-    subs_stock, es_op = dispatcher.select_active_subagents(
-        "Quin és el material amb més baixes unitats al magatzem central?", "ENGINYER"
+    # 1. Consulta d'un sol domini: Logística
+    eng_skills = [fm for fm in bundle if fm.is_allowed_for_role("ENGINYER")]
+    h_stock = engine._select_fallback_handler(
+        "Quin és el material amb més baixes unitats al magatzem central?", "ENGINYER", eng_skills
     )
-    assert es_op is True
-    assert [s.id for s in subs_stock] == ["subagent_logistica_estoc"]
+    assert h_stock is not None
+    assert h_stock.id == "subagent_logistica_estoc"
 
-    # 2. Consulta multi-domini: Planificació + Flota
-    subs_multi, es_op_m = dispatcher.select_active_subagents(
-        "Quin vehicle porta en Joan i quines ordres de treball té avui?", "ENGINYER"
-    )
-    assert es_op_m is True
-    assert set(s.id for s in subs_multi) == {"subagent_planificacio_equip", "subagent_flota_despatx"}
+    # 2. Salutació pura detectada abans de cap crida operativa
+    assert _es_salutacio_pura("Hola, bon dia!") is True
 
-    # 3. Salutació pura: no és domini operatiu
-    subs_hola, es_op_h = dispatcher.select_active_subagents("Hola, bon dia!", "ENGINYER")
-    assert es_op_h is False
-    assert [s.id for s in subs_hola] == ["subagent_general_rag"]
-
-    # 4. Blindatge RBAC: eines d'Auditoria de Marge MAI ofertes a ENGINYER/OPERARI/SECRETARIA
+    # 3. Blindatge RBAC: eines d'Auditoria de Marge MAI ofertes a ENGINYER/OPERARI/SECRETARIA
+    all_names = list(TOOL_REGISTRY.keys())
     for rol_no_boss in ("ENGINYER", "SECRETARIA", "OPERARI", "CAP_DE_MAGATZEM"):
-        tools, _ = dispatcher._get_combined_tools(
-            dispatcher.subagent_marge, dispatcher.subagent_general, rol_no_boss
-        )
-        tool_names = {t["function"]["name"] for t in tools}
+        specs = get_specs_for_tool_names(all_names, caller_role=rol_no_boss)
+        tool_names = {s.name for s in specs}
         assert "get_unbilled_money" not in tool_names
         assert "reconcile_post_obra" not in tool_names
         assert "detect_margin_leak" not in tool_names
@@ -336,5 +335,5 @@ async def test_phase1_live_blocks_tool_narration_and_ranks_low_stock(
     assert "<think>" not in body["resposta"]
     assert "Vàlvula Bermad" in body["resposta"]
     assert "4" in body["resposta"]
-    assert body["subagents_utilitzats"] == ["subagent_logistica_estoc"]
+    assert body["subagents_utilitzats"] == ["logistica_estoc"]
     assert body["tool_resultat"]["articles"][0]["nom"] == 'Vàlvula Bermad 2"'

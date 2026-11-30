@@ -96,14 +96,15 @@ async def test_triple_button_and_copilot(admin_session, headers, boss_token, tmp
         emp.node_ia_actiu = True
         await admin_session.commit()
 
-        from app.services.copilot_config_service import save_strict_copilot_config
+        from tests.wss_test_helpers import save_test_copilot_v4
 
-        await save_strict_copilot_config(
+        await save_test_copilot_v4(
             db=admin_session,
             empresa_id=emp_uuid,
             system_prompt="Ets el Copilot tècnic de pressupostos de Test Pressupostos.",
             rag_prompt="",
             subagent_prompts={},
+            disk_a=disc_root,
         )
 
         # Connectem Túnel Invers Sobirà WSS real (Zero Mock / ADR-001)

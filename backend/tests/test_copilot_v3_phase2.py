@@ -28,13 +28,20 @@ from sqlalchemy import text
 from app.core.config import settings
 from app.main import app
 from app.models.models import Empresa, Usuari
-from app.services.copilot_config_service import (
-    get_strict_copilot_config,
-    invalidate_copilot_config_cache,
-    save_strict_copilot_config,
-)
+from app.services.copilot.sovereign_loader import load_harness_optional
 from app.services.sovereign_storage import SovereignStorageGateway
-from tests.wss_test_helpers import live_empresa_wss_context
+from tests.wss_test_helpers import (
+    live_empresa_wss_context,
+    save_test_copilot_v4 as save_strict_copilot_config,
+)
+
+
+def invalidate_copilot_config_cache(_emp_id: Any = None) -> None:
+    """No-op en Copilot v4.0 (Zero-Storage absolut sense caché persistent)."""
+
+
+async def get_strict_copilot_config(_db: Any, empresa_id: Any, **_kwargs: Any) -> Any:
+    return await load_harness_optional(empresa_id)
 
 
 def _make_headers(user_id: uuid.UUID, empresa_id: uuid.UUID, rol: str) -> Dict[str, str]:
@@ -215,8 +222,8 @@ async def test_phase2_two_stage_multi_subagent_kv_cache_and_prompt_injection(
     assert "4321-KLM" in data["resposta"]
     assert "<think>" not in data["resposta"]
     assert set(data["subagents_utilitzats"]) == {
-        "subagent_planificacio_equip",
-        "subagent_flota_despatx",
+        "planificacio_equip",
+        "flota_despatx",
     }
     assert {e["tool"] for e in data["eines_executades"]} == {"get_work_orders", "get_fleet_status"}
     # RequestDiskCache ha d'haver estalviat lectures repetides (hits >= 1)
@@ -297,6 +304,7 @@ async def test_phase2_structured_503_popups_vs_200_subagent_fallback(
             db=admin_session,
             empresa_id=emp_id,
             system_prompt="Prompt sobirà ClimaTest SL.",
+            disk_a=tmp_path / "disc_clima_llm_down",
         )
         async with live_empresa_wss_context(
             emp_id,
@@ -659,8 +667,8 @@ async def test_multi_subagent_numeric_contrast_accepted_by_xifres_inventades(
 
 def test_three_decimal_floats_plate_codes_and_truncated_list_guards() -> None:
     """Verifica floats de 3 decimals (0.125 / 1.234), matrícules (1234XYZ) i llistes >15 elements amb _total_reals."""
+    from app.services.copilot.engine import _serialize_compact_executions
     from app.services.llm_utils import triar_resposta, xifres_inventades
-    from app.services.subagents.dispatcher import _serialize_compact_executions
 
     ordres = [{"codi": f"OT-2026-{100 + i}", "estat": "ASSIGNADA"} for i in range(22)]
     execucions = [
@@ -714,12 +722,12 @@ def test_three_decimal_floats_plate_codes_and_truncated_list_guards() -> None:
 
 def test_iso_timestamps_technical_units_and_idiosincrasia_omplir_guards() -> None:
     """Verifica dates ISO (03/05/2026 09:30), unitats enganxades (10mm/24V), filtrat [OMPLIR i whitelist idiosincràsia."""
-    from app.services.copilot_config_service import (
-        SovereignCopilotProfile,
+    from app.services.copilot.engine import (
+        build_static_synthesis_system_prompt,
         strip_omplir_placeholders,
     )
+    from app.services.copilot.schemas import CopilotHarnessConfig
     from app.services.llm_utils import extract_whitelisted_numbers, xifres_inventades
-    from app.services.subagents.dispatcher import build_static_synthesis_system_prompt
 
     dades_json = json.dumps(
         {
@@ -741,18 +749,18 @@ def test_iso_timestamps_technical_units_and_idiosincrasia_omplir_guards() -> Non
         == []
     )
 
-    cfg = SovereignCopilotProfile(
-        empresa_id=uuid.uuid4(),
-        system_prompt="Prompt oficial.\n[OMPLIR: posa aquí el telèfon fictici 99999]\nPrioritza seguretat.",
-        rag_prompt="[OMPLIR: exemple]\nCita sempre la normativa vigent.",
-        idiosincrasia={
-            "horari_magatzem": "Dll-Dv 07:30-18:00",
-            "prioritat_sla": "Urgents 4 h",
-        },
+    harness = CopilotHarnessConfig(
+        body=(
+            "Prompt oficial.\n"
+            "[OMPLIR: posa aquí el telèfon fictici 99999]\n"
+            "Prioritza seguretat.\n"
+            "Cita sempre la normativa vigent.\n"
+            "Horari de magatzem: Dll-Dv 07:30-18:00."
+        ),
     )
-    assert "[OMPLIR" not in strip_omplir_placeholders(cfg.system_prompt)
+    assert "[OMPLIR" not in strip_omplir_placeholders(harness.body)
     sys_prompt = build_static_synthesis_system_prompt(
-        cfg,
+        harness,
         empresa_nom="AgroTest SL",
         vertical_efectiva="CAMPOPRO",
     )
@@ -760,20 +768,21 @@ def test_iso_timestamps_technical_units_and_idiosincrasia_omplir_guards() -> Non
     assert "99999" not in sys_prompt
     assert "Prioritza seguretat." in sys_prompt
     assert "Cita sempre la normativa vigent." in sys_prompt
-    assert "IDIOSINCRÀSIA OPERATIVA DE L'EMPRESA" in sys_prompt
     assert "Dll-Dv 07:30-18:00" in sys_prompt
 
 
 @pytest.mark.asyncio
 async def test_router_timeout_config_and_text_only_model_priority() -> None:
-    """Verifica que `_etapa_router` respecta `router_timeout_s` del perfil i prioritza models text-only sobre `-vl-`."""
+    """Verifica que `_etapa_router_v4` respecta `router_timeout_s` del Harness i prioritza models text-only sobre `-vl-`."""
     from unittest.mock import AsyncMock, patch
 
-    from app.services.subagents.dispatcher import CopilotDispatcher
-    from app.services.subagents.tools_registry import TOOL_REGISTRY
+    from app.services.copilot.engine import CopilotEngine
+    from app.services.copilot.schemas import CopilotHarnessConfig
+    from app.services.copilot.templates import build_default_skills_bundle
+    from app.services.copilot.tools_registry import TOOL_REGISTRY
     from app.services.vault_tunnel import vault_tunnel_broker
 
-    disp = CopilotDispatcher()
+    disp = CopilotEngine()
     target_key = "empresa:00000000-0000-0000-0000-000000000001"
 
     with patch.object(
@@ -796,15 +805,6 @@ async def test_router_timeout_config_and_text_only_model_priority() -> None:
         assert chosen == "qwen3.5-4b-instruct"
 
     captured_timeouts: list[float] = []
-
-    async def _fake_router_call(_tk: str, _payload: Dict[str, Any], timeout: float = 8.0):
-        captured_timeouts.append(timeout)
-        return {
-            "choices": [
-                {"message": {"content": '{"calls": []}'}, "finish_reason": "stop"}
-            ]
-        }
-
     import asyncio as _asyncio
 
     loop = _asyncio.get_running_loop()
@@ -815,15 +815,17 @@ async def test_router_timeout_config_and_text_only_model_priority() -> None:
         captured_timeouts.append(timeout)
         return {
             "choices": [
-                {"message": {"content": '{"calls": []}'}, "finish_reason": "stop"}
+                {"message": {"content": '{"skills": ["logistica_estoc"], "calls": []}'}, "finish_reason": "stop"}
             ]
         }
 
+    skills_index = [fm for fm, _ in build_default_skills_bundle("SEVALOR") if fm.id == "logistica_estoc"]
     with patch.object(vault_tunnel_broker, "call_llm_chat", side_effect=_fake_router_call_capture):
         await disp._etapa_router(
             target_key=target_key,
             model_name="qwen3-4b",
             pregunta="Quin estoc tenim?",
+            skills_index=skills_index,
             active_specs=[TOOL_REGISTRY["get_real_stock"]],
             historial=None,
             context_extra_str="",
@@ -837,7 +839,6 @@ async def test_router_timeout_config_and_text_only_model_priority() -> None:
     assert captured_payloads[0]["messages"][-1]["content"].endswith("\n/no_think")
 
     from app.core.config import Settings
-    from app.services.copilot_config_service import SovereignCopilotProfile
     from app.services.llm_utils import apply_qwen3_no_think
 
     assert Settings.model_fields["LM_STUDIO_MODEL"].default == "qwen3-4b"
@@ -847,9 +848,8 @@ async def test_router_timeout_config_and_text_only_model_priority() -> None:
         [{"role": "system", "content": "sys"}, {"role": "user", "content": "hola"}],
     )
     assert non_q3[-1]["content"] == "hola"
-    prof_dual = SovereignCopilotProfile(
-        empresa_id=uuid.uuid4(),
-        system_prompt="Prompt",
+    prof_dual = CopilotHarnessConfig(
+        body="Prompt",
         llm_chat_model="qwen3-4b",
         llm_vision_model="",
     )
@@ -867,7 +867,7 @@ async def test_dispatch_releases_db_before_llm_and_audits_zero_storage_independe
 
     from app.core.config import settings as core_settings
     from app.models.models import ConsultaXatCopilot
-    from app.services.subagents.dispatcher import CopilotDispatcher
+    from app.services.copilot.engine import CopilotEngine as CopilotDispatcher
 
     engine = create_async_engine(core_settings.get_database_url(), echo=False, poolclass=pool.NullPool)
     emp_id = uuid.uuid4()

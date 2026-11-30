@@ -192,7 +192,7 @@ async def test_enumeracio_automatica_clients_i_aillament_tenant(admin_session, h
 def test_parse_csv_excel_semicolon_latin1_and_short_rows():
     from app.api.v1.gestio.clients import ClientCreate
     from app.services.csv_service import parse_and_validate_csv_with_rows
-    from app.services.subagents.subagent_ocr_vision import (
+    from app.services.copilot.handlers.ocr_vision import (
         CLIENT_HEADER_ALIASES as _CLIENT_CSV_ALIASES,
     )
 

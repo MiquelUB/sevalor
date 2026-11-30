@@ -36,7 +36,7 @@ async def test_copilot_xat(admin_session, headers, boss_token, tmp_path: Path):
     admin_session.add(Usuari(id=uuid.UUID(decoded["sub"]), empresa_id=emp_uuid, nom="Boss", cognoms="Boss", nif="BOSS1", rol="BOSS", estat="ACTIU"))
     await admin_session.flush()
 
-    from app.services.copilot_config_service import save_strict_copilot_config
+    from tests.wss_test_helpers import save_test_copilot_v4 as save_strict_copilot_config
 
     await save_strict_copilot_config(
         db=admin_session,

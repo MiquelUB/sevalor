@@ -804,6 +804,18 @@ class SovereignWssAgent:
             return await self.action_llm_models()
         if action == "llm_chat":
             return await self.action_llm_chat(payload, timeout_s=timeout_s)
+        if action == "copilot_read_index":
+            return self.action_copilot_read_index()
+        if action == "copilot_read_skills":
+            return self.action_copilot_read_skills(payload)
+        if action == "copilot_read_asset":
+            return self.action_copilot_read_asset(payload)
+        if action == "copilot_write_harness":
+            return self.action_copilot_write_harness(payload)
+        if action == "copilot_write_skill":
+            return self.action_copilot_write_skill(payload)
+        if action == "copilot_delete_skill":
+            return self.action_copilot_delete_skill(payload)
         if action == "ping":
             return {"pong": True, "ts": datetime.now(timezone.utc).isoformat()}
         raise AgentActionError(
@@ -811,6 +823,299 @@ class SovereignWssAgent:
             code="UNKNOWN_ACTION",
             status_code=400,
         )
+
+    # ------------------------------------------------------------------
+    # Copilot v4.0 Declaratiu: 09_copilot_ia/prompt_sistema/Copilot.md +
+    # 09_copilot_ia/skills/<skill_id>/SKILL.md (Zero Codi Executable)
+    # ------------------------------------------------------------------
+
+    _COPILOT_SKILL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_\-]{0,63}$")
+    _COPILOT_ALLOWED_ASSET_ROOTS = ("exemples", "plantilles")
+    _COPILOT_ALLOWED_ASSET_EXTS = frozenset({".md", ".txt", ".yaml", ".yml", ".json", ".csv"})
+    _COPILOT_MAX_HARNESS_BYTES = 32 * 1024
+    _COPILOT_MAX_FRONTMATTER_BYTES = 4 * 1024
+    _COPILOT_MAX_SKILL_BYTES = 16 * 1024
+    _COPILOT_MAX_ASSET_BYTES = 32 * 1024
+    _COPILOT_MAX_SKILLS_INDEX = 64
+    _COPILOT_MAX_SKILLS_READ = 12
+
+    def _copilot_roots(self) -> Tuple[Path, Path, Path]:
+        base = self.config.disk_a.resolve()
+        copilot_root = (base / "09_copilot_ia").resolve()
+        prompt_dir = (copilot_root / "prompt_sistema").resolve()
+        skills_dir = (copilot_root / "skills").resolve()
+        if not prompt_dir.is_relative_to(base) or not skills_dir.is_relative_to(base):
+            raise AgentActionError("Ruta Copilot fora del disc autoritzat.", code="PATH_TRAVERSAL", status_code=400)
+        return copilot_root, prompt_dir, skills_dir
+
+    def _validate_skill_id(self, raw_id: Any) -> str:
+        sid = str(raw_id or "").strip()
+        if not self._COPILOT_SKILL_ID_RE.match(sid):
+            raise AgentActionError(
+                f"Identificador de skill invàlid: {sid!r}.",
+                code="INVALID_SKILL_ID",
+                status_code=400,
+            )
+        return sid
+
+    def _ensure_no_symlink_components(self, root: Path, candidate: Path) -> None:
+        rel_parts = candidate.relative_to(root).parts
+        cur = root
+        for part in rel_parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise AgentActionError(
+                    "Enllaços simbòlics prohibits dins 09_copilot_ia/skills.",
+                    code="SYMLINK_FORBIDDEN",
+                    status_code=400,
+                )
+
+    def _resolve_safe_asset_path(self, skill_dir: Path, raw_rel: Any) -> Tuple[str, Path]:
+        rel_str = str(raw_rel or "").strip().replace("\\", "/")
+        if not rel_str or "\x00" in rel_str or rel_str.startswith("/"):
+            raise AgentActionError("Ruta d'asset invàlida.", code="PATH_TRAVERSAL", status_code=400)
+        parts = [p for p in rel_str.split("/") if p]
+        if len(parts) < 2 or any(p in (".", "..") for p in parts):
+            raise AgentActionError("Ruta d'asset fora d'exemples/ o plantilles/.", code="PATH_TRAVERSAL", status_code=400)
+        if parts[0] not in self._COPILOT_ALLOWED_ASSET_ROOTS:
+            raise AgentActionError(
+                "Els assets només poden viure sota 'exemples/' o 'plantilles/'.",
+                code="INVALID_ASSET_ROOT",
+                status_code=400,
+            )
+        filename = parts[-1]
+        ext = Path(filename).suffix.lower()
+        if ext not in self._COPILOT_ALLOWED_ASSET_EXTS:
+            raise AgentActionError(
+                f"Extensió d'asset no permesa (zero codi executable): {ext!r}.",
+                code="EXECUTABLE_ASSET_FORBIDDEN",
+                status_code=400,
+            )
+        # Rebutjar doble extensió sospitosa (ex: script.py.md -> acceptable, però doc.md.py ja cau abans)
+        if any(seg.endswith((".py", ".sh", ".bash", ".js", ".ts", ".exe", ".bat", ".ps1")) for seg in parts):
+            raise AgentActionError(
+                "No es permeten fitxers executables dins les skills.",
+                code="EXECUTABLE_ASSET_FORBIDDEN",
+                status_code=400,
+            )
+        clean_rel = "/".join(parts)
+        candidate = skill_dir.joinpath(*parts)
+        self._ensure_no_symlink_components(skill_dir, candidate)
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(skill_dir.resolve()):
+            raise AgentActionError("Ruta d'asset fora de la carpeta de la skill.", code="PATH_TRAVERSAL", status_code=400)
+        return clean_rel, resolved
+
+    @classmethod
+    def _extract_frontmatter_raw(cls, text: str) -> str:
+        """Extreu únicament el bloc YAML `--- ... ---` inicial sense retornar el cos Markdown."""
+        stripped = text.lstrip("\ufeff")
+        if not stripped.startswith("---"):
+            return ""
+        lines = stripped.splitlines()
+        if not lines or lines[0].strip() != "---":
+            return ""
+        end_idx: Optional[int] = None
+        for idx in range(1, len(lines)):
+            if lines[idx].strip() == "---":
+                end_idx = idx
+                break
+        if end_idx is None:
+            return ""
+        fm = "\n".join(lines[1:end_idx])
+        return fm[: cls._COPILOT_MAX_FRONTMATTER_BYTES]
+
+    def action_copilot_read_index(self) -> Dict[str, Any]:
+        """Llegeix en 1 sola crida WSS `Copilot.md` + només el frontmatter YAML de cada `SKILL.md`."""
+        _copilot_root, prompt_dir, skills_dir = self._copilot_roots()
+        harness_md: Optional[str] = None
+        harness_path = prompt_dir / "Copilot.md"
+        if harness_path.exists() and not harness_path.is_symlink() and harness_path.is_file():
+            resolved_h = harness_path.resolve()
+            if resolved_h.is_relative_to(prompt_dir):
+                raw_h = resolved_h.read_bytes()
+                if len(raw_h) <= self._COPILOT_MAX_HARNESS_BYTES:
+                    harness_md = raw_h.decode("utf-8", errors="replace")
+                else:
+                    harness_md = raw_h[: self._COPILOT_MAX_HARNESS_BYTES].decode("utf-8", errors="replace")
+
+        has_legacy_profile = (prompt_dir / "copilot_profile.json").is_file() or (
+            prompt_dir / "system_prompt.txt"
+        ).is_file()
+
+        skills_index: List[Dict[str, Any]] = []
+        if skills_dir.exists() and not skills_dir.is_symlink() and skills_dir.is_dir():
+            for entry in sorted(skills_dir.iterdir(), key=lambda p: p.name):
+                if len(skills_index) >= self._COPILOT_MAX_SKILLS_INDEX:
+                    break
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                if not self._COPILOT_SKILL_ID_RE.match(entry.name):
+                    continue
+                skill_md = entry / "SKILL.md"
+                if not skill_md.exists() or skill_md.is_symlink() or not skill_md.is_file():
+                    continue
+                resolved_md = skill_md.resolve()
+                if not resolved_md.is_relative_to(skills_dir):
+                    continue
+                raw_bytes = resolved_md.read_bytes()
+                if len(raw_bytes) > self._COPILOT_MAX_SKILL_BYTES:
+                    # Llegir igualment només la capçalera YAML inicial per a l'índex
+                    head_txt = raw_bytes[: self._COPILOT_MAX_FRONTMATTER_BYTES + 256].decode("utf-8", errors="replace")
+                else:
+                    head_txt = raw_bytes.decode("utf-8", errors="replace")
+                skills_index.append(
+                    {
+                        "id": entry.name,
+                        "frontmatter_raw": self._extract_frontmatter_raw(head_txt),
+                        "size_bytes": len(raw_bytes),
+                    }
+                )
+
+        return {
+            "harness_md": harness_md,
+            "skills_index": skills_index,
+            "has_legacy_profile": has_legacy_profile,
+        }
+
+    def action_copilot_read_skills(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Llegeix en 1 sola crida WSS els cossos complets `SKILL.md` d'una llista d'IDs autoritzats."""
+        raw_ids = payload.get("skill_ids")
+        if not isinstance(raw_ids, list):
+            raise AgentActionError("Camp 'skill_ids' ha de ser una llista.", status_code=400)
+        if len(raw_ids) > self._COPILOT_MAX_SKILLS_READ:
+            raise AgentActionError(
+                f"Màxim {self._COPILOT_MAX_SKILLS_READ} skills per petició.", status_code=400
+            )
+        _copilot_root, _prompt_dir, skills_dir = self._copilot_roots()
+        result: Dict[str, str] = {}
+        for raw_id in raw_ids:
+            sid = self._validate_skill_id(raw_id)
+            skill_dir = skills_dir / sid
+            skill_md = skill_dir / "SKILL.md"
+            if not skill_dir.exists() or skill_dir.is_symlink() or not skill_dir.is_dir():
+                continue
+            if not skill_md.exists() or skill_md.is_symlink() or not skill_md.is_file():
+                continue
+            resolved_md = skill_md.resolve()
+            if not resolved_md.is_relative_to(skills_dir):
+                raise AgentActionError("Skill fora del directori autoritzat.", code="PATH_TRAVERSAL", status_code=400)
+            raw_bytes = resolved_md.read_bytes()
+            if len(raw_bytes) > self._COPILOT_MAX_SKILL_BYTES:
+                raw_bytes = raw_bytes[: self._COPILOT_MAX_SKILL_BYTES]
+            result[sid] = raw_bytes.decode("utf-8", errors="replace")
+        return {"skills": result}
+
+    def action_copilot_read_asset(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Llegeix un asset de text (exemples/ o plantilles/) d'una skill validada."""
+        sid = self._validate_skill_id(payload.get("skill_id"))
+        _copilot_root, _prompt_dir, skills_dir = self._copilot_roots()
+        skill_dir = skills_dir / sid
+        if not skill_dir.exists() or skill_dir.is_symlink() or not skill_dir.is_dir():
+            raise AgentActionError("Skill no trobada al disc sobirà.", code="NOT_FOUND", status_code=404)
+        clean_rel, target = self._resolve_safe_asset_path(skill_dir, payload.get("asset_path"))
+        if not target.exists() or target.is_symlink() or not target.is_file():
+            raise AgentActionError("Asset de skill no trobat.", code="NOT_FOUND", status_code=404)
+        raw_bytes = target.read_bytes()
+        if len(raw_bytes) > self._COPILOT_MAX_ASSET_BYTES:
+            raise AgentActionError(
+                "L'asset supera el límit màxim de 32 KB.", code="PAYLOAD_TOO_LARGE", status_code=413
+            )
+        return {
+            "skill_id": sid,
+            "asset_path": clean_rel,
+            "content": raw_bytes.decode("utf-8", errors="replace"),
+            "size_bytes": len(raw_bytes),
+        }
+
+    def action_copilot_write_harness(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Desa atòmicament `09_copilot_ia/prompt_sistema/Copilot.md` al disc sobirà."""
+        content = payload.get("content")
+        if not isinstance(content, str):
+            raise AgentActionError("Camp 'content' ha de ser text UTF-8.", status_code=400)
+        raw = content.encode("utf-8")
+        if len(raw) > self._COPILOT_MAX_HARNESS_BYTES:
+            raise AgentActionError(
+                "Copilot.md supera el límit màxim de 32 KB.", code="PAYLOAD_TOO_LARGE", status_code=413
+            )
+        _copilot_root, prompt_dir, _skills_dir = self._copilot_roots()
+        prompt_dir.mkdir(parents=True, exist_ok=True)
+        dest = (prompt_dir / "Copilot.md").resolve()
+        if not dest.is_relative_to(prompt_dir):
+            raise AgentActionError("Ruta Copilot.md invàlida.", code="PATH_TRAVERSAL", status_code=400)
+        _write_atomic(dest, raw)
+        return {
+            "status": "OK",
+            "rel_path": "09_copilot_ia/prompt_sistema/Copilot.md",
+            "size_bytes": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        }
+
+    def action_copilot_write_skill(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Desa atòmicament `09_copilot_ia/skills/<skill_id>/SKILL.md` i assets opcionals segurs."""
+        sid = self._validate_skill_id(payload.get("skill_id"))
+        content = payload.get("content")
+        if not isinstance(content, str):
+            raise AgentActionError("Camp 'content' ha de ser text UTF-8.", status_code=400)
+        raw = content.encode("utf-8")
+        if len(raw) > self._COPILOT_MAX_SKILL_BYTES:
+            raise AgentActionError(
+                "SKILL.md supera el límit màxim de 16 KB.", code="PAYLOAD_TOO_LARGE", status_code=413
+            )
+        _copilot_root, _prompt_dir, skills_dir = self._copilot_roots()
+        skills_dir.mkdir(parents=True, exist_ok=True)
+        skill_dir = skills_dir / sid
+        if skill_dir.is_symlink():
+            raise AgentActionError("Enllaç simbòlic prohibit.", code="SYMLINK_FORBIDDEN", status_code=400)
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        skill_dir_resolved = skill_dir.resolve()
+        if not skill_dir_resolved.is_relative_to(skills_dir):
+            raise AgentActionError("Ruta de skill invàlida.", code="PATH_TRAVERSAL", status_code=400)
+
+        dest = (skill_dir_resolved / "SKILL.md").resolve()
+        if not dest.is_relative_to(skill_dir_resolved):
+            raise AgentActionError("Ruta SKILL.md invàlida.", code="PATH_TRAVERSAL", status_code=400)
+        _write_atomic(dest, raw)
+
+        written_assets: List[str] = []
+        assets = payload.get("assets")
+        if isinstance(assets, dict):
+            for rel_key, asset_content in assets.items():
+                if not isinstance(asset_content, str):
+                    raise AgentActionError("Contingut d'asset ha de ser text UTF-8.", status_code=400)
+                asset_raw = asset_content.encode("utf-8")
+                if len(asset_raw) > self._COPILOT_MAX_ASSET_BYTES:
+                    raise AgentActionError(
+                        "L'asset supera el límit màxim de 32 KB.", code="PAYLOAD_TOO_LARGE", status_code=413
+                    )
+                clean_rel, asset_dest = self._resolve_safe_asset_path(skill_dir_resolved, rel_key)
+                asset_dest.parent.mkdir(parents=True, exist_ok=True)
+                _write_atomic(asset_dest, asset_raw)
+                written_assets.append(clean_rel)
+
+        return {
+            "status": "OK",
+            "skill_id": sid,
+            "rel_path": f"09_copilot_ia/skills/{sid}/SKILL.md",
+            "size_bytes": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "assets_written": written_assets,
+        }
+
+    def action_copilot_delete_skill(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Elimina de forma segura una carpeta de skill sota `09_copilot_ia/skills/<skill_id>`."""
+        sid = self._validate_skill_id(payload.get("skill_id"))
+        _copilot_root, _prompt_dir, skills_dir = self._copilot_roots()
+        skill_dir = skills_dir / sid
+        if not skill_dir.exists():
+            return {"deleted": False, "skill_id": sid}
+        if skill_dir.is_symlink():
+            raise AgentActionError("Enllaç simbòlic prohibit.", code="SYMLINK_FORBIDDEN", status_code=400)
+        resolved = skill_dir.resolve()
+        if resolved.parent != skills_dir or not resolved.is_relative_to(skills_dir):
+            raise AgentActionError("Ruta d'eliminació de skill invàlida.", code="PATH_TRAVERSAL", status_code=400)
+        shutil.rmtree(resolved)
+        return {"deleted": True, "skill_id": sid}
 
     async def _run_single_session(self, stop_event: asyncio.Event) -> Optional[int]:
         """Manté una sessió WSS fins a desconnexió o parada neta. Retorna el codi de tancament."""

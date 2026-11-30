@@ -624,7 +624,7 @@ async def test_fase1_auto_inicialitzacio_38_carpetes_fitxes_i_autodrenatge_svenc
 
     try:
         # 1. Escriptures prèvies mentre el PC està apagat -> cua xifrada SVENC1:
-        from app.services.copilot_config_service import save_strict_copilot_config
+        from tests.wss_test_helpers import save_test_copilot_v4 as save_strict_copilot_config
 
         async with AsyncSessionLocal() as session:
             await save_strict_copilot_config(

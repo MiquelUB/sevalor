@@ -281,3 +281,102 @@ async def live_superadmin_wss_context(
                 }
     finally:
         await vault_tunnel_broker.disconnect(SUPERADMIN_TARGET_KEY)
+
+
+async def save_test_copilot_v4(
+    db: Any,
+    empresa_id: uuid.UUID | str,
+    system_prompt: str,
+    *,
+    rag_prompt: str = "",
+    llm_model: str = "",
+    llm_chat_model: str = "",
+    llm_vision_model: str = "",
+    hardware_profile: str = "32GB",
+    timeout_budget_s: Optional[float] = None,
+    router_timeout_s: Optional[float] = None,
+    synthesis_max_tokens: int = 700,
+    vertical: str = "SEVALOR",
+    disk_a: Optional[Path] = None,
+    **_: Any,
+) -> Dict[str, Any]:
+    """Helper de tests per persistir Copilot.md + 10 skills v4 al disc sobirà (via WSS o pre-enllaç)."""
+    from app.services.copilot.schemas import (
+        CopilotHarnessConfig,
+        HardwareProfile,
+        render_harness_markdown,
+        render_skill_markdown,
+    )
+    from app.services.copilot.templates import (
+        build_default_skills_bundle,
+        initialize_sovereign_copilot_v4,
+    )
+    from app.services.sovereign_storage import SovereignStorageGateway
+
+    emp_uuid = uuid.UUID(str(empresa_id))
+    hw: HardwareProfile = "16GB" if str(hardware_profile).upper() == "16GB" else "32GB"
+    eff_chat = (llm_chat_model or llm_model or "").strip()
+    body = (system_prompt or "").strip()
+    if (rag_prompt or "").strip():
+        body = f"{body}\n\n## Instruccions RAG\n{rag_prompt.strip()}"
+    harness = CopilotHarnessConfig(
+        version=4,
+        llm_chat_model=eff_chat,
+        llm_vision_model=(llm_vision_model or "").strip(),
+        hardware_profile=hw,
+        timeout_budget_s=float(timeout_budget_s) if timeout_budget_s is not None else (30.0 if hw == "16GB" else 24.0),
+        router_timeout_s=float(router_timeout_s) if router_timeout_s is not None else (12.0 if hw == "16GB" else 8.0),
+        synthesis_max_tokens=synthesis_max_tokens,
+        body=body,
+    )
+    harness_md = render_harness_markdown(harness)
+    target_key = empresa_target_key(emp_uuid)
+
+    if await vault_tunnel_broker.is_online(target_key):
+        await SovereignStorageGateway.desar_copilot_harness(emp_uuid, harness_md)
+        await initialize_sovereign_copilot_v4(
+            empresa_id=emp_uuid,
+            vertical=vertical,
+            custom_prompt=body,
+            llm_chat_model=eff_chat,
+            llm_vision_model=harness.llm_vision_model,
+            overwrite_existing=False,
+        )
+        return {"mode": "wss_v4", "harness": harness}
+
+    if disk_a is not None:
+        p_h = disk_a / "09_copilot_ia" / "prompt_sistema" / "Copilot.md"
+        p_h.parent.mkdir(parents=True, exist_ok=True)
+        p_h.write_text(harness_md, encoding="utf-8")
+        for fm, sk_body in build_default_skills_bundle(vertical):
+            p_sk = disk_a / "09_copilot_ia" / "skills" / fm.id / "SKILL.md"
+            p_sk.parent.mkdir(parents=True, exist_ok=True)
+            if not p_sk.exists():
+                p_sk.write_text(render_skill_markdown(fm, sk_body), encoding="utf-8")
+        return {"mode": "disk_a_v4", "harness": harness}
+
+    # Pre-enllaç: encuem un copilot_profile.json xifrat (SVENC1:) que el loader v4 llegeix en fallback
+    if db is not None:
+        await SovereignStorageGateway.desar_entitat_json(
+            db,
+            emp_uuid,
+            "copilot_prompt",
+            "copilot_profile",
+            {
+                "id": "copilot_profile",
+                "schema_version": 2,
+                "system_prompt": body,
+                "rag_prompt": rag_prompt,
+                "llm_chat_model": eff_chat,
+                "llm_vision_model": harness.llm_vision_model,
+                "hardware_profile": hw,
+                "timeout_budget_s": harness.timeout_budget_s,
+                "router_timeout_s": harness.router_timeout_s,
+                "synthesis_max_tokens": synthesis_max_tokens,
+            },
+        )
+        try:
+            await db.commit()
+        except Exception:
+            pass
+    return {"mode": "queued_fallback", "harness": harness}

@@ -2388,7 +2388,7 @@ async def generar_pressupost_ia(
         )
 
     from app.api.v1.gestio.copilot import cridar_lm_studio
-    from app.services.copilot_config_service import get_strict_copilot_config
+    from app.services.copilot.sovereign_loader import load_harness_optional
     from app.services.vault_tunnel import (
         VaultTunnelTimeoutError,
         empresa_target_key,
@@ -2409,7 +2409,7 @@ async def generar_pressupost_ia(
     articles_res, ots_res, cfg_res = await asyncio.gather(
         SovereignStorageGateway.llegir_entitats_json(db, empresa_id, "magatzem_articles"),
         SovereignStorageGateway.llegir_entitats_json(db, empresa_id, "ots_historic"),
-        get_strict_copilot_config(db, empresa_id),
+        load_harness_optional(empresa_id),
         return_exceptions=True,
     )
     articles_disc: List[Dict[str, Any]] = articles_res if isinstance(articles_res, list) else []

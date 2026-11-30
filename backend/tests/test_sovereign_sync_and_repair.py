@@ -46,9 +46,9 @@ from app.services.sovereign_sync_service import (
     reset_read_repair_state,
     sincronitzar_entitats_empresa_al_disc,
 )
-from app.services.subagents.subagent_flota_despatx import SubagentFlotaDespatx
-from app.services.subagents.subagent_general_rag import SubagentGeneralRag
-from app.services.subagents.subagent_logistica_estoc import SubagentLogisticaEstoc
+from app.services.copilot.handlers.flota import SubagentFlotaDespatx
+from app.services.copilot.handlers.general_rag import SubagentGeneralRag
+from app.services.copilot.handlers.logistica import SubagentLogisticaEstoc
 from tests.wss_test_helpers import live_empresa_wss_context
 
 

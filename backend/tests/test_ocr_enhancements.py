@@ -1,8 +1,9 @@
 import pytest
 
+from app.services.copilot.engine import CopilotEngine
+from app.services.copilot.handlers.logistica import SubagentLogisticaEstoc
+from app.services.copilot.templates import build_default_skills_bundle
 from app.services.ocr_service import processar_albara_ocr
-from app.services.subagents.dispatcher import CopilotDispatcher
-from app.services.subagents.subagent_logistica_estoc import SubagentLogisticaEstoc
 
 
 @pytest.mark.asyncio
@@ -80,9 +81,9 @@ async def test_subagent_logistica_synonyms_and_fallbacks(admin_session, boss_tok
 
 @pytest.mark.asyncio
 async def test_subagent_flota_fleet_status_routing():
-    """Verifica que 'quins vehicles estan en ruta' puntua el subagent de flota adequadament."""
-    dispatcher = CopilotDispatcher()
-    scored = dispatcher.score_subagents("quins vehicles estan en ruta", "BOSS")
-    top_subagent, top_score = scored[0]
-    assert top_subagent.id == "subagent_flota_despatx"
-    assert top_score >= 5.0
+    """Verifica que 'quins vehicles estan en ruta' encamina al domini de flota."""
+    engine = CopilotEngine()
+    skills_index = [fm for fm, _ in build_default_skills_bundle("SEVALOR")]
+    handler = engine._select_fallback_handler("quins vehicles estan en ruta", "BOSS", skills_index)
+    assert handler is not None
+    assert handler.id == "subagent_flota_despatx"

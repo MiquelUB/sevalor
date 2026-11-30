@@ -26,13 +26,20 @@ from app.models.models import (
     OrdreTreball,
     Usuari,
 )
-from app.services.copilot_config_service import (
-    get_strict_copilot_config,
-    save_strict_copilot_config,
+from app.services.copilot.engine import copilot_engine
+from app.services.copilot.schemas import (
+    CopilotHarnessConfig,
+    HardwareProfile,
+    render_harness_markdown,
 )
+from app.services.copilot.sovereign_loader import (
+    CopilotNotConfiguredError,
+    load_copilot_index,
+    load_harness_optional,
+)
+from app.services.copilot.templates import initialize_sovereign_copilot_v4
 from app.services.llm_utils import apply_qwen3_no_think, strip_think
 from app.services.sovereign_storage import SovereignStorageGateway
-from app.services.subagents.dispatcher import copilot_dispatcher
 from app.services.vault_tunnel import (
     VaultTunnelError,
     VaultTunnelOfflineError,
@@ -95,8 +102,8 @@ logger = logging.getLogger("copilot_ia")
 async def execute_tool_get_vehicle_info(
     db: AsyncSession, empresa_id: uuid.UUID, matricula: str
 ) -> dict:
-    """Pont de compatibilitat cap enrere que delega directament al subagent de flota."""
-    return await copilot_dispatcher.subagent_flota.tool_get_vehicle_info(db, empresa_id, matricula)
+    """Pont de compatibilitat cap enrere que delega directament al handler de flota."""
+    return await copilot_engine.subagent_flota.tool_get_vehicle_info(db, empresa_id, matricula)
 
 
 async def _resoldre_model_actiu_tunel(target_key: str, configured_model: str) -> str:
@@ -190,22 +197,20 @@ async def cridar_lm_studio(
     configured_model = ""
     effective_timeout = 28.0
     if db is not None:
-        cfg = await get_strict_copilot_config(db, uuid.UUID(emp_target_id))
-        if not cfg or not (cfg.system_prompt or "").strip():
+        harness = await load_harness_optional(uuid.UUID(emp_target_id))
+        if not harness or not (harness.body or "").strip():
             raise HTTPException(
                 status_code=422,
-                detail="COPILOT_NOT_CONFIGURED: Aquesta empresa no té el prompt configurat a /gestio/copilot/.",
+                detail="COPILOT_NOT_CONFIGURED: Aquesta empresa no té Copilot.md configurat a /gestio/copilot/.",
             )
-        raw_sys = cfg.system_prompt.strip()
+        raw_sys = harness.body.strip()
         if concise_system:
             first_para = raw_sys.split("\n\n")[0].strip()
             system_prompt = (first_para or raw_sys)[:600]
         else:
             system_prompt = raw_sys
-            if (cfg.rag_prompt or "").strip():
-                system_prompt += f"\n\nINSTRUCCIONS RAG:\n{cfg.rag_prompt.strip()}"
-        configured_model = (cfg.effective_chat_model or "").strip()
-        effective_timeout = min(max(15.0, float(cfg.timeout_budget_s or 25.0)), 80.0)
+        configured_model = (harness.effective_chat_model or "").strip()
+        effective_timeout = min(max(15.0, float(harness.timeout_budget_s or 25.0)), 80.0)
     else:
         raise HTTPException(
             status_code=422,
@@ -360,6 +365,7 @@ class ConsultaXatIn(BaseModel):
     imatge_b64: Optional[str] = None
     historial: Optional[List[Dict[str, Any]]] = None
     context_id: Optional[str] = None
+    default_skill_id: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -1035,10 +1041,12 @@ async def obtenir_config_copilot(
     db: AsyncSession = Depends(get_db_with_tenant_context),
     claims: Dict[str, Any] = Depends(require_roles(["BOSS", "ADMIN", "ENGINYER", "SECRETARIA"])),
 ) -> CopilotConfigIn:
-    """Retorna la configuració sobirana del Copilot llegida exclusivament del PC dedicat (FR-024)."""
+    """Pont de compatibilitat: llegeix el Harness sobirà (`Copilot.md`) directament del PC dedicat."""
     empresa_id = aplicar_tenant_context(claims)
-    cfg = await get_strict_copilot_config(db, empresa_id, use_cache=False)
-    if not cfg:
+    rol = str(claims.get("rol") or "BOSS").upper()
+    try:
+        ctx = await load_copilot_index(empresa_id, caller_role=rol, db=db)
+    except CopilotNotConfiguredError:
         return CopilotConfigIn(
             system_prompt="",
             rag_prompt="",
@@ -1055,21 +1063,28 @@ async def obtenir_config_copilot(
             timeout_budget_s=24.0,
             router_timeout_s=8.0,
         )
+    except VaultTunnelError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": exc.code, "message": exc.detail},
+        ) from exc
+
+    h = ctx.harness
     return CopilotConfigIn(
-        system_prompt=cfg.system_prompt or "",
-        rag_prompt=cfg.rag_prompt or "",
-        subagent_prompts=dict(cfg.subagent_prompts or {}),
-        contrast_rules=list(cfg.contrast_rules or []),
-        router_hints=cfg.router_hints or "",
-        subagent_enabled=cfg.subagent_enabled_map,
-        idiosincrasia=dict(cfg.idiosincrasia or {}),
-        synthesis_max_tokens=cfg.synthesis_max_tokens,
-        llm_model=cfg.effective_chat_model,
-        llm_chat_model=cfg.effective_chat_model,
-        llm_vision_model=cfg.llm_vision_model or "",
-        hardware_profile=cfg.hardware_profile,
-        timeout_budget_s=cfg.timeout_budget_s,
-        router_timeout_s=cfg.router_timeout_s,
+        system_prompt=h.body or "",
+        rag_prompt="",
+        subagent_prompts={},
+        contrast_rules=[],
+        router_hints="",
+        subagent_enabled={sk.id: sk.enabled for sk in ctx.skills_index},
+        idiosincrasia={},
+        synthesis_max_tokens=h.synthesis_max_tokens,
+        llm_model=h.effective_chat_model,
+        llm_chat_model=h.effective_chat_model,
+        llm_vision_model=h.llm_vision_model or "",
+        hardware_profile=h.hardware_profile,
+        timeout_budget_s=h.timeout_budget_s,
+        router_timeout_s=h.router_timeout_s,
     )
 
 
@@ -1079,42 +1094,473 @@ async def actualitzar_config_copilot(
     db: AsyncSession = Depends(get_db_with_tenant_context),
     claims: Dict[str, Any] = Depends(require_roles(["BOSS", "ADMIN"])),
 ) -> CopilotConfigIn:
-    """Desa la configuració sobirana del Copilot exclusivament al PC dedicat de l'empresa (FR-024)."""
+    """Pont de compatibilitat: desa `Copilot.md` al disc sobirà i assegura les skills base si cal."""
     empresa_id = aplicar_tenant_context(claims)
-    cfg = await save_strict_copilot_config(
-        db=db,
-        empresa_id=empresa_id,
-        system_prompt=payload.system_prompt,
-        rag_prompt=payload.rag_prompt,
-        subagent_prompts=payload.subagent_prompts,
-        contrast_rules=payload.contrast_rules,
-        router_hints=payload.router_hints,
-        subagent_enabled=payload.subagent_enabled,
-        idiosincrasia=payload.idiosincrasia,
+    clean_sys = (payload.system_prompt or "").strip()
+    if not clean_sys:
+        raise HTTPException(
+            status_code=422,
+            detail="El camp system_prompt és obligatori per configurar el Copilot sobirà.",
+        )
+
+    hw: HardwareProfile = "16GB" if str(payload.hardware_profile).upper() == "16GB" else "32GB"
+    eff_chat = (payload.llm_chat_model or payload.llm_model or "").strip()
+    eff_budget = (
+        float(payload.timeout_budget_s)
+        if payload.timeout_budget_s is not None
+        else (30.0 if hw == "16GB" else 24.0)
+    )
+    eff_router = (
+        float(payload.router_timeout_s)
+        if payload.router_timeout_s is not None
+        else (12.0 if hw == "16GB" else 8.0)
+    )
+    body_parts = [clean_sys]
+    if (payload.rag_prompt or "").strip():
+        body_parts.append(f"## Instruccions RAG\n{payload.rag_prompt.strip()}")
+    harness = CopilotHarnessConfig(
+        version=4,
+        llm_chat_model=eff_chat,
+        llm_vision_model=(payload.llm_vision_model or "").strip(),
+        hardware_profile=hw,
+        timeout_budget_s=eff_budget,
+        router_timeout_s=eff_router,
         synthesis_max_tokens=payload.synthesis_max_tokens,
-        llm_model=payload.llm_model,
-        llm_chat_model=payload.llm_chat_model or payload.llm_model,
-        llm_vision_model=payload.llm_vision_model,
-        hardware_profile=payload.hardware_profile,
+        body="\n\n".join(body_parts),
+    )
+
+    try:
+        await SovereignStorageGateway.desar_copilot_harness(
+            empresa_id, render_harness_markdown(harness)
+        )
+        # Inicialitzem les skills base de la vertical només si encara no n'existeix cap al disc
+        idx_now = await SovereignStorageGateway.llegir_copilot_index(empresa_id, timeout=8.0)
+        if not (idx_now.get("skills_index") or []):
+            res_emp = await db.execute(select(Empresa).where(Empresa.id == empresa_id))
+            emp = res_emp.scalar_one_or_none()
+            await initialize_sovereign_copilot_v4(
+                empresa_id=empresa_id,
+                vertical=str(emp.vertical or "SEVALOR") if emp else "SEVALOR",
+                empresa_nom=str(emp.nom or "") if emp else "",
+                custom_prompt=harness.body,
+                llm_chat_model=harness.llm_chat_model,
+                llm_vision_model=harness.llm_vision_model,
+                overwrite_existing=False,
+            )
+    except VaultTunnelError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": exc.code, "message": exc.detail},
+        ) from exc
+
+    return CopilotConfigIn(
+        system_prompt=harness.body,
+        rag_prompt=(payload.rag_prompt or "").strip(),
+        subagent_prompts=dict(payload.subagent_prompts or {}),
+        contrast_rules=list(payload.contrast_rules or []),
+        router_hints=(payload.router_hints or "").strip(),
+        subagent_enabled=dict(payload.subagent_enabled or {}),
+        idiosincrasia=dict(payload.idiosincrasia or {}),
+        synthesis_max_tokens=harness.synthesis_max_tokens,
+        llm_model=harness.effective_chat_model,
+        llm_chat_model=harness.effective_chat_model,
+        llm_vision_model=harness.llm_vision_model,
+        hardware_profile=harness.hardware_profile,
+        timeout_budget_s=harness.timeout_budget_s,
+        router_timeout_s=harness.router_timeout_s,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Endpoints REST Sobirans Copilot v4.0 (`Copilot.md` + `09_copilot_ia/skills/*`)
+# ---------------------------------------------------------------------------
+
+
+class CopilotHarnessDTO(BaseModel):
+    exists: bool = True
+    source: str = "v4_markdown"
+    version: int = 4
+    llm_chat_model: str = ""
+    llm_vision_model: str = ""
+    hardware_profile: str = "32GB"
+    timeout_budget_s: float = 24.0
+    router_timeout_s: float = 8.0
+    synthesis_max_tokens: int = 700
+    body: str = ""
+
+
+class CopilotSkillDTO(BaseModel):
+    id: str
+    tipus: str = "operativa"
+    allowed_roles: List[str] = Field(
+        default_factory=lambda: ["BOSS", "ADMIN", "ENGINYER", "SECRETARIA", "OPERARI", "CAP_DE_COLLA"]
+    )
+    trigger: str
+    anti_trigger: str = ""
+    tools: List[str] = Field(default_factory=list)
+    assets: List[str] = Field(default_factory=list)
+    requires_body_before_call: bool = False
+    enabled: bool = True
+    body: str = ""
+
+
+class CopilotSkillsListOut(BaseModel):
+    source: str
+    skills: List[CopilotSkillDTO]
+    available_tools: List[Dict[str, Any]]
+
+
+@router.get("/harness", response_model=CopilotHarnessDTO)
+async def obtenir_copilot_harness(
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "ADMIN", "ENGINYER", "SECRETARIA"])),
+) -> CopilotHarnessDTO:
+    """Llegeix `09_copilot_ia/prompt_sistema/Copilot.md` directament del disc sobirà (Zero-Storage)."""
+    from app.services.copilot.sovereign_loader import (
+        CopilotNotConfiguredError,
+        load_copilot_index,
+    )
+    from app.services.vault_tunnel import VaultTunnelError
+
+    empresa_id = aplicar_tenant_context(claims)
+    rol = str(claims.get("rol") or "BOSS").upper()
+    try:
+        ctx = await load_copilot_index(empresa_id, caller_role=rol, db=db)
+    except CopilotNotConfiguredError:
+        return CopilotHarnessDTO(exists=False, source="none", body="")
+    except VaultTunnelError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": exc.code, "message": exc.detail},
+        ) from exc
+
+    h = ctx.harness
+    return CopilotHarnessDTO(
+        exists=True,
+        source=ctx.source,
+        version=h.version,
+        llm_chat_model=h.llm_chat_model,
+        llm_vision_model=h.llm_vision_model,
+        hardware_profile=h.hardware_profile,
+        timeout_budget_s=h.timeout_budget_s,
+        router_timeout_s=h.router_timeout_s,
+        synthesis_max_tokens=h.synthesis_max_tokens,
+        body=h.body,
+    )
+
+
+@router.put("/harness", response_model=CopilotHarnessDTO)
+async def desar_copilot_harness_endpoint(
+    payload: CopilotHarnessDTO,
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "ADMIN"])),
+) -> CopilotHarnessDTO:
+    """Desa atòmicament `09_copilot_ia/prompt_sistema/Copilot.md` al disc sobirà via WSS."""
+    from app.services.copilot.schemas import (
+        CopilotHarnessConfig,
+        HardwareProfile,
+        render_harness_markdown,
+    )
+    from app.services.vault_tunnel import VaultTunnelError
+
+    empresa_id = aplicar_tenant_context(claims)
+    hw: HardwareProfile = "16GB" if str(payload.hardware_profile).upper() == "16GB" else "32GB"
+    harness = CopilotHarnessConfig(
+        version=4,
+        llm_chat_model=(payload.llm_chat_model or "").strip(),
+        llm_vision_model=(payload.llm_vision_model or "").strip(),
+        hardware_profile=hw,
         timeout_budget_s=payload.timeout_budget_s,
         router_timeout_s=payload.router_timeout_s,
+        synthesis_max_tokens=payload.synthesis_max_tokens,
+        body=(payload.body or "").strip(),
     )
-    return CopilotConfigIn(
-        system_prompt=cfg.system_prompt or "",
-        rag_prompt=cfg.rag_prompt or "",
-        subagent_prompts=dict(cfg.subagent_prompts or {}),
-        contrast_rules=list(cfg.contrast_rules or []),
-        router_hints=cfg.router_hints or "",
-        subagent_enabled=cfg.subagent_enabled_map,
-        idiosincrasia=dict(cfg.idiosincrasia or {}),
-        synthesis_max_tokens=cfg.synthesis_max_tokens,
-        llm_model=cfg.effective_chat_model,
-        llm_chat_model=cfg.effective_chat_model,
-        llm_vision_model=cfg.llm_vision_model or "",
-        hardware_profile=cfg.hardware_profile,
-        timeout_budget_s=cfg.timeout_budget_s,
-        router_timeout_s=cfg.router_timeout_s,
+    try:
+        await SovereignStorageGateway.desar_copilot_harness(
+            empresa_id, render_harness_markdown(harness)
+        )
+    except VaultTunnelError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": exc.code, "message": exc.detail},
+        ) from exc
+
+    return CopilotHarnessDTO(
+        exists=True,
+        source="v4_markdown",
+        version=harness.version,
+        llm_chat_model=harness.llm_chat_model,
+        llm_vision_model=harness.llm_vision_model,
+        hardware_profile=harness.hardware_profile,
+        timeout_budget_s=harness.timeout_budget_s,
+        router_timeout_s=harness.router_timeout_s,
+        synthesis_max_tokens=harness.synthesis_max_tokens,
+        body=harness.body,
     )
+
+
+@router.get("/skills", response_model=CopilotSkillsListOut)
+async def llistar_copilot_skills(
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "ADMIN", "ENGINYER", "SECRETARIA"])),
+) -> CopilotSkillsListOut:
+    """Llista totes les skills declaratives (`09_copilot_ia/skills/*/SKILL.md`) del disc sobirà."""
+    from app.services.copilot.schemas import (
+        parse_markdown_frontmatter,
+        parse_skill_frontmatter_safe,
+    )
+    from app.services.copilot.tools_registry import TOOL_REGISTRY
+    from app.services.vault_tunnel import VaultTunnelError
+
+    empresa_id = aplicar_tenant_context(claims)
+    rol = str(claims.get("rol") or "BOSS").upper()
+    available_tools = [
+        {
+            "name": spec.name,
+            "description": spec.description,
+            "domain": spec.subagent_id,
+            "allowed_roles": sorted(spec.allowed_roles),
+        }
+        for spec in sorted(TOOL_REGISTRY.values(), key=lambda s: (s.subagent_id, s.name))
+    ]
+
+    try:
+        idx_resp = await SovereignStorageGateway.llegir_copilot_index(empresa_id)
+    except VaultTunnelError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": exc.code, "message": exc.detail},
+        ) from exc
+
+    raw_entries = idx_resp.get("skills_index") or []
+    allowed_names = frozenset(TOOL_REGISTRY.keys())
+    parsed_metas = []
+    for entry in raw_entries:
+        if not isinstance(entry, dict):
+            continue
+        fm = parse_skill_frontmatter_safe(
+            str(entry.get("id") or ""),
+            str(entry.get("frontmatter_raw") or ""),
+            allowed_tool_names=allowed_names,
+        )
+        if fm is None:
+            continue
+        # BOSS/ADMIN veuen també skills desactivades per poder-les editar; altres rols només les seves
+        if rol not in ("BOSS", "ADMIN", "SUPERADMIN") and not fm.is_allowed_for_role(rol):
+            continue
+        parsed_metas.append(fm)
+
+    ids_to_read = [m.id for m in parsed_metas]
+    raw_bodies: Dict[str, str] = {}
+    if ids_to_read:
+        try:
+            raw_bodies = await SovereignStorageGateway.llegir_copilot_skills(empresa_id, ids_to_read)
+        except VaultTunnelError:
+            raw_bodies = {}
+
+    skills_out: List[CopilotSkillDTO] = []
+    for fm in parsed_metas:
+        raw_md = raw_bodies.get(fm.id, "")
+        try:
+            _m, body_txt = parse_markdown_frontmatter(raw_md)
+        except ValueError:
+            body_txt = raw_md.strip()
+        skills_out.append(
+            CopilotSkillDTO(
+                id=fm.id,
+                tipus=fm.tipus,
+                allowed_roles=list(fm.allowed_roles),
+                trigger=fm.trigger,
+                anti_trigger=fm.anti_trigger,
+                tools=list(fm.tools),
+                assets=list(fm.assets),
+                requires_body_before_call=fm.requires_body_before_call,
+                enabled=fm.enabled,
+                body=body_txt,
+            )
+        )
+
+    src = "v4_markdown" if (idx_resp.get("harness_md") or skills_out) else (
+        "legacy_json_fallback" if idx_resp.get("has_legacy_profile") else "none"
+    )
+    return CopilotSkillsListOut(source=src, skills=skills_out, available_tools=available_tools)
+
+
+@router.put("/skills/{skill_id}", response_model=CopilotSkillDTO)
+async def desar_copilot_skill_endpoint(
+    skill_id: str,
+    payload: CopilotSkillDTO,
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "ADMIN"])),
+) -> CopilotSkillDTO:
+    """Crea o actualitza atòmicament `09_copilot_ia/skills/<skill_id>/SKILL.md` al disc sobirà."""
+    from app.services.copilot.schemas import (
+        SkillFrontmatter,
+        is_valid_skill_id,
+        render_skill_markdown,
+    )
+    from app.services.copilot.tools_registry import TOOL_REGISTRY
+    from app.services.vault_tunnel import VaultTunnelError
+
+    empresa_id = aplicar_tenant_context(claims)
+    sid = (skill_id or "").strip()
+    if not is_valid_skill_id(sid):
+        raise HTTPException(
+            status_code=422,
+            detail="Identificador de skill invàlid (només minúscules a-z, dígits, '_' o '-').",
+        )
+
+    tipus_clean = "context" if str(payload.tipus).strip().lower() == "context" else "operativa"
+    clean_tools = (
+        []
+        if tipus_clean == "context"
+        else [t for t in payload.tools if t in TOOL_REGISTRY]
+    )
+    try:
+        fm = SkillFrontmatter(
+            id=sid,
+            tipus=tipus_clean,
+            allowed_roles=payload.allowed_roles,
+            trigger=payload.trigger,
+            anti_trigger=payload.anti_trigger,
+            tools=clean_tools,
+            assets=payload.assets,
+            requires_body_before_call=payload.requires_body_before_call,
+            enabled=payload.enabled,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Frontmatter invàlid: {exc}") from exc
+
+    try:
+        await SovereignStorageGateway.desar_copilot_skill(
+            empresa_id, sid, render_skill_markdown(fm, payload.body)
+        )
+    except VaultTunnelError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": exc.code, "message": exc.detail},
+        ) from exc
+
+    return CopilotSkillDTO(
+        id=fm.id,
+        tipus=fm.tipus,
+        allowed_roles=list(fm.allowed_roles),
+        trigger=fm.trigger,
+        anti_trigger=fm.anti_trigger,
+        tools=list(fm.tools),
+        assets=list(fm.assets),
+        requires_body_before_call=fm.requires_body_before_call,
+        enabled=fm.enabled,
+        body=(payload.body or "").strip(),
+    )
+
+
+@router.delete("/skills/{skill_id}")
+async def eliminar_copilot_skill_endpoint(
+    skill_id: str,
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "ADMIN"])),
+) -> Dict[str, Any]:
+    """Elimina una carpeta de skill del disc sobirà de l'empresa via WSS."""
+    from app.services.copilot.schemas import is_valid_skill_id
+    from app.services.vault_tunnel import VaultTunnelError
+
+    empresa_id = aplicar_tenant_context(claims)
+    sid = (skill_id or "").strip()
+    if not is_valid_skill_id(sid):
+        raise HTTPException(status_code=422, detail="Identificador de skill invàlid.")
+    try:
+        deleted = await SovereignStorageGateway.eliminar_copilot_skill(empresa_id, sid)
+    except VaultTunnelError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": exc.code, "message": exc.detail},
+        ) from exc
+    return {"deleted": deleted, "skill_id": sid}
+
+
+@router.post("/skills/bootstrap")
+async def bootstrap_copilot_skills_endpoint(
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "ADMIN"])),
+) -> Dict[str, Any]:
+    """Inicialitza `Copilot.md` i les 10 skills base de la vertical al disc sobirà (sense esborrar existents)."""
+    from app.services.copilot.templates import initialize_sovereign_copilot_v4
+    from app.services.vault_tunnel import VaultTunnelError
+
+    empresa_id = aplicar_tenant_context(claims)
+    res_emp = await db.execute(select(Empresa).where(Empresa.id == empresa_id))
+    emp = res_emp.scalar_one_or_none()
+    vertical = str(emp.vertical or "SEVALOR") if emp else "SEVALOR"
+    emp_nom = str(emp.nom or "") if emp else ""
+    try:
+        res = await initialize_sovereign_copilot_v4(
+            empresa_id=empresa_id,
+            vertical=vertical,
+            empresa_nom=emp_nom,
+            overwrite_existing=False,
+        )
+    except VaultTunnelError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": exc.code, "message": exc.detail},
+        ) from exc
+    if not res.get("initialized"):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "TUNEL_OFFLINE", "message": "El PC dedicat de l'empresa està fora de línia."},
+        )
+    return res
+
+
+class SkillProposeIn(BaseModel):
+    instruction: str = ""
+    conversation: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+@router.post("/skills/propose")
+async def proposar_copilot_skill_endpoint(
+    payload: SkillProposeIn,
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "ADMIN"])),
+) -> Dict[str, Any]:
+    """Meta-skill `skill_creator` (HITL): proposa un esborrany de SKILL.md sense escriure a disc."""
+    from app.services.copilot.skill_creator import propose_skill_from_conversation
+
+    empresa_id = aplicar_tenant_context(claims)
+    target_key = empresa_target_key(empresa_id)
+    if not await vault_tunnel_broker.is_online(target_key):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "TUNEL_OFFLINE",
+                "message": "El PC dedicat de l'empresa no està connectat al túnel WSS.",
+            },
+        )
+
+    existing_ids: List[str] = []
+    try:
+        idx = await SovereignStorageGateway.llegir_copilot_index(empresa_id, timeout=6.0)
+        existing_ids = [
+            str(s.get("id"))
+            for s in (idx.get("skills_index") or [])
+            if isinstance(s, dict) and s.get("id")
+        ]
+    except VaultTunnelError:
+        existing_ids = []
+
+    try:
+        res = await propose_skill_from_conversation(
+            empresa_id,
+            instruction=payload.instruction,
+            conversation=payload.conversation,
+            existing_skill_ids=existing_ids,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except VaultTunnelError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": exc.code, "message": exc.detail},
+        ) from exc
+
+    return res.model_dump()
 
 
 @router.post("/xat")
@@ -1136,7 +1582,7 @@ async def consultar_xat_tecnic(
 
     usuari_nom = claims.get("nom") or None
 
-    resposta = await copilot_dispatcher.dispatch(
+    resposta = await copilot_engine.dispatch(
         pregunta=dades.pregunta,
         db=db,
         empresa_id=empresa_id,
@@ -1146,6 +1592,8 @@ async def consultar_xat_tecnic(
         context_id=dades.context_id,
         vertical=vertical,
         historial=dades.historial,
+        default_skill_id=dades.default_skill_id,
+        imatge_b64=dades.imatge_b64,
     )
     return resposta
 

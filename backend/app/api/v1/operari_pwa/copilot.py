@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.db import get_db_with_tenant_context
 from app.core.security import get_current_user_claims, require_roles
 from app.models.models import Empresa
-from app.services.subagents.dispatcher import copilot_dispatcher
+from app.services.copilot.engine import copilot_engine
 
 router = APIRouter(
     prefix="/operari/copilot",
@@ -27,6 +27,7 @@ class OperariConsultaXatIn(BaseModel):
     imatge_b64: Optional[str] = None
     historial: Optional[List[Dict[str, Any]]] = None
     context_id: Optional[str] = None
+    default_skill_id: Optional[str] = None
 
 
 @router.post("/xat")
@@ -52,7 +53,7 @@ async def consultar_copilot_operari(
 
     usuari_nom = claims.get("nom") or claims.get("email")
 
-    return await copilot_dispatcher.dispatch(
+    return await copilot_engine.dispatch(
         pregunta=dades.pregunta,
         db=db,
         empresa_id=empresa_id,
@@ -63,5 +64,7 @@ async def consultar_copilot_operari(
         vertical=vertical,
         historial=dades.historial,
         allow_operari=True,
+        default_skill_id=dades.default_skill_id,
+        imatge_b64=dades.imatge_b64,
     )
 

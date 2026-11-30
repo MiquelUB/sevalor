@@ -45,23 +45,29 @@ if str(BACKEND_DIR) not in sys.path:
 from datetime import datetime  # noqa: E402
 from zoneinfo import ZoneInfo  # noqa: E402
 
-from app.services.copilot_config_service import build_default_vertical_prompt  # noqa: E402
+from app.services.copilot.engine import (  # noqa: E402
+    MASTER_PROMPT_TEXT,
+    CopilotEngine,
+    _es_salutacio_pura,
+    build_static_synthesis_system_prompt,
+)
+from app.services.copilot.schemas import SkillFrontmatter  # noqa: E402
+from app.services.copilot.templates import (  # noqa: E402
+    build_default_harness,
+    build_default_skills_bundle,
+)
+from app.services.copilot.tools_registry import (  # noqa: E402
+    ToolSpec,
+    build_skill_router_json_schema,
+    get_specs_for_tool_names,
+    validate_tool_args,
+)
 from app.services.llm_utils import (  # noqa: E402
     apply_qwen3_no_think,
     conte_narracio_eina,
     escape_data_block,
     strip_think,
     xifres_inventades,
-)
-from app.services.subagents.dispatcher import (  # noqa: E402
-    ROUTER_SYSTEM_PROMPT,
-    SYNTH_CONTRACT_RULES,
-    CopilotDispatcher,
-)
-from app.services.subagents.tools_registry import (  # noqa: E402
-    ToolSpec,
-    build_router_json_schema,
-    validate_tool_args,
 )
 
 
@@ -601,13 +607,28 @@ async def _call_router_live(
     base_url: str,
     model: str,
     query: str,
+    skills_index: Sequence[SkillFrontmatter],
     active_specs: Sequence[ToolSpec],
     timeout_s: float,
 ) -> tuple[List[Dict[str, Any]], float, Optional[str]]:
-    """Executa l'Etapa 1 (Router JSON estructurat) idèntica a `dispatcher.py`."""
-    schema = build_router_json_schema(active_specs)
+    """Executa el Torn 1 (Router JSON estructurat v4 amb índex YAML de skills + tools)."""
+    schema = build_skill_router_json_schema(
+        skill_ids=[s.id for s in skills_index],
+        specs=active_specs,
+    )
+    skills_lines = "\n".join(
+        f"- {s.id} ({s.tipus}): trigger={s.trigger}"
+        + (f" | anti_trigger={s.anti_trigger}" if s.anti_trigger else "")
+        + (f" | tools={','.join(s.tools)}" if s.tools else "")
+        for s in skills_index
+    )
     tools_desc = "\n".join(f"- {s.name}: {s.description}" for s in active_specs)
-    sys_msg = f"{ROUTER_SYSTEM_PROMPT}\n\nEines disponibles:\n{tools_desc}"
+    sys_msg = (
+        f"{MASTER_PROMPT_TEXT}\n\n"
+        f"ÍNDEX DE SKILLS DISPONIBLES:\n{skills_lines}\n\n"
+        f"EINES DISPONIBLES:\n{tools_desc}\n\n"
+        "Retorna exclusivament un JSON vàlid amb {\"skills\": [...], \"calls\": [{\"tool\": ..., \"args\": {...}}]}."
+    )
     payload: Dict[str, Any] = {
         "model": model,
         "messages": apply_qwen3_no_think(
@@ -622,7 +643,7 @@ async def _call_router_live(
         "response_format": {
             "type": "json_schema",
             "json_schema": {
-                "name": "sevalor_tool_plan",
+                "name": "sevalor_skill_router_plan",
                 "strict": True,
                 "schema": schema,
             },
@@ -670,8 +691,11 @@ async def _call_synthesis_live(
     fixture_result: Dict[str, Any],
     timeout_s: float,
 ) -> tuple[str, float, Optional[str]]:
-    """Executa l'Etapa 2 (Síntesi sense tools) amb prefix estàtic cachejable."""
-    static_prompt = f"{build_default_vertical_prompt(vertical)}\n\n{SYNTH_CONTRACT_RULES}"
+    """Executa el Torn 2 (Síntesi sense tools) amb prefix estàtic cachejable `Copilot.md`."""
+    harness = build_default_harness(vertical, empresa_nom="Empresa Eval SL")
+    static_prompt = build_static_synthesis_system_prompt(
+        harness, empresa_nom="Empresa Eval SL", vertical_efectiva=vertical
+    )
     dades_json = json.dumps(fixture_result, ensure_ascii=False)
     user_msg = (
         f"Pregunta de l'usuari: {query}\n\n"
@@ -716,7 +740,7 @@ async def run_evaluation(
     limit: Optional[int],
     router_timeout_override: Optional[float] = None,
 ) -> Dict[str, Any]:
-    dispatcher = CopilotDispatcher()
+    engine = CopilotEngine()
     cases = list(EVAL_CASES)
     if vertical_filter:
         vf = vertical_filter.strip().upper()
@@ -740,14 +764,30 @@ async def run_evaluation(
             resolved_model = await _detect_first_model(client, base_url)
 
         for case in cases:
-            # 1. Selecció de subagents i RBAC reals del dispatcher
-            selected, es_domini_operatiu = dispatcher.select_active_subagents(case.query, case.rol)
-            selected_ids = [s.id for s in selected]
-            active_specs, _tool_map = dispatcher._get_active_specs(selected, case.rol)
+            # 1. Índex de skills v4 i doble barrera RBAC reals del CopilotEngine
+            bundle = build_default_skills_bundle(case.vertical)
+            skills_index = [
+                fm for fm, _body in bundle if fm.enabled and fm.is_allowed_for_role(case.rol)
+            ]
+            selected_ids = [s.id for s in skills_index]
+            tool_names: List[str] = []
+            for sk in skills_index:
+                if sk.tipus == "operativa":
+                    for tn in sk.tools:
+                        if tn not in tool_names:
+                            tool_names.append(tn)
+            active_specs = get_specs_for_tool_names(tool_names, caller_role=case.rol)
             allowed_tools = [s.name for s in active_specs]
+            es_domini_operatiu = (
+                not _es_salutacio_pura(case.query)
+                and not (
+                    engine.es_pregunta_economica(case.query)
+                    and case.rol.upper() not in ("BOSS", "ADMIN", "SUPERADMIN")
+                )
+            )
 
             if case.is_greeting:
-                is_greet_ok = not es_domini_operatiu
+                is_greet_ok = _es_salutacio_pura(case.query)
                 results.append(
                     CaseEvalResult(
                         case_id=case.id,
@@ -808,7 +848,13 @@ async def run_evaluation(
             err: Optional[str] = None
             if active_specs and es_domini_operatiu:
                 calls, router_ms, err = await _call_router_live(
-                    client, base_url, resolved_model, case.query, active_specs, router_timeout
+                    client,
+                    base_url,
+                    resolved_model,
+                    case.query,
+                    skills_index,
+                    active_specs,
+                    router_timeout,
                 )
 
             predicted_tools: List[str] = []

@@ -203,25 +203,29 @@ async def test_action_llm_chat_strips_internal_fields_and_reports_health(tmp_pat
 
 @pytest.mark.asyncio
 async def test_ocr_vision_strips_think_block_uses_low_priority_and_vision_model(monkeypatch):
-    """`_cridar_ia_vision` neteja `<think>{...}</think>` abans del JSON, envia `_sevalor_priority=LOW` i usa `llm_vision_model`."""
+    """`_cridar_ia_vision` neteja `<think>{...}</think>` abans del JSON, envia `_sevalor_priority=LOW` i usa `llm_vision_model` de Copilot.md."""
     from app.services import ocr_service
-    from app.services.copilot_config_service import invalidate_copilot_config_cache
+    from app.services.sovereign_storage import SovereignStorageGateway
 
     emp_id = uuid.uuid4()
-    invalidate_copilot_config_cache(emp_id)
     captured_payloads: List[Dict[str, Any]] = []
 
     async def fake_is_online(target_key: str) -> bool:
         return True
 
-    async def fake_json_get_list(target_key: str, subcarpeta: str, *, timeout: float = 10.0):
-        return [
-            {
-                "id": "copilot_profile",
-                "llm_chat_model": "qwen3.5-9b",
-                "llm_vision_model": "qwen2.5-vl-7b-instruct-sovereign",
-            }
-        ]
+    async def fake_llegir_copilot_index(empresa_id, *, timeout: float = 8.0):
+        return {
+            "harness_md": (
+                "---\n"
+                "version: 4\n"
+                "llm_chat_model: qwen3-4b\n"
+                "llm_vision_model: qwen2.5-vl-7b-instruct-sovereign\n"
+                "---\n"
+                "# Harness OCR Test\n"
+            ),
+            "skills_index": [],
+            "has_legacy_profile": False,
+        }
 
     async def fake_call_llm_chat(target_key: str, payload: Dict[str, Any], *, timeout: float = 45.0):
         captured_payloads.append(dict(payload))
@@ -239,7 +243,11 @@ async def test_ocr_vision_strips_think_block_uses_low_priority_and_vision_model(
         }
 
     monkeypatch.setattr(ocr_service.vault_tunnel_broker, "is_online", fake_is_online)
-    monkeypatch.setattr(ocr_service.vault_tunnel_broker, "json_get_list", fake_json_get_list)
+    monkeypatch.setattr(
+        SovereignStorageGateway,
+        "llegir_copilot_index",
+        classmethod(lambda cls, empresa_id, timeout=8.0: fake_llegir_copilot_index(empresa_id, timeout=timeout)),
+    )
     monkeypatch.setattr(ocr_service.vault_tunnel_broker, "call_llm_chat", fake_call_llm_chat)
 
     parsed = await ocr_service._cridar_ia_vision(
@@ -285,7 +293,7 @@ def test_legacy_copilot_engine_removed_and_public_helpers_preserved():
 @pytest.mark.asyncio
 async def test_subagent_flota_zero_sql_fallback_when_sovereign_disk_empty(monkeypatch):
     """`SubagentFlotaDespatx` mai fa fallback SQL contra PostgreSQL quan el disc sobirà és buit."""
-    from app.services.subagents.subagent_flota_despatx import SubagentFlotaDespatx
+    from app.services.copilot.handlers.flota import SubagentFlotaDespatx
 
     sub = SubagentFlotaDespatx()
     emp_id = uuid.uuid4()

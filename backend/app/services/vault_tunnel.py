@@ -45,6 +45,12 @@ ALLOWED_TUNNEL_ACTIONS: frozenset[str] = frozenset(
         "backup_daily",
         "llm_models",
         "llm_chat",
+        "copilot_read_index",
+        "copilot_read_skills",
+        "copilot_read_asset",
+        "copilot_write_harness",
+        "copilot_write_skill",
+        "copilot_delete_skill",
         "ping",
     }
 )
@@ -944,6 +950,95 @@ class VaultTunnelBroker:
         if priority:
             payload["_sevalor_priority"] = str(priority).strip().upper()
         return await self.call(target_key, "llm_chat", payload, timeout=timeout)
+
+    async def copilot_read_index(
+        self,
+        target_key: str,
+        *,
+        timeout: float = 10.0,
+    ) -> Dict[str, Any]:
+        """Recupera en 1 sola crida WSS `Copilot.md` i només els frontmatters YAML de `skills/`."""
+        return await self.call(target_key, "copilot_read_index", {}, timeout=timeout)
+
+    async def copilot_read_skills(
+        self,
+        target_key: str,
+        skill_ids: List[str],
+        *,
+        timeout: float = 10.0,
+    ) -> Dict[str, str]:
+        """Llegeix en 1 sola crida WSS els cossos complets `SKILL.md` dels IDs demanats."""
+        res = await self.call(
+            target_key,
+            "copilot_read_skills",
+            {"skill_ids": list(skill_ids)},
+            timeout=timeout,
+        )
+        skills = res.get("skills")
+        return {str(k): str(v) for k, v in skills.items()} if isinstance(skills, dict) else {}
+
+    async def copilot_read_asset(
+        self,
+        target_key: str,
+        skill_id: str,
+        asset_path: str,
+        *,
+        timeout: float = 10.0,
+    ) -> str:
+        """Llegeix un asset textual (`exemples/` o `plantilles/`) d'una skill del disc sobirà."""
+        res = await self.call(
+            target_key,
+            "copilot_read_asset",
+            {"skill_id": skill_id, "asset_path": asset_path},
+            timeout=timeout,
+        )
+        return str(res.get("content") or "")
+
+    async def copilot_write_harness(
+        self,
+        target_key: str,
+        content: str,
+        *,
+        timeout: float = 12.0,
+    ) -> Dict[str, Any]:
+        """Escriu atòmicament `09_copilot_ia/prompt_sistema/Copilot.md` via túnel WSS."""
+        return await self.call(
+            target_key,
+            "copilot_write_harness",
+            {"content": content},
+            timeout=timeout,
+        )
+
+    async def copilot_write_skill(
+        self,
+        target_key: str,
+        skill_id: str,
+        content: str,
+        *,
+        assets: Optional[Dict[str, str]] = None,
+        timeout: float = 12.0,
+    ) -> Dict[str, Any]:
+        """Escriu atòmicament `09_copilot_ia/skills/<skill_id>/SKILL.md` (i assets opcionals)."""
+        payload: Dict[str, Any] = {"skill_id": skill_id, "content": content}
+        if assets:
+            payload["assets"] = assets
+        return await self.call(target_key, "copilot_write_skill", payload, timeout=timeout)
+
+    async def copilot_delete_skill(
+        self,
+        target_key: str,
+        skill_id: str,
+        *,
+        timeout: float = 10.0,
+    ) -> bool:
+        """Elimina una skill del disc sobirà via túnel WSS."""
+        res = await self.call(
+            target_key,
+            "copilot_delete_skill",
+            {"skill_id": skill_id},
+            timeout=timeout,
+        )
+        return bool(res.get("deleted", False))
 
 
 vault_tunnel_broker = VaultTunnelBroker()

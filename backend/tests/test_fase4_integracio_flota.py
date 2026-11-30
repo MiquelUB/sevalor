@@ -19,7 +19,7 @@ from app.api.v1.gestio.flota import VehicleCreate, VehicleResponse, _build_vehic
 from app.api.v1.operari_pwa.vehicles import validar_assignacio_vehicle_operari
 from app.models.models import Usuari, Vehicle
 from app.services.flota_service import validar_permis_conduir
-from app.services.subagents.subagent_flota_despatx import SubagentFlotaDespatx
+from app.services.copilot.handlers.flota import SubagentFlotaDespatx
 
 
 def test_vehicle_apte_assignacio_pwa_property():

@@ -414,8 +414,10 @@ async def test_pressupost_codi_client_excavadora_hores_cost_eines_operaris_i_ia_
     """Verifica codi client, dades contacte, multi-slot vehicle+excavadora/hores, cost eines, operaris Cost/Hora i generar-ia JSON."""
     from app.core.security import create_access_token
     from app.models.models import Usuari
-    from app.services.copilot_config_service import save_strict_copilot_config
-    from tests.wss_test_helpers import live_empresa_wss_context
+    from tests.wss_test_helpers import (
+        live_empresa_wss_context,
+        save_test_copilot_v4 as save_strict_copilot_config,
+    )
 
     _, empresa_id = boss_token
     emp_uuid = uuid.UUID(empresa_id)

@@ -335,7 +335,7 @@ async def actualitzar_dades_empresa(
     await db.commit()
 
     if empresa_id:
-        from app.services.subagents.dispatcher import invalidate_empresa_meta_cache_async
+        from app.services.copilot.engine import invalidate_empresa_meta_cache_async
 
         await invalidate_empresa_meta_cache_async(empresa_id)
 

@@ -180,43 +180,17 @@ async def _cridar_ia_vision(
         logger.info("Túnel WSS fora de línia per a OCR (%s). S'aplica extracció directa.", target_key)
         return None
 
-    # Resoldre `llm_vision_model` del perfil sobirà de l'empresa al PC (caché o disc) amb fallback segur
+    # Resoldre `llm_vision_model` del Harness sobirà (`Copilot.md`) al PC amb fallback segur
     vision_model_override = ""
     try:
-        from app.services.copilot_config_service import (
-            PROFILE_ITEM_ID,
-            get_cached_copilot_profile_sync,
-        )
+        from app.services.copilot.sovereign_loader import load_harness_optional
 
-        cached_profile = get_cached_copilot_profile_sync(emp_target_str)
-        if cached_profile is not None:
-            vision_model_override = cached_profile.effective_vision_model
-        else:
-            raw_profiles = await vault_tunnel_broker.json_get_list(
-                target_key, "09_copilot_ia/prompt_sistema", timeout=2.0
-            )
-            if isinstance(raw_profiles, list) and raw_profiles:
-                pdoc = next(
-                    (
-                        d
-                        for d in raw_profiles
-                        if isinstance(d, dict) and str(d.get("id") or "") == PROFILE_ITEM_ID
-                    ),
-                    raw_profiles[0] if isinstance(raw_profiles[0], dict) else None,
-                )
-                if isinstance(pdoc, dict):
-                    raw_vis = str(pdoc.get("llm_vision_model") or "").strip()
-                    if raw_vis:
-                        vision_model_override = raw_vis
-                    else:
-                        raw_chat = str(
-                            pdoc.get("llm_chat_model") or pdoc.get("llm_model") or ""
-                        ).strip()
-                        if "-vl-" in raw_chat.lower() or "vision" in raw_chat.lower():
-                            vision_model_override = raw_chat
+        harness = await load_harness_optional(emp_target_str)
+        if harness is not None:
+            vision_model_override = harness.effective_vision_model
     except Exception as exc:
         logger.warning(
-            "No s'ha pogut resoldre llm_vision_model del perfil sobirà (empresa=%s), s'aplica fallback: %s",
+            "No s'ha pogut resoldre llm_vision_model del Harness sobirà (empresa=%s), s'aplica fallback: %s",
             emp_target_str,
             exc,
         )

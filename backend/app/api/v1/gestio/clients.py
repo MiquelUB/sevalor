@@ -15,10 +15,10 @@ from app.core.db import get_db_with_tenant_context
 from app.core.security import require_roles
 from app.models.models import Client, Finca
 from app.services.codis_service import generar_seguent_codi
+from app.services.copilot.engine import copilot_engine
 from app.services.csv_service import CsvImportResult, generate_csv_content
 from app.services.pressupost_service import parsejar_adreca_fiscal
 from app.services.sovereign_storage import SovereignStorageGateway
-from app.services.subagents.dispatcher import copilot_dispatcher
 
 logger = logging.getLogger("sevalor.clients")
 
@@ -828,7 +828,7 @@ async def importar_clients_csv(
     rol = str(claims.get("rol", "")).upper()
 
     # Delegar l'extracció i mapeig semàntic al Copilot (estructura agent/subagents)
-    extraction = await copilot_dispatcher.extraure_clients_csv(
+    extraction = await copilot_engine.extraure_clients_csv(
         db=db,
         empresa_id=emp_uuid,
         csv_bytes=content,

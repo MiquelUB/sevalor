@@ -1508,6 +1508,97 @@ class SovereignStorageGateway:
                 return False
         return False
 
+    # ------------------------------------------------------------------
+    # Copilot v4.0 Declaratiu (Copilot.md + 09_copilot_ia/skills/*)
+    # Operen en trànsit sobre WSS pur (Zero-Storage Hetzner, sense tocar PG)
+    # ------------------------------------------------------------------
+
+    @classmethod
+    async def llegir_copilot_index(
+        cls,
+        empresa_id: str | uuid.UUID,
+        *,
+        timeout: float = 10.0,
+    ) -> Dict[str, Any]:
+        """Recupera en 1 sola crida WSS `Copilot.md` + frontmatters YAML de totes les skills."""
+        target_key = empresa_target_key(empresa_id)
+        return await vault_tunnel_broker.copilot_read_index(target_key, timeout=timeout)
+
+    @classmethod
+    async def llegir_copilot_skills(
+        cls,
+        empresa_id: str | uuid.UUID,
+        skill_ids: List[str],
+        *,
+        timeout: float = 10.0,
+    ) -> Dict[str, str]:
+        """Llegeix en 1 sola crida WSS els cossos complets `SKILL.md` dels IDs demanats."""
+        if not skill_ids:
+            return {}
+        target_key = empresa_target_key(empresa_id)
+        return await vault_tunnel_broker.copilot_read_skills(
+            target_key, skill_ids, timeout=timeout
+        )
+
+    @classmethod
+    async def llegir_copilot_asset(
+        cls,
+        empresa_id: str | uuid.UUID,
+        skill_id: str,
+        asset_path: str,
+        *,
+        timeout: float = 10.0,
+    ) -> str:
+        """Llegeix un asset textual (`exemples/` o `plantilles/`) d'una skill del disc sobirà."""
+        target_key = empresa_target_key(empresa_id)
+        return await vault_tunnel_broker.copilot_read_asset(
+            target_key, skill_id, asset_path, timeout=timeout
+        )
+
+    @classmethod
+    async def desar_copilot_harness(
+        cls,
+        empresa_id: str | uuid.UUID,
+        content: str,
+        *,
+        timeout: float = 12.0,
+    ) -> Dict[str, Any]:
+        """Desa `09_copilot_ia/prompt_sistema/Copilot.md` al disc sobirà de l'empresa via WSS."""
+        target_key = empresa_target_key(empresa_id)
+        return await vault_tunnel_broker.copilot_write_harness(
+            target_key, content, timeout=timeout
+        )
+
+    @classmethod
+    async def desar_copilot_skill(
+        cls,
+        empresa_id: str | uuid.UUID,
+        skill_id: str,
+        content: str,
+        *,
+        assets: Optional[Dict[str, str]] = None,
+        timeout: float = 12.0,
+    ) -> Dict[str, Any]:
+        """Desa `09_copilot_ia/skills/<skill_id>/SKILL.md` (i assets segurs) via WSS."""
+        target_key = empresa_target_key(empresa_id)
+        return await vault_tunnel_broker.copilot_write_skill(
+            target_key, skill_id, content, assets=assets, timeout=timeout
+        )
+
+    @classmethod
+    async def eliminar_copilot_skill(
+        cls,
+        empresa_id: str | uuid.UUID,
+        skill_id: str,
+        *,
+        timeout: float = 10.0,
+    ) -> bool:
+        """Elimina una carpeta de skill del disc sobirà de l'empresa via WSS."""
+        target_key = empresa_target_key(empresa_id)
+        return await vault_tunnel_broker.copilot_delete_skill(
+            target_key, skill_id, timeout=timeout
+        )
+
 
 class SuperadminStorageGateway:
     """Passarel·la exclusiva del propietari SaaS cap al seu disc dur dedicat via Túnel WSS Únic (ADR-001)."""

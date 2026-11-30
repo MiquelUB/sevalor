@@ -1344,16 +1344,44 @@ async def crear_nou_tenant(
         )
 
     if agent_prompt_final:
-        from app.services.copilot_config_service import save_strict_copilot_config
-
-        await save_strict_copilot_config(
-            db=db,
-            empresa_id=nou_id,
-            system_prompt=agent_prompt_final,
-            rag_prompt="",
-            subagent_prompts={},
-            llm_model="",
+        from app.services.copilot.schemas import render_harness_markdown
+        from app.services.copilot.templates import (
+            build_default_harness,
+            initialize_sovereign_copilot_v4,
         )
+
+        init_ok = False
+        try:
+            init_res = await initialize_sovereign_copilot_v4(
+                empresa_id=nou_id,
+                vertical=payload.vertical,
+                empresa_nom=nova_empresa.nom,
+                custom_prompt=agent_prompt_final,
+                overwrite_existing=True,
+            )
+            init_ok = bool(init_res.get("initialized"))
+        except Exception as exc_v4:
+            logger.warning("Inicialització Copilot v4 pendent d'enllaç WSS (empresa=%s): %s", nou_id, exc_v4)
+
+        # Si el PC encara no s'ha connectat al minut 0, encuem Copilot.md xifrat (SVENC1:)
+        # a la cua de trànsit efímera per drenar-lo automàticament en connectar el túnel WSS
+        if not init_ok:
+            try:
+                harness_init = build_default_harness(
+                    payload.vertical,
+                    empresa_nom=nova_empresa.nom,
+                    custom_prompt=agent_prompt_final,
+                )
+                await SovereignStorageGateway.pujar_fitxer_binari(
+                    db,
+                    nou_id,
+                    "copilot_prompt",
+                    "Copilot.md",
+                    render_harness_markdown(harness_init).encode("utf-8"),
+                    content_type="text/markdown",
+                )
+            except Exception as exc_q:
+                logger.warning("No s'ha pogut encuar Copilot.md inicial (empresa=%s): %s", nou_id, exc_q)
 
     # Persistència immediata al Disc Dur Sobirà del Client (Minut 1)
     logotip_vault_path: Optional[str] = None

@@ -337,7 +337,7 @@ async def test_cross_03_coherencia_pressupost_telegram_copilot(admin_session, bo
     admin_session.add(pressupost)
     await admin_session.flush()
 
-    from app.services.copilot_config_service import save_strict_copilot_config
+    from tests.wss_test_helpers import save_test_copilot_v4 as save_strict_copilot_config
 
     await save_strict_copilot_config(
         db=admin_session,
@@ -422,7 +422,7 @@ async def test_cross_04_consistencia_estoc_magatzem_picking_copilot(admin_sessio
     admin_session.add(empresa)
     await admin_session.flush()
 
-    from app.services.copilot_config_service import save_strict_copilot_config
+    from tests.wss_test_helpers import save_test_copilot_v4 as save_strict_copilot_config
 
     await save_strict_copilot_config(
         db=admin_session,

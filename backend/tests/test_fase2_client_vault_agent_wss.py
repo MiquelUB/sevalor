@@ -228,7 +228,7 @@ async def test_fase2_agent_subprocess_real_wss_end_to_end_empresa_i_llm(tmp_path
     disk_a = tmp_path / "empresa_disc_a"
     disk_b = tmp_path / "empresa_disc_b"
 
-    from app.services.copilot_config_service import save_strict_copilot_config
+    from tests.wss_test_helpers import save_test_copilot_v4 as save_strict_copilot_config
 
     async with AsyncSessionLocal() as session:
         await save_strict_copilot_config(

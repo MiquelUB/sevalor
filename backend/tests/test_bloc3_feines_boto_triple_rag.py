@@ -577,7 +577,7 @@ async def test_bloc3_pressupost_ia_boto_triple_503_vs_200_i_rag(
         assert res_offline.status_code == 503
 
         # Amb Túnel WSS real connectat + catàleg real al disc -> 200 PENDENT_AUDITORIA
-        from app.services.copilot_config_service import save_strict_copilot_config
+        from tests.wss_test_helpers import save_test_copilot_v4 as save_strict_copilot_config
 
         await save_strict_copilot_config(
             db=admin_session,

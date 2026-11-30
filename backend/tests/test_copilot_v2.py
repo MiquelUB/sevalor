@@ -20,38 +20,45 @@ from fastapi import HTTPException
 from sqlalchemy import select
 
 from app.models.models import ConsultaXatCopilot, Empresa, Usuari
-from app.services.sovereign_storage import SovereignStorageGateway
-from app.services.subagents import (
-    CopilotDispatcher,
+from app.services.copilot.engine import CopilotEngine
+from app.services.copilot.handlers import (
     SubagentFlotaDespatx,
     SubagentGeneralRag,
     SubagentLogisticaEstoc,
     SubagentPlanificacioEquip,
 )
+from app.services.copilot.templates import build_default_skills_bundle
+from app.services.sovereign_storage import SovereignStorageGateway
 
 
 @pytest.mark.asyncio
 async def test_scoring_top2_routing():
-    """Verifica que el routing ponderat classifica adequadament consultes compostes i específiques."""
-    dispatcher = CopilotDispatcher()
+    """Verifica que el motor v4 classifica adequadament consultes per domini i respecta RBAC."""
+    engine = CopilotEngine()
+    bundle = [fm for fm, _ in build_default_skills_bundle("SEVALOR")]
 
-    scored_ot = dispatcher.score_subagents("Quines ordres de treball tenim assignades per a avui?", "ENGINYER")
-    assert scored_ot[0][0].id == "subagent_planificacio_equip"
+    def _pick(q: str, rol: str):
+        allowed = [fm for fm in bundle if fm.is_allowed_for_role(rol)]
+        return engine._select_fallback_handler(q, rol, allowed)
 
-    scored_team = dispatcher.score_subagents("Qui ha fitxat avui de la plantilla i quines hores porten?", "ENGINYER")
-    assert scored_team[0][0].id == "subagent_planificacio_equip"
+    h_ot = _pick("Quines ordres de treball tenim assignades per a avui?", "ENGINYER")
+    assert h_ot is not None and h_ot.id == "subagent_planificacio_equip"
 
-    scored_stock = dispatcher.score_subagents("Tenim alguna alerta de ruptura d'estoc o cables al magatzem?", "CAP_DE_MAGATZEM")
-    assert scored_stock[0][0].id == "subagent_logistica_estoc"
+    h_team = _pick("Qui ha fitxat avui de la plantilla i quines hores porten?", "ENGINYER")
+    assert h_team is not None and h_team.id == "subagent_planificacio_equip"
 
-    scored_flota = dispatcher.score_subagents("Quins vehicles estan en ruta i quin consum tenen?", "SECRETARIA")
-    assert scored_flota[0][0].id == "subagent_flota_despatx"
+    h_stock = _pick("Tenim alguna alerta de ruptura d'estoc o cables al magatzem?", "CAP_DE_MAGATZEM")
+    assert h_stock is not None and h_stock.id == "subagent_logistica_estoc"
 
-    scored_marge_eng = dispatcher.score_subagents("Quin marge brut global i diners no facturats tenim?", "ENGINYER")
-    assert all(sub.id != "subagent_auditoria_marge" or score < 0 for sub, score in scored_marge_eng)
+    h_flota = _pick("Quins vehicles estan en ruta i quin consum tenen?", "SECRETARIA")
+    assert h_flota is not None and h_flota.id == "subagent_flota_despatx"
 
-    scored_marge_boss = dispatcher.score_subagents("Quin marge brut global i diners no facturats tenim?", "BOSS")
-    assert scored_marge_boss[0][0].id == "subagent_auditoria_marge"
+    # ENGINYER no pot accedir a auditoria_marge
+    h_marge_eng = _pick("Quin marge brut global i diners no facturats tenim?", "ENGINYER")
+    assert h_marge_eng is None or h_marge_eng.id != "subagent_auditoria_marge"
+
+    h_marge_boss = _pick("Quin marge brut global i diners no facturats tenim?", "BOSS")
+    assert h_marge_boss is not None and h_marge_boss.id == "subagent_auditoria_marge"
 
 
 @pytest.mark.asyncio
@@ -637,7 +644,7 @@ async def test_copilot_dispatcher_dispatch_sovereign(admin_session, tmp_path: Pa
     )
     await admin_session.commit()
 
-    dispatcher = CopilotDispatcher()
+    dispatcher = CopilotEngine()
 
     # 1. Amb node_ia_actiu=False -> HTTP 503 obligatori (Zero Fallback a Hetzner)
     with pytest.raises(HTTPException) as exc_info:
@@ -654,7 +661,7 @@ async def test_copilot_dispatcher_dispatch_sovereign(admin_session, tmp_path: Pa
     emp.node_ia_actiu = True
     await admin_session.commit()
 
-    from app.services.copilot_config_service import save_strict_copilot_config
+    from tests.wss_test_helpers import save_test_copilot_v4 as save_strict_copilot_config
 
     await save_strict_copilot_config(
         db=admin_session,
@@ -662,6 +669,7 @@ async def test_copilot_dispatcher_dispatch_sovereign(admin_session, tmp_path: Pa
         system_prompt="Copilot sobirà de Sovereign Agro SL.",
         rag_prompt="",
         subagent_prompts={},
+        disk_a=tmp_path,
     )
 
     async with live_empresa_wss_context(empresa_id, vault_token, tmp_path, default_reply=""):

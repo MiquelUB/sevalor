@@ -1,4 +1,3 @@
-import hashlib
 import logging
 import uuid
 from datetime import date, datetime, timedelta, timezone
@@ -16,7 +15,7 @@ from app.models.contractes import (
     ContractesMantenimentFinques,
     RevisionsContracte,
 )
-from app.models.models import Client, FacturaCapcalera, FacturaLinia, Finca
+from app.models.models import Client, Finca
 from app.services.economics_service import calculate_mrr
 from app.services.sovereign_storage import SovereignStorageGateway
 
@@ -384,6 +383,7 @@ async def generar_prefactura(
     avui = datetime.now(timezone.utc).date()
 
     from decimal import Decimal
+
     from app.schemas.comptabilitat import FacturaEmissioCreateDTO, FacturaLiniaCreateDTO
     from app.services.economic_suite_service import EconomicSuiteService
 

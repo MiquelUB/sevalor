@@ -88,7 +88,7 @@ async def test_f3_01_tool_calling_stock_real(admin_session, boss_token, tmp_path
     admin_session.add(usuari)
     await admin_session.flush()
 
-    from app.services.copilot_config_service import save_strict_copilot_config
+    from tests.wss_test_helpers import save_test_copilot_v4 as save_strict_copilot_config
 
     await save_strict_copilot_config(
         db=admin_session,
@@ -260,7 +260,7 @@ async def test_f3_02_tool_calling_vehicle_proper(admin_session, boss_token, tmp_
     admin_session.add(ot_b)
     await admin_session.flush()
 
-    from app.services.copilot_config_service import save_strict_copilot_config
+    from tests.wss_test_helpers import save_test_copilot_v4 as save_strict_copilot_config
 
     await save_strict_copilot_config(
         db=admin_session,

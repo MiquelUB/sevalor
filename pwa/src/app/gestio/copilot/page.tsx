@@ -4,16 +4,16 @@ import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import {
   AlertTriangle,
+  BookOpen,
   Bot,
   Camera,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
   Cpu,
   ExternalLink,
   FileText,
   Layers,
   Pencil,
+  Plus,
   RefreshCw,
   Save,
   Search,
@@ -35,65 +35,59 @@ import {
 
 type PestanyaCopilot = "XAT" | "CONFIG" | "RAG" | "GARANTIES" | "INCIDENCIES" | "RECONCILIACIO";
 
-interface CopilotConfigState {
-  system_prompt: string;
-  rag_prompt: string;
-  subagent_prompts: Record<string, string>;
-  subagent_enabled: Record<string, boolean>;
-  contrast_rules: string[];
-  router_hints: string;
-  idiosincrasia: Record<string, string>;
-  synthesis_max_tokens: number;
-  llm_model: string;
+interface CopilotHarnessState {
+  exists: boolean;
+  source: string;
+  version: number;
   llm_chat_model: string;
   llm_vision_model: string;
   hardware_profile: "32GB" | "16GB";
   timeout_budget_s: number;
   router_timeout_s: number;
+  synthesis_max_tokens: number;
+  body: string;
 }
 
-const SUBAGENTS_CATALEG: Array<{ id: string; nom: string; ambit: string }> = [
-  {
-    id: "subagent_planificacio_equip",
-    nom: "Planificació i Equip",
-    ambit: "Ordres de treball, agenda, operaris, fitxatges i plantilla.",
-  },
-  {
-    id: "subagent_logistica_estoc",
-    nom: "Magatzem i Proveïment",
-    ambit: "Estoc real, materials sota mínims, proveïdors i albarans.",
-  },
-  {
-    id: "subagent_flota_despatx",
-    nom: "Flota i Desplaçaments",
-    ambit: "Vehicles, ITV, assegurances, conductors i proximitat GPS.",
-  },
-  {
-    id: "subagent_auditoria_marge",
-    nom: "Auditoria Financera i Marge",
-    ambit: "Imports pendents de facturar, rendibilitat i desviacions (només Direcció).",
-  },
-  {
-    id: "subagent_peritatge_camp",
-    nom: "Peritatge Tècnic de Camp",
-    ambit: "Incidències d'obra, dictàmens HITL i garanties d'equips.",
-  },
-  {
-    id: "subagent_general_rag",
-    nom: "General i RAG Corporatiu",
-    ambit: "Protocols interns, manuals, fitxes de clients i finques.",
-  },
-  {
-    id: "subagent_ocr_vision",
-    nom: "Digitalització OCR",
-    ambit: "Lectura d'albarans, tiquets i documents escanejats.",
-  },
-  {
-    id: "subagent_client_telegram",
-    nom: "Concierge Telegram",
-    ambit: "Comunicació i consultes de clients a través del canal Telegram.",
-  },
-];
+interface CopilotSkillItem {
+  id: string;
+  tipus: "operativa" | "context";
+  allowed_roles: string[];
+  trigger: string;
+  anti_trigger: string;
+  tools: string[];
+  assets: string[];
+  requires_body_before_call: boolean;
+  enabled: boolean;
+  body: string;
+}
+
+interface AvailableToolMeta {
+  name: string;
+  description: string;
+  domain: string;
+  allowed_roles: string[];
+}
+
+interface CopilotSkillsListResp {
+  source: string;
+  skills: CopilotSkillItem[];
+  available_tools: AvailableToolMeta[];
+}
+
+const TOTS_ELS_ROLS = ["BOSS", "ADMIN", "ENGINYER", "SECRETARIA", "OPERARI", "CAP_DE_COLLA"] as const;
+
+const SKILL_BUIDA: CopilotSkillItem = {
+  id: "",
+  tipus: "operativa",
+  allowed_roles: ["BOSS", "ADMIN", "ENGINYER", "SECRETARIA"],
+  trigger: "",
+  anti_trigger: "",
+  tools: [],
+  assets: [],
+  requires_body_before_call: false,
+  enabled: true,
+  body: "# Regles de negoci\n\n# Errors a evitar\n",
+};
 
 interface IaStatusResp {
   estat: string;
@@ -179,26 +173,33 @@ export default function CopilotIAPage() {
   const [iaStatus, setIaStatus] = useState<IaStatusResp | null>(null);
   const [estatNode, setEstatNode] = useState<EstatNodeResp | null>(null);
 
-  // ── 0. CONFIGURACIÓ SOBIRANA DE L'AGENT (Disc Dedicat de l'Empresa) ─────
-  const [copilotConfig, setCopilotConfig] = useState<CopilotConfigState>({
-    system_prompt: "",
-    rag_prompt: "",
-    subagent_prompts: {},
-    subagent_enabled: {},
-    contrast_rules: [],
-    router_hints: "",
-    idiosincrasia: {},
-    synthesis_max_tokens: 700,
-    llm_model: "",
+  // ── 0. CONFIGURACIÓ SOBIRANA COPILOT v4 (`Copilot.md` + `Skills`) ───────
+  const [harness, setHarness] = useState<CopilotHarnessState>({
+    exists: false,
+    source: "none",
+    version: 4,
     llm_chat_model: "",
     llm_vision_model: "",
     hardware_profile: "32GB",
     timeout_budget_s: 24,
     router_timeout_s: 8,
+    synthesis_max_tokens: 700,
+    body: "",
   });
+  const [skills, setSkills] = useState<CopilotSkillItem[]>([]);
+  const [skillsSource, setSkillsSource] = useState<string>("none");
+  const [availableTools, setAvailableTools] = useState<AvailableToolMeta[]>([]);
+  const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
+  const [creatingNewSkill, setCreatingNewSkill] = useState(false);
+  const [skillDraft, setSkillDraft] = useState<CopilotSkillItem>({ ...SKILL_BUIDA });
+  const [confirmDeleteSkillId, setConfirmDeleteSkillId] = useState<string | null>(null);
   const [desantConfig, setDesantConfig] = useState(false);
+  const [desantSkill, setDesantSkill] = useState(false);
+  const [eliminantSkill, setEliminantSkill] = useState(false);
+  const [inicialitzantSkills, setInicialitzantSkills] = useState(false);
+  const [proposantSkill, setProposantSkill] = useState(false);
   const [feedbackConfig, setFeedbackConfig] = useState<{ type: "ok" | "err"; text: string } | null>(null);
-  const [subagentObert, setSubagentObert] = useState<string | null>("subagent_planificacio_equip");
+  const [feedbackSkill, setFeedbackSkill] = useState<{ type: "ok" | "err"; text: string } | null>(null);
 
   // ── 1. XAT Multi-Agent ──────────────────────────────────────────────────
   const [missatgeXat, setMissatgeXat] = useState("");
@@ -256,10 +257,11 @@ export default function CopilotIAPage() {
   const carregarDades = async () => {
     setCarregantInicial(true);
     try {
-      const [st, node, cfg, docs, clis, ots, memoList, alList] = await Promise.all([
+      const [st, node, hResp, sResp, docs, clis, ots, memoList, alList] = await Promise.all([
         apiFetch<IaStatusResp>("/gestio/copilot/ia-status").catch(() => null),
         apiFetch<EstatNodeResp>("/gestio/copilot/estat-node").catch(() => null),
-        apiFetch<CopilotConfigState>("/gestio/copilot/config").catch(() => null),
+        apiFetch<CopilotHarnessState>("/gestio/copilot/harness").catch(() => null),
+        apiFetch<CopilotSkillsListResp>("/gestio/copilot/skills").catch(() => null),
         apiFetch<RagDoc[]>("/gestio/copilot/rag/document").catch(() => []),
         apiFetch<ClientOpt[]>("/gestio/clients?limit=200").catch(() => []),
         apiFetch<FeinaOpt[]>("/gestio/feines?limit=100").catch(() => []),
@@ -268,24 +270,36 @@ export default function CopilotIAPage() {
       ]);
       setIaStatus(st);
       setEstatNode(node);
-      if (cfg) {
-        const hw: "32GB" | "16GB" = cfg.hardware_profile === "16GB" ? "16GB" : "32GB";
-        setCopilotConfig({
-          system_prompt: cfg.system_prompt || "",
-          rag_prompt: cfg.rag_prompt || "",
-          subagent_prompts: cfg.subagent_prompts || {},
-          subagent_enabled: cfg.subagent_enabled || {},
-          contrast_rules: Array.isArray(cfg.contrast_rules) ? cfg.contrast_rules : [],
-          router_hints: cfg.router_hints || "",
-          idiosincrasia: cfg.idiosincrasia || {},
-          synthesis_max_tokens: Number(cfg.synthesis_max_tokens || 700),
-          llm_model: cfg.llm_chat_model || cfg.llm_model || "",
-          llm_chat_model: cfg.llm_chat_model || cfg.llm_model || "",
-          llm_vision_model: cfg.llm_vision_model || "",
+      if (hResp) {
+        const hw: "32GB" | "16GB" = hResp.hardware_profile === "16GB" ? "16GB" : "32GB";
+        setHarness({
+          exists: Boolean(hResp.exists),
+          source: hResp.source || "none",
+          version: Number(hResp.version || 4),
+          llm_chat_model: hResp.llm_chat_model || "",
+          llm_vision_model: hResp.llm_vision_model || "",
           hardware_profile: hw,
-          timeout_budget_s: Number(cfg.timeout_budget_s || (hw === "16GB" ? 30 : 24)),
-          router_timeout_s: Number(cfg.router_timeout_s || (hw === "16GB" ? 12 : 8)),
+          timeout_budget_s: Number(hResp.timeout_budget_s || (hw === "16GB" ? 30 : 24)),
+          router_timeout_s: Number(hResp.router_timeout_s || (hw === "16GB" ? 12 : 8)),
+          synthesis_max_tokens: Number(hResp.synthesis_max_tokens || 700),
+          body: hResp.body || "",
         });
+      }
+      if (sResp) {
+        const list = Array.isArray(sResp.skills) ? sResp.skills : [];
+        setSkills(list);
+        setSkillsSource(sResp.source || "none");
+        setAvailableTools(Array.isArray(sResp.available_tools) ? sResp.available_tools : []);
+        if (!creatingNewSkill) {
+          const current = list.find((s) => s.id === selectedSkillId) || list[0] || null;
+          if (current) {
+            setSelectedSkillId(current.id);
+            setSkillDraft({ ...current });
+          } else {
+            setSelectedSkillId(null);
+            setSkillDraft({ ...SKILL_BUIDA });
+          }
+        }
       }
       setRagDocs(Array.isArray(docs) ? docs : []);
       setClients(Array.isArray(clis) ? clis : []);
@@ -297,69 +311,247 @@ export default function CopilotIAPage() {
     }
   };
 
-  const desarConfiguracioAgent = async (e: React.FormEvent) => {
+  const desarHarnessAgent = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!copilotConfig.system_prompt.trim()) {
+    if (!harness.body.trim()) {
       setFeedbackConfig({
         type: "err",
-        text: "El Prompt del Sistema és obligatori perquè el Copilot pugui operar.",
+        text: "El cos de Copilot.md (identitat i directrius de l'empresa) és obligatori.",
       });
       return;
     }
     setDesantConfig(true);
     setFeedbackConfig(null);
     try {
-      const chatModel = (copilotConfig.llm_chat_model || copilotConfig.llm_model || "").trim();
-      const contrastClean = copilotConfig.contrast_rules
-        .map((r) => r.trim())
-        .filter((r) => r.length > 0);
-      const saved = await apiFetch<CopilotConfigState>("/gestio/copilot/config", {
+      const saved = await apiFetch<CopilotHarnessState>("/gestio/copilot/harness", {
         method: "PUT",
         body: JSON.stringify({
-          system_prompt: copilotConfig.system_prompt.trim(),
-          rag_prompt: copilotConfig.rag_prompt.trim(),
-          subagent_prompts: copilotConfig.subagent_prompts,
-          subagent_enabled: copilotConfig.subagent_enabled,
-          contrast_rules: contrastClean,
-          router_hints: copilotConfig.router_hints.trim(),
-          idiosincrasia: copilotConfig.idiosincrasia,
-          synthesis_max_tokens: copilotConfig.synthesis_max_tokens,
-          llm_model: chatModel,
-          llm_chat_model: chatModel,
-          llm_vision_model: (copilotConfig.llm_vision_model || "").trim(),
-          hardware_profile: copilotConfig.hardware_profile,
-          timeout_budget_s: copilotConfig.timeout_budget_s,
-          router_timeout_s: copilotConfig.router_timeout_s,
+          exists: true,
+          source: "v4_markdown",
+          version: 4,
+          llm_chat_model: harness.llm_chat_model.trim(),
+          llm_vision_model: harness.llm_vision_model.trim(),
+          hardware_profile: harness.hardware_profile,
+          timeout_budget_s: harness.timeout_budget_s,
+          router_timeout_s: harness.router_timeout_s,
+          synthesis_max_tokens: harness.synthesis_max_tokens,
+          body: harness.body.trim(),
         }),
       });
       const hw: "32GB" | "16GB" = saved.hardware_profile === "16GB" ? "16GB" : "32GB";
-      setCopilotConfig({
-        system_prompt: saved.system_prompt || "",
-        rag_prompt: saved.rag_prompt || "",
-        subagent_prompts: saved.subagent_prompts || {},
-        subagent_enabled: saved.subagent_enabled || {},
-        contrast_rules: Array.isArray(saved.contrast_rules) ? saved.contrast_rules : [],
-        router_hints: saved.router_hints || "",
-        idiosincrasia: saved.idiosincrasia || {},
-        synthesis_max_tokens: Number(saved.synthesis_max_tokens || 700),
-        llm_model: saved.llm_chat_model || saved.llm_model || "",
-        llm_chat_model: saved.llm_chat_model || saved.llm_model || "",
+      setHarness({
+        exists: true,
+        source: saved.source || "v4_markdown",
+        version: Number(saved.version || 4),
+        llm_chat_model: saved.llm_chat_model || "",
         llm_vision_model: saved.llm_vision_model || "",
         hardware_profile: hw,
         timeout_budget_s: Number(saved.timeout_budget_s || (hw === "16GB" ? 30 : 24)),
         router_timeout_s: Number(saved.router_timeout_s || (hw === "16GB" ? 12 : 8)),
+        synthesis_max_tokens: Number(saved.synthesis_max_tokens || 700),
+        body: saved.body || "",
       });
       setFeedbackConfig({
         type: "ok",
-        text: "Configuració desada al disc dur dedicat de l'empresa (09_copilot_ia/prompt_sistema).",
+        text: "Copilot.md desat al disc dur dedicat de l'empresa (09_copilot_ia/prompt_sistema/Copilot.md).",
       });
     } catch (err: any) {
       setFeedbackConfig({
         type: "err",
-        text: err?.message || "No s'ha pogut desar la configuració de l'agent.",
+        text: err?.message || "No s'ha pogut desar Copilot.md.",
       });
     } finally {
       setDesantConfig(false);
+    }
+  };
+
+  const seleccionarSkill = (skill: CopilotSkillItem) => {
+    setCreatingNewSkill(false);
+    setSelectedSkillId(skill.id);
+    setSkillDraft({ ...skill });
+    setConfirmDeleteSkillId(null);
+    setFeedbackSkill(null);
+  };
+
+  const iniciarNovaSkill = () => {
+    setCreatingNewSkill(true);
+    setSelectedSkillId(null);
+    setSkillDraft({ ...SKILL_BUIDA });
+    setConfirmDeleteSkillId(null);
+    setFeedbackSkill(null);
+  };
+
+  const toggleSkillRole = (role: string) => {
+    setSkillDraft((prev) => {
+      const exists = prev.allowed_roles.includes(role);
+      const next = exists
+        ? prev.allowed_roles.filter((r) => r !== role)
+        : [...prev.allowed_roles, role];
+      return { ...prev, allowed_roles: next.length > 0 ? next : [role] };
+    });
+  };
+
+  const toggleSkillTool = (toolName: string) => {
+    setSkillDraft((prev) => {
+      const exists = prev.tools.includes(toolName);
+      const next = exists
+        ? prev.tools.filter((t) => t !== toolName)
+        : [...prev.tools, toolName];
+      return { ...prev, tools: next };
+    });
+  };
+
+  const desarSkill = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const sid = skillDraft.id.trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9_-]{1,63}$/.test(sid)) {
+      setFeedbackSkill({
+        type: "err",
+        text: "L'identificador ha de tenir entre 2 i 64 caràcters (minúscules a-z, dígits, '_' o '-').",
+      });
+      return;
+    }
+    if (!skillDraft.trigger.trim()) {
+      setFeedbackSkill({
+        type: "err",
+        text: "El camp Trigger (quan s'activa la skill) és obligatori.",
+      });
+      return;
+    }
+    setDesantSkill(true);
+    setFeedbackSkill(null);
+    try {
+      const saved = await apiFetch<CopilotSkillItem>(
+        `/gestio/copilot/skills/${encodeURIComponent(sid)}`,
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            ...skillDraft,
+            id: sid,
+            tools: skillDraft.tipus === "context" ? [] : skillDraft.tools,
+            trigger: skillDraft.trigger.trim(),
+            anti_trigger: skillDraft.anti_trigger.trim(),
+            body: skillDraft.body.trim(),
+          }),
+        },
+      );
+      setCreatingNewSkill(false);
+      setSelectedSkillId(saved.id);
+      setSkillDraft({ ...saved });
+      setFeedbackSkill({
+        type: "ok",
+        text: `Skill '${saved.id}' desada a 09_copilot_ia/skills/${saved.id}/SKILL.md.`,
+      });
+      await carregarDades();
+    } catch (err: any) {
+      setFeedbackSkill({
+        type: "err",
+        text: err?.message || "No s'ha pogut desar la skill.",
+      });
+    } finally {
+      setDesantSkill(false);
+    }
+  };
+
+  const eliminarSkill = async (skillId: string) => {
+    setEliminantSkill(true);
+    setFeedbackSkill(null);
+    try {
+      await apiFetch(`/gestio/copilot/skills/${encodeURIComponent(skillId)}`, {
+        method: "DELETE",
+      });
+      setConfirmDeleteSkillId(null);
+      setSelectedSkillId(null);
+      setCreatingNewSkill(false);
+      setFeedbackSkill({
+        type: "ok",
+        text: `Skill '${skillId}' eliminada del disc sobirà.`,
+      });
+      await carregarDades();
+    } catch (err: any) {
+      setFeedbackSkill({
+        type: "err",
+        text: err?.message || "No s'ha pogut eliminar la skill.",
+      });
+    } finally {
+      setEliminantSkill(false);
+    }
+  };
+
+  const inicialitzarSkillsBase = async () => {
+    setInicialitzantSkills(true);
+    setFeedbackSkill(null);
+    setFeedbackConfig(null);
+    try {
+      const res = await apiFetch<{
+        harness_written?: boolean;
+        skills_written?: string[];
+        skills_skipped?: string[];
+      }>("/gestio/copilot/skills/bootstrap", {
+        method: "POST",
+      });
+      const nWritten = Array.isArray(res?.skills_written) ? res.skills_written.length : 0;
+      setFeedbackSkill({
+        type: "ok",
+        text:
+          nWritten > 0
+            ? `Inicialitzades ${nWritten} skills base i Copilot.md al disc sobirà.`
+            : "Totes les skills base ja estaven presents al disc sobirà (cap sobreescrita).",
+      });
+      await carregarDades();
+    } catch (err: any) {
+      setFeedbackSkill({
+        type: "err",
+        text: err?.message || "No s'han pogut inicialitzar les skills base.",
+      });
+    } finally {
+      setInicialitzantSkills(false);
+    }
+  };
+
+  const proposarSkillDesDeConversa = async () => {
+    if (!potEditarConfig || proposantSkill) return;
+    const torns = conversaXat
+      .filter((m) => !m.error && m.text.trim().length > 0)
+      .slice(-10)
+      .map((m) => ({
+        role: m.sender === "user" ? "user" : "assistant",
+        content: m.text,
+      }));
+    if (torns.length < 2) return;
+    setProposantSkill(true);
+    setFeedbackSkill(null);
+    try {
+      const res = await apiFetch<{
+        draft: CopilotSkillItem;
+        warnings?: string[];
+        persisted?: boolean;
+      }>("/gestio/copilot/skills/propose", {
+        method: "POST",
+        body: JSON.stringify({
+          instruction: "Destil·la una skill reutilitzable a partir d'aquesta conversa.",
+          conversation: torns,
+        }),
+      });
+      if (res?.draft) {
+        setCreatingNewSkill(true);
+        setSelectedSkillId(null);
+        setSkillDraft({ ...res.draft });
+        setConfirmDeleteSkillId(null);
+        const warnTxt =
+          Array.isArray(res.warnings) && res.warnings.length > 0
+            ? ` Avisos: ${res.warnings.join(" ")}`
+            : "";
+        setFeedbackSkill({
+          type: "ok",
+          text: `Esborrany HITL generat ('${res.draft.id}'). Revisa'l i prem «Desar Skill» per publicar-lo al disc sobirà.${warnTxt}`,
+        });
+        setPestanya("CONFIG");
+      }
+    } catch (err: any) {
+      setPopupError(extractCopilotPopupError(err));
+    } finally {
+      setProposantSkill(false);
     }
   };
 
@@ -642,7 +834,7 @@ export default function CopilotIAPage() {
   };
 
   const nodeOnline = iaStatus?.estat === "ONLINE";
-  const copilotConfigurat = Boolean(copilotConfig.system_prompt.trim());
+  const copilotConfigurat = Boolean(harness.exists && harness.body.trim());
   const ragDocsFiltrats = ragDocs.filter((doc) => {
     const q = ragCerca.trim().toLowerCase();
     if (!q) return true;
@@ -834,16 +1026,33 @@ export default function CopilotIAPage() {
           </div>
 
           <div className="lg:col-span-3 bg-surface-container-lowest rounded-2xl border border-outline-variant/40 shadow-sm flex flex-col h-[560px] overflow-hidden">
-            <div className="px-4 py-3 border-b border-outline-variant/30 bg-surface-container-low flex items-center justify-between">
+            <div className="px-4 py-3 border-b border-outline-variant/30 bg-surface-container-low flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-2">
                 <Bot className="w-4 h-4 text-primary" />
                 <span className="text-xs font-bold text-on-surface">
-                  Orquestrador Multi-Agent Top-2 + Grounding Disc Sobirà
+                  Copilot Sobirà v4 · Skills Declaratives + Disc Dedicat
                 </span>
               </div>
-              <span className="text-[10px] font-mono text-on-surface-variant">
-                Vertical: {estatNode?.vertical_activa || "SEVALOR"}
-              </span>
+              <div className="flex items-center gap-2">
+                {potEditarConfig && conversaXat.length >= 2 && (
+                  <button
+                    type="button"
+                    disabled={proposantSkill}
+                    onClick={proposarSkillDesDeConversa}
+                    className="px-2.5 py-1 rounded-lg border border-primary/40 bg-primary/10 text-primary text-[11px] font-bold hover:bg-primary/20 inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    <span>
+                      {proposantSkill
+                        ? "Generant esborrany..."
+                        : "Crear Skill des d'aquesta conversa"}
+                    </span>
+                  </button>
+                )}
+                <span className="text-[10px] font-mono text-on-surface-variant">
+                  Vertical: {estatNode?.vertical_activa || "SEVALOR"}
+                </span>
+              </div>
             </div>
 
             <div className="flex-1 p-4 overflow-y-auto space-y-3">
@@ -963,158 +1172,86 @@ export default function CopilotIAPage() {
         </div>
       )}
 
-      {/* 1B. CONFIGURACIÓ DE L'AGENT (PROMPTS I MODEL LLM PER EMPRESA — RLS ESTRICTE) */}
+      {/* 1B. CONFIGURACIÓ SOBIRANA COPILOT v4 (`Copilot.md` + `Skills` DECLARATIVES) */}
       {pestanya === "CONFIG" && (
-        <form onSubmit={desarConfiguracioAgent} className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          <div className="lg:col-span-7 bg-surface-container-lowest rounded-2xl border border-outline-variant/40 p-6 shadow-sm space-y-5">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h2 className="text-base font-bold text-on-surface flex items-center gap-2">
-                  <Settings2 className="w-4 h-4 text-primary" />
-                  Configuració Sobirana de l&apos;Agent
-                </h2>
-                <p className="text-xs text-on-surface-variant mt-1">
-                  Aquests prompts i perfils de model resideixen exclusivament al disc dur dedicat de la teva empresa (<span className="font-mono">09_copilot_ia/prompt_sistema</span>), mai a Hetzner.
-                </p>
-              </div>
-              <span
-                className={`px-2.5 py-1 rounded-full text-[11px] font-semibold shrink-0 border ${
-                  copilotConfigurat
-                    ? "bg-emerald-50 border-emerald-200 text-emerald-800"
-                    : "bg-amber-50 border-amber-200 text-amber-800"
-                }`}
-              >
-                {copilotConfigurat ? "Actiu" : "Pendent"}
+        <div className="space-y-6">
+          {!potEditarConfig && (
+            <div className="p-3.5 rounded-2xl bg-surface-container-low border border-outline-variant/50 text-xs text-on-surface-variant flex items-center gap-2">
+              <Shield className="w-4 h-4 text-primary shrink-0" />
+              <span>
+                Mode lectura: només els rols de Direcció (<span className="font-mono">BOSS</span> /{" "}
+                <span className="font-mono">ADMIN</span>) poden modificar <span className="font-mono">Copilot.md</span> i les Skills del disc sobirà.
               </span>
             </div>
+          )}
 
-            {!potEditarConfig && (
-              <div className="p-3 rounded-xl bg-surface-container-low border border-outline-variant/50 text-xs text-on-surface-variant">
-                Mode lectura: només els rols de Direcció (<span className="font-mono">BOSS</span> / <span className="font-mono">ADMIN</span>) poden modificar la configuració del Copilot.
-              </div>
-            )}
-
-            {feedbackConfig && (
-              <div
-                className={`p-3 rounded-xl border text-xs font-medium flex items-center gap-2 ${
-                  feedbackConfig.type === "ok"
-                    ? "bg-emerald-50 border-emerald-200 text-emerald-800"
-                    : "bg-rose-50 border-rose-200 text-rose-800"
-                }`}
-              >
-                {feedbackConfig.type === "ok" ? (
-                  <CheckCircle2 className="w-4 h-4 shrink-0" />
-                ) : (
-                  <AlertTriangle className="w-4 h-4 shrink-0" />
-                )}
-                <span>{feedbackConfig.text}</span>
-              </div>
-            )}
-
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <label className="text-xs font-bold text-on-surface">
-                  Prompt del Sistema (Directrius de l&apos;Empresa) *
-                </label>
-                <span className="text-[11px] font-mono text-on-surface-variant">
-                  {copilotConfig.system_prompt.length} caràcters
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            {/* COLUMNA ESQUERRA: HARNESS GLOBAL (`Copilot.md`) */}
+            <form
+              onSubmit={desarHarnessAgent}
+              className="lg:col-span-5 bg-surface-container-lowest rounded-2xl border border-outline-variant/40 p-6 shadow-sm space-y-5"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-bold text-on-surface flex items-center gap-2">
+                    <Settings2 className="w-4 h-4 text-primary" />
+                    Harness Global (<span className="font-mono text-sm">Copilot.md</span>)
+                  </h2>
+                  <p className="text-xs text-on-surface-variant mt-1">
+                    Capa 2 sempre activa al disc dur dedicat (
+                    <span className="font-mono">09_copilot_ia/prompt_sistema/Copilot.md</span>). Mai es guarda a Hetzner.
+                  </p>
+                </div>
+                <span
+                  className={`px-2.5 py-1 rounded-full text-[11px] font-semibold shrink-0 border ${
+                    copilotConfigurat
+                      ? "bg-primary/10 border-primary/30 text-primary"
+                      : "bg-surface-container-high border-outline-variant text-on-surface-variant"
+                  }`}
+                >
+                  {copilotConfigurat ? (harness.source === "legacy_json_fallback" ? "Legacy JSON" : "v4 Actiu") : "Pendent"}
                 </span>
               </div>
-              <textarea
-                rows={7}
-                required
-                disabled={!potEditarConfig}
-                value={copilotConfig.system_prompt}
-                onChange={(e) =>
-                  setCopilotConfig((prev) => ({ ...prev, system_prompt: e.target.value }))
-                }
-                placeholder="Ex: Ets l'assistent tècnic oficial de [Nom Empresa], especialitzada en instal·lacions i manteniment. Respon sempre en català, amb precisió tècnica i basant-te únicament en les dades del disc local..."
-                className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface p-3 text-xs leading-relaxed outline-none focus:border-primary disabled:opacity-70"
-              />
-            </div>
 
-            <div className="space-y-1.5">
-              <label className="block text-xs font-bold text-on-surface">
-                Instruccions RAG i Coneixement Corporatiu
-              </label>
-              <p className="text-[11px] text-on-surface-variant">
-                Indica com ha de prioritzar els protocols interns, paraules clau i documentació del disc sobirà.
-              </p>
-              <textarea
-                rows={4}
-                disabled={!potEditarConfig}
-                value={copilotConfig.rag_prompt}
-                onChange={(e) =>
-                  setCopilotConfig((prev) => ({ ...prev, rag_prompt: e.target.value }))
-                }
-                placeholder="Ex: Quan es consultin protocols interns o normatives, cita sempre el títol exacte del document RAG i avisa si falta informació actualitzada."
-                className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface p-3 text-xs leading-relaxed outline-none focus:border-primary disabled:opacity-70"
-              />
-            </div>
+              {feedbackConfig && (
+                <div
+                  className={`p-3 rounded-xl border text-xs font-medium flex items-center gap-2 ${
+                    feedbackConfig.type === "ok"
+                      ? "bg-primary/10 border-primary/30 text-on-surface"
+                      : "bg-error/10 border-error/30 text-error"
+                  }`}
+                >
+                  {feedbackConfig.type === "ok" ? (
+                    <CheckCircle2 className="w-4 h-4 text-primary shrink-0" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>{feedbackConfig.text}</span>
+                </div>
+              )}
 
-            <div className="space-y-4 pt-1 border-t border-outline-variant/30">
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="space-y-1.5">
                   <label className="block text-xs font-bold text-on-surface">
-                    Perfil del Mini-PC Dedicat
+                    Perfil Mini-PC Dedicat
                   </label>
                   <select
                     disabled={!potEditarConfig}
-                    value={copilotConfig.hardware_profile}
+                    value={harness.hardware_profile}
                     onChange={(e) => {
                       const hw: "32GB" | "16GB" = e.target.value === "16GB" ? "16GB" : "32GB";
-                      setCopilotConfig((prev) => ({
+                      setHarness((prev) => ({
                         ...prev,
                         hardware_profile: hw,
                         timeout_budget_s: hw === "16GB" ? 30 : 24,
                         router_timeout_s: hw === "16GB" ? 12 : 8,
                       }));
                     }}
-                    className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface px-3 py-2.5 text-xs outline-none focus:border-primary disabled:opacity-70"
+                    className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface px-3 py-2 text-xs outline-none focus:border-primary disabled:opacity-70"
                   >
-                    <option value="32GB">32 GB RAM — Ideal (MoE 35B-A3B · 24 s)</option>
-                    <option value="16GB">16 GB RAM — Estàndard (4B / 9B · 30 s)</option>
+                    <option value="32GB">32 GB RAM (Router 8 s · Total 24 s)</option>
+                    <option value="16GB">16 GB RAM (Router 12 s · Total 30 s)</option>
                   </select>
-                </div>
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-bold text-on-surface">
-                    Timeout Router (segons)
-                  </label>
-                  <input
-                    type="number"
-                    min={3}
-                    max={25}
-                    step={1}
-                    disabled={!potEditarConfig}
-                    value={copilotConfig.router_timeout_s}
-                    onChange={(e) =>
-                      setCopilotConfig((prev) => ({
-                        ...prev,
-                        router_timeout_s: Math.max(3, Math.min(25, Number(e.target.value) || 8)),
-                      }))
-                    }
-                    className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface px-3 py-2.5 text-xs font-mono outline-none focus:border-primary disabled:opacity-70"
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-bold text-on-surface">
-                    Pressupost màxim total (s)
-                  </label>
-                  <input
-                    type="number"
-                    min={8}
-                    max={90}
-                    step={1}
-                    disabled={!potEditarConfig}
-                    value={copilotConfig.timeout_budget_s}
-                    onChange={(e) =>
-                      setCopilotConfig((prev) => ({
-                        ...prev,
-                        timeout_budget_s: Math.max(8, Math.min(90, Number(e.target.value) || 24)),
-                      }))
-                    }
-                    className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface px-3 py-2.5 text-xs font-mono outline-none focus:border-primary disabled:opacity-70"
-                  />
                 </div>
                 <div className="space-y-1.5">
                   <label className="block text-xs font-bold text-on-surface">
@@ -1126,9 +1263,9 @@ export default function CopilotIAPage() {
                     max={1500}
                     step={50}
                     disabled={!potEditarConfig}
-                    value={copilotConfig.synthesis_max_tokens}
+                    value={harness.synthesis_max_tokens}
                     onChange={(e) =>
-                      setCopilotConfig((prev) => ({
+                      setHarness((prev) => ({
                         ...prev,
                         synthesis_max_tokens: Math.max(
                           250,
@@ -1136,317 +1273,580 @@ export default function CopilotIAPage() {
                         ),
                       }))
                     }
-                    className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface px-3 py-2.5 text-xs font-mono outline-none focus:border-primary disabled:opacity-70"
+                    className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface px-3 py-2 text-xs font-mono outline-none focus:border-primary disabled:opacity-70"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-bold text-on-surface">
+                    Timeout Router (s)
+                  </label>
+                  <input
+                    type="number"
+                    min={3}
+                    max={25}
+                    step={1}
+                    disabled={!potEditarConfig}
+                    value={harness.router_timeout_s}
+                    onChange={(e) =>
+                      setHarness((prev) => ({
+                        ...prev,
+                        router_timeout_s: Math.max(3, Math.min(25, Number(e.target.value) || 8)),
+                      }))
+                    }
+                    className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface px-3 py-2 text-xs font-mono outline-none focus:border-primary disabled:opacity-70"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-bold text-on-surface">
+                    Pressupost màxim (s)
+                  </label>
+                  <input
+                    type="number"
+                    min={8}
+                    max={90}
+                    step={1}
+                    disabled={!potEditarConfig}
+                    value={harness.timeout_budget_s}
+                    onChange={(e) =>
+                      setHarness((prev) => ({
+                        ...prev,
+                        timeout_budget_s: Math.max(8, Math.min(90, Number(e.target.value) || 24)),
+                      }))
+                    }
+                    className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface px-3 py-2 text-xs font-mono outline-none focus:border-primary disabled:opacity-70"
                   />
                 </div>
               </div>
 
-              <div className="space-y-1.5">
-                <label className="block text-xs font-bold text-on-surface">
-                  Pistes per al Router Multi-Subagent (Etapa 1 · opcional)
-                </label>
-                <p className="text-[11px] text-on-surface-variant">
-                  Vocabulari de la vertical, distinció «com/on» (guies) vs cerca de registres i crides paral·leles per consultes transversals.
-                </p>
-                <textarea
-                  rows={2}
-                  disabled={!potEditarConfig}
-                  value={copilotConfig.router_hints}
-                  onChange={(e) =>
-                    setCopilotConfig((prev) => ({ ...prev, router_hints: e.target.value }))
-                  }
-                  placeholder="Ex: Distingeix consultes de procediment ('com es fa') cap a guies RAG; si es pregunta estoc+OT, crida ambdós subagents en paral·lel."
-                  className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface p-3 text-xs leading-relaxed outline-none focus:border-primary disabled:opacity-70"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="block text-xs font-bold text-on-surface">
-                  Regles de Contrast i Verificació Creuada (Etapa 2 · una regla per línia)
-                </label>
-                <p className="text-[11px] text-on-surface-variant">
-                  Només s&apos;injecten quan responen múltiples subagents; defineixen criteris de desempat propis de l&apos;empresa.
-                </p>
-                <textarea
-                  rows={3}
-                  disabled={!potEditarConfig}
-                  value={copilotConfig.contrast_rules.join("\n")}
-                  onChange={(e) =>
-                    setCopilotConfig((prev) => ({
-                      ...prev,
-                      contrast_rules: e.target.value.split("\n"),
-                    }))
-                  }
-                  placeholder="Ex: Compara sempre l'estoc disponible vs el material reservat per a les OTs del dia i assenyala qualsevol dèficit."
-                  className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface p-3 text-xs leading-relaxed outline-none focus:border-primary disabled:opacity-70"
-                />
-              </div>
-
-              <div className="space-y-2.5 pt-1 border-t border-outline-variant/20">
-                <div>
+              <div className="space-y-3 pt-2 border-t border-outline-variant/30">
+                <div className="space-y-1.5">
                   <label className="block text-xs font-bold text-on-surface">
-                    Idiosincràsia Operativa de l&apos;Empresa (opcional)
+                    Model LLM de Xat i Enrutament
                   </label>
-                  <p className="text-[11px] text-on-surface-variant">
-                    Només els camps omplerts s&apos;injecten al prefix del Copilot (les xifres configurades aquí queden autoritzades automàticament).
-                  </p>
+                  <input
+                    type="text"
+                    disabled={!potEditarConfig}
+                    value={harness.llm_chat_model}
+                    onChange={(e) =>
+                      setHarness((prev) => ({ ...prev, llm_chat_model: e.target.value }))
+                    }
+                    placeholder="Ex: qwen3-4b (buit detecta automàticament el model de xat)"
+                    className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface px-3 py-2 text-xs font-mono outline-none focus:border-primary disabled:opacity-70"
+                  />
+                  {iaStatus?.models_disponibles &&
+                    iaStatus.models_disponibles.length > 0 &&
+                    potEditarConfig && (
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        {iaStatus.models_disponibles.map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            onClick={() =>
+                              setHarness((prev) => ({ ...prev, llm_chat_model: m }))
+                            }
+                            className={`px-2 py-1 rounded-lg text-[11px] font-mono border transition-colors cursor-pointer ${
+                              harness.llm_chat_model === m
+                                ? "bg-primary text-on-primary border-primary"
+                                : "bg-surface-container-low text-on-surface-variant border-outline-variant/60 hover:border-primary"
+                            }`}
+                          >
+                            {m}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="space-y-1">
-                    <label className="block text-[11px] font-semibold text-on-surface-variant">
-                      Horari de magatzem i lliuraments
-                    </label>
-                    <input
-                      type="text"
-                      disabled={!potEditarConfig}
-                      value={copilotConfig.idiosincrasia.horari_magatzem || ""}
-                      onChange={(e) =>
-                        setCopilotConfig((prev) => ({
-                          ...prev,
-                          idiosincrasia: { ...prev.idiosincrasia, horari_magatzem: e.target.value },
-                        }))
-                      }
-                      placeholder="Ex: Dll-Dv 07:30-13:30 i 15:00-18:00"
-                      className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface px-3 py-2 text-xs outline-none focus:border-primary disabled:opacity-70"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="block text-[11px] font-semibold text-on-surface-variant">
-                      Prioritat contractual / SLA
-                    </label>
-                    <input
-                      type="text"
-                      disabled={!potEditarConfig}
-                      value={copilotConfig.idiosincrasia.prioritat_sla || ""}
-                      onChange={(e) =>
-                        setCopilotConfig((prev) => ({
-                          ...prev,
-                          idiosincrasia: { ...prev.idiosincrasia, prioritat_sla: e.target.value },
-                        }))
-                      }
-                      placeholder="Ex: Avaries urgents SLA màxim 4 h; manteniment 48 h"
-                      className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface px-3 py-2 text-xs outline-none focus:border-primary disabled:opacity-70"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="block text-[11px] font-semibold text-on-surface-variant">
-                      Zones i rutes de cobertura
-                    </label>
-                    <input
-                      type="text"
-                      disabled={!potEditarConfig}
-                      value={copilotConfig.idiosincrasia.zones_cobertura || ""}
-                      onChange={(e) =>
-                        setCopilotConfig((prev) => ({
-                          ...prev,
-                          idiosincrasia: { ...prev.idiosincrasia, zones_cobertura: e.target.value },
-                        }))
-                      }
-                      placeholder="Ex: Segrià, Pla d'Urgell i Garrigues"
-                      className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface px-3 py-2 text-xs outline-none focus:border-primary disabled:opacity-70"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="block text-[11px] font-semibold text-on-surface-variant">
-                      Glossari intern
-                    </label>
-                    <input
-                      type="text"
-                      disabled={!potEditarConfig}
-                      value={copilotConfig.idiosincrasia.glossari_intern || ""}
-                      onChange={(e) =>
-                        setCopilotConfig((prev) => ({
-                          ...prev,
-                          idiosincrasia: { ...prev.idiosincrasia, glossari_intern: e.target.value },
-                        }))
-                      }
-                      placeholder="Ex: 'Quadre A' = Quadre principal nau sud"
-                      className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface px-3 py-2 text-xs outline-none focus:border-primary disabled:opacity-70"
-                    />
-                  </div>
+
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-bold text-on-surface">
+                    Model LLM de Visió / OCR
+                  </label>
+                  <input
+                    type="text"
+                    disabled={!potEditarConfig}
+                    value={harness.llm_vision_model}
+                    onChange={(e) =>
+                      setHarness((prev) => ({ ...prev, llm_vision_model: e.target.value }))
+                    }
+                    placeholder="Ex: qwen2.5-vl-7b-instruct"
+                    className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface px-3 py-2 text-xs font-mono outline-none focus:border-primary disabled:opacity-70"
+                  />
                 </div>
               </div>
 
-              <div className="space-y-2">
-                <label className="block text-xs font-bold text-on-surface">
-                  Model LLM de Xat i Coordinació (opcional)
-                </label>
-                <input
-                  type="text"
+              <div className="space-y-1.5 pt-2 border-t border-outline-variant/30">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-bold text-on-surface">
+                    Cos Markdown de Copilot.md *
+                  </label>
+                  <span className="text-[11px] font-mono text-on-surface-variant">
+                    {harness.body.length} caràcters
+                  </span>
+                </div>
+                <textarea
+                  rows={12}
+                  required
                   disabled={!potEditarConfig}
-                  value={copilotConfig.llm_chat_model}
-                  onChange={(e) =>
-                    setCopilotConfig((prev) => ({
-                      ...prev,
-                      llm_chat_model: e.target.value,
-                      llm_model: e.target.value,
-                    }))
-                  }
-                  placeholder="Ex: qwen3-4b (buit detecta automàticament el model de xat text-only a LM Studio)"
-                  className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface px-3 py-2.5 text-xs font-mono outline-none focus:border-primary disabled:opacity-70"
-                />
-                {iaStatus?.models_disponibles && iaStatus.models_disponibles.length > 0 && potEditarConfig && (
-                  <div className="flex flex-wrap gap-1.5 pt-1">
-                    {iaStatus.models_disponibles.map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        onClick={() =>
-                          setCopilotConfig((prev) => ({
-                            ...prev,
-                            llm_chat_model: m,
-                            llm_model: m,
-                          }))
-                        }
-                        className={`px-2.5 py-1 rounded-lg text-[11px] font-mono border transition-colors cursor-pointer ${
-                          copilotConfig.llm_chat_model === m
-                            ? "bg-primary text-on-primary border-primary"
-                            : "bg-surface-container-low text-on-surface-variant border-outline-variant/60 hover:border-primary"
-                        }`}
-                      >
-                        {m}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="block text-xs font-bold text-on-surface">
-                  Model LLM de Visió / OCR (opcional)
-                </label>
-                <input
-                  type="text"
-                  disabled={!potEditarConfig}
-                  value={copilotConfig.llm_vision_model}
-                  onChange={(e) =>
-                    setCopilotConfig((prev) => ({ ...prev, llm_vision_model: e.target.value }))
-                  }
-                  placeholder="Ex: qwen2.5-vl-7b-instruct (buit utilitza el model principal si suporta visió)"
-                  className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface px-3 py-2.5 text-xs font-mono outline-none focus:border-primary disabled:opacity-70"
+                  value={harness.body}
+                  onChange={(e) => setHarness((prev) => ({ ...prev, body: e.target.value }))}
+                  placeholder="# Identitat de l'Empresa&#10;Ets el Copilot sobirà de [Nom Empresa]. Respon sempre en català i basant-te únicament en les dades verificades del disc local..."
+                  className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface p-3 text-xs font-mono leading-relaxed outline-none focus:border-primary disabled:opacity-70"
                 />
               </div>
-            </div>
 
-            {potEditarConfig && (
-              <div className="pt-2 flex items-center gap-3">
-                <button
-                  type="submit"
-                  disabled={desantConfig}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-primary text-on-primary text-xs font-bold hover:opacity-90 disabled:opacity-50 cursor-pointer"
-                >
-                  <Save className="w-3.5 h-3.5" />
-                  <span>{desantConfig ? "Desant configuració..." : "Desar Configuració"}</span>
-                </button>
-                {copilotConfigurat && (
+              {potEditarConfig && (
+                <div className="pt-1 flex flex-wrap items-center gap-2.5">
                   <button
-                    type="button"
-                    onClick={() => setPestanya("XAT")}
-                    className="px-4 py-2.5 rounded-xl border border-outline-variant/60 text-xs font-bold text-on-surface hover:border-primary cursor-pointer"
+                    type="submit"
+                    disabled={desantConfig}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-primary text-on-primary text-xs font-bold hover:opacity-90 disabled:opacity-50 cursor-pointer"
                   >
-                    Anar al Xat
+                    <Save className="w-3.5 h-3.5" />
+                    <span>{desantConfig ? "Desant..." : "Desar Copilot.md"}</span>
                   </button>
-                )}
-              </div>
-            )}
-          </div>
-
-          <div className="lg:col-span-5 bg-surface-container-lowest rounded-2xl border border-outline-variant/40 p-5 shadow-sm space-y-3 h-fit">
-            <div>
-              <h3 className="text-sm font-bold text-on-surface">
-                Prompts Específics per Subagent (8)
-              </h3>
-              <p className="text-xs text-on-surface-variant mt-0.5">
-                Opcional. Afegeix instruccions concretes per a cada especialitat del Copilot.
-              </p>
-            </div>
-            <div className="space-y-2">
-              {SUBAGENTS_CATALEG.map((sub) => {
-                const obert = subagentObert === sub.id;
-                const valor = copilotConfig.subagent_prompts[sub.id] || "";
-                const habilitat = copilotConfig.subagent_enabled[sub.id] ?? true;
-                const personalitzat = Boolean(valor.trim());
-                return (
-                  <div
-                    key={sub.id}
-                    className={`rounded-xl border border-outline-variant/40 bg-surface-container-low overflow-hidden transition-opacity ${
-                      habilitat ? "" : "opacity-65"
-                    }`}
-                  >
+                  {copilotConfigurat && (
                     <button
                       type="button"
-                      onClick={() => setSubagentObert(obert ? null : sub.id)}
-                      className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-surface-container transition-colors cursor-pointer"
+                      onClick={() => setPestanya("XAT")}
+                      className="px-3.5 py-2.5 rounded-xl border border-outline-variant/60 text-xs font-bold text-on-surface hover:border-primary cursor-pointer"
                     >
-                      <div className="min-w-0">
-                        <div className="text-xs font-bold text-on-surface flex items-center gap-2">
-                          <span className="truncate">{sub.nom}</span>
-                          {!habilitat && (
-                            <span className="px-1.5 py-0.5 rounded bg-surface-container-high text-on-surface-variant text-[10px] font-semibold shrink-0">
-                              Desactivat
-                            </span>
-                          )}
-                          {personalitzat && (
-                            <span className="px-1.5 py-0.5 rounded bg-primary/15 text-primary text-[10px] font-semibold shrink-0">
-                              Personalitzat
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-[11px] text-on-surface-variant truncate">{sub.ambit}</div>
-                      </div>
-                      {obert ? (
-                        <ChevronUp className="w-4 h-4 text-on-surface-variant shrink-0" />
-                      ) : (
-                        <ChevronDown className="w-4 h-4 text-on-surface-variant shrink-0" />
-                      )}
+                      Anar al Xat
                     </button>
-                    {obert && (
-                      <div className="px-3.5 pb-3.5 pt-2 space-y-2 border-t border-outline-variant/30">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="text-[10px] font-mono text-on-surface-variant">{sub.id}</div>
-                          <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-on-surface cursor-pointer">
+                  )}
+                </div>
+              )}
+            </form>
+
+            {/* COLUMNA DRETA: GESTOR DE SKILLS DECLARATIVES (09_copilot_ia/skills/<id>/SKILL.md) */}
+            <div className="lg:col-span-7 bg-surface-container-lowest rounded-2xl border border-outline-variant/40 p-6 shadow-sm space-y-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-bold text-on-surface flex items-center gap-2">
+                    <BookOpen className="w-4 h-4 text-primary" />
+                    Skills Declaratives ({skills.length})
+                  </h2>
+                  <p className="text-xs text-on-surface-variant mt-1">
+                    Capa 3 sota demanda (<span className="font-mono">09_copilot_ia/skills/&lt;id&gt;/SKILL.md</span>).
+                    Només Markdown/YAML: zero codi executable al disc client.
+                  </p>
+                </div>
+                {potEditarConfig && (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={inicialitzarSkillsBase}
+                      disabled={inicialitzantSkills}
+                      className="px-3 py-2 rounded-xl border border-outline-variant/70 bg-surface-container-low text-on-surface text-xs font-bold hover:border-primary inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-primary" />
+                      <span>{inicialitzantSkills ? "Inicialitzant..." : "Inicialitzar Skills base"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={iniciarNovaSkill}
+                      className="px-3 py-2 rounded-xl bg-primary text-on-primary text-xs font-bold hover:opacity-90 inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Nova Skill</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {feedbackSkill && (
+                <div
+                  className={`p-3 rounded-xl border text-xs font-medium flex items-center gap-2 ${
+                    feedbackSkill.type === "ok"
+                      ? "bg-primary/10 border-primary/30 text-on-surface"
+                      : "bg-error/10 border-error/30 text-error"
+                  }`}
+                >
+                  {feedbackSkill.type === "ok" ? (
+                    <CheckCircle2 className="w-4 h-4 text-primary shrink-0" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>{feedbackSkill.text}</span>
+                </div>
+              )}
+
+              {/* ESTAT BUIT REAL (ZERO MOCK DATA) */}
+              {skills.length === 0 && !creatingNewSkill ? (
+                <div className="rounded-2xl border border-dashed border-outline-variant/70 bg-surface-container-low/60 p-8 text-center space-y-3">
+                  <BookOpen className="w-8 h-8 text-on-surface-variant/60 mx-auto" />
+                  <div className="space-y-1">
+                    <h3 className="text-sm font-bold text-on-surface">
+                      Encara no hi ha cap Skill al disc sobirà
+                    </h3>
+                    <p className="text-xs text-on-surface-variant max-w-md mx-auto">
+                      {skillsSource === "legacy_json_fallback"
+                        ? "S'ha detectat un perfil JSON antic. Inicialitza les 10 skills base v4 (8 operatives + 2 de context) per migrar a Markdown modular sense perdre dades."
+                        : "Inicialitza les 10 skills base de la teva vertical o crea manualment la primera skill operativa o de context."}
+                    </p>
+                  </div>
+                  {potEditarConfig && (
+                    <div className="flex flex-wrap justify-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={inicialitzarSkillsBase}
+                        disabled={inicialitzantSkills}
+                        className="px-4 py-2 rounded-xl bg-primary text-on-primary text-xs font-bold hover:opacity-90 inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>
+                          {inicialitzantSkills
+                            ? "Inicialitzant..."
+                            : "Inicialitzar 10 Skills Base"}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={iniciarNovaSkill}
+                        className="px-4 py-2 rounded-xl border border-outline-variant/70 text-xs font-bold text-on-surface hover:border-primary inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Crear Skill manualment</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-5">
+                  {/* SELECTOR HORITZONTAL / GRAELLA DE SKILLS */}
+                  {skills.length > 0 && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-1">
+                      {skills.map((sk) => {
+                        const active = !creatingNewSkill && selectedSkillId === sk.id;
+                        return (
+                          <button
+                            key={sk.id}
+                            type="button"
+                            onClick={() => seleccionarSkill(sk)}
+                            className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                              active
+                                ? "bg-primary/10 border-primary shadow-xs"
+                                : "bg-surface-container-low border-outline-variant/40 hover:border-primary/50"
+                            } ${sk.enabled ? "" : "opacity-60"}`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-mono font-bold text-on-surface truncate">
+                                {sk.id}
+                              </span>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                    sk.tipus === "context"
+                                      ? "bg-secondary/15 text-secondary"
+                                      : "bg-primary/15 text-primary"
+                                  }`}
+                                >
+                                  {sk.tipus}
+                                </span>
+                                {!sk.enabled && (
+                                  <span className="px-1.5 py-0.5 rounded bg-surface-container-high text-on-surface-variant text-[10px] font-semibold">
+                                    OFF
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <p className="text-[11px] text-on-surface-variant line-clamp-2 mt-1">
+                              {sk.trigger}
+                            </p>
+                            <div className="text-[10px] font-mono text-on-surface-variant/80 mt-1.5">
+                              {sk.tipus === "context"
+                                ? "Context pur (0 tools)"
+                                : `${sk.tools.length} eines`}{" "}
+                              · {sk.allowed_roles.length} rols
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* FORMULARI EDITOR DE SKILL SELECCIONADA O NOVA */}
+                  {(creatingNewSkill || selectedSkillId) && (
+                    <form
+                      onSubmit={desarSkill}
+                      className="rounded-2xl border border-outline-variant/50 bg-surface-container-low/50 p-4 space-y-4"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-xs font-bold text-on-surface flex items-center gap-2">
+                          <Pencil className="w-3.5 h-3.5 text-primary" />
+                          <span>
+                            {creatingNewSkill
+                              ? "Nova Skill Declarativa"
+                              : `Editant Skill: ${selectedSkillId}`}
+                          </span>
+                        </div>
+                        {creatingNewSkill && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCreatingNewSkill(false);
+                              if (skills[0]) seleccionarSkill(skills[0]);
+                            }}
+                            className="text-xs text-on-surface-variant hover:text-on-surface inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                            <span>Cancel·lar</span>
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div className="space-y-1">
+                          <label className="block text-[11px] font-bold text-on-surface">
+                            ID Skill (slug) *
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            disabled={!potEditarConfig || !creatingNewSkill}
+                            value={skillDraft.id}
+                            onChange={(e) =>
+                              setSkillDraft((prev) => ({
+                                ...prev,
+                                id: e.target.value.toLowerCase().replace(/[^a-z0-9_-]/g, ""),
+                              }))
+                            }
+                            placeholder="ex: facturacio_especial"
+                            className="w-full rounded-xl border border-outline-variant bg-surface-container-lowest text-on-surface px-3 py-2 text-xs font-mono outline-none focus:border-primary disabled:opacity-65"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="block text-[11px] font-bold text-on-surface">
+                            Tipus de Skill
+                          </label>
+                          <select
+                            disabled={!potEditarConfig}
+                            value={skillDraft.tipus}
+                            onChange={(e) => {
+                              const t: "operativa" | "context" =
+                                e.target.value === "context" ? "context" : "operativa";
+                              setSkillDraft((prev) => ({
+                                ...prev,
+                                tipus: t,
+                                tools: t === "context" ? [] : prev.tools,
+                              }));
+                            }}
+                            className="w-full rounded-xl border border-outline-variant bg-surface-container-lowest text-on-surface px-3 py-2 text-xs outline-none focus:border-primary disabled:opacity-65"
+                          >
+                            <option value="operativa">Operativa (amb eines)</option>
+                            <option value="context">Context pur (0 eines, combinable)</option>
+                          </select>
+                        </div>
+                        <div className="flex flex-col justify-end gap-1.5 pb-1">
+                          <label className="inline-flex items-center gap-2 text-xs font-semibold text-on-surface cursor-pointer">
                             <input
                               type="checkbox"
                               disabled={!potEditarConfig}
-                              checked={habilitat}
+                              checked={skillDraft.enabled}
                               onChange={(e) =>
-                                setCopilotConfig((prev) => ({
+                                setSkillDraft((prev) => ({ ...prev, enabled: e.target.checked }))
+                              }
+                              className="rounded border-outline-variant accent-primary"
+                            />
+                            <span>Skill activa</span>
+                          </label>
+                          <label className="inline-flex items-center gap-2 text-[11px] text-on-surface-variant cursor-pointer">
+                            <input
+                              type="checkbox"
+                              disabled={!potEditarConfig}
+                              checked={skillDraft.requires_body_before_call}
+                              onChange={(e) =>
+                                setSkillDraft((prev) => ({
                                   ...prev,
-                                  subagent_enabled: {
-                                    ...prev.subagent_enabled,
-                                    [sub.id]: e.target.checked,
-                                  },
+                                  requires_body_before_call: e.target.checked,
                                 }))
                               }
                               className="rounded border-outline-variant accent-primary"
                             />
-                            <span>Actiu</span>
+                            <span>Llegir cos abans de cridar eines</span>
                           </label>
                         </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label className="block text-[11px] font-bold text-on-surface">
+                          Rols Autoritzats (RBAC Capa 1)
+                        </label>
+                        <div className="flex flex-wrap gap-1.5">
+                          {TOTS_ELS_ROLS.map((role) => {
+                            const selected = skillDraft.allowed_roles.includes(role);
+                            return (
+                              <button
+                                key={role}
+                                type="button"
+                                disabled={!potEditarConfig}
+                                onClick={() => toggleSkillRole(role)}
+                                className={`px-2.5 py-1 rounded-lg text-[11px] font-mono border transition-colors cursor-pointer disabled:opacity-65 ${
+                                  selected
+                                    ? "bg-primary text-on-primary border-primary"
+                                    : "bg-surface-container-lowest text-on-surface-variant border-outline-variant/60 hover:border-primary"
+                                }`}
+                              >
+                                {role}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div className="space-y-1">
+                          <label className="block text-[11px] font-bold text-on-surface">
+                            Trigger (quan s&apos;ha d&apos;activar) *
+                          </label>
+                          <textarea
+                            rows={2}
+                            required
+                            disabled={!potEditarConfig}
+                            value={skillDraft.trigger}
+                            onChange={(e) =>
+                              setSkillDraft((prev) => ({ ...prev, trigger: e.target.value }))
+                            }
+                            placeholder="Ex: Consultes d'estoc, material sota mínims, proveïdors i albarans."
+                            className="w-full rounded-xl border border-outline-variant bg-surface-container-lowest text-on-surface p-2.5 text-xs outline-none focus:border-primary disabled:opacity-65"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="block text-[11px] font-bold text-on-surface">
+                            Anti-trigger (quan NO usar)
+                          </label>
+                          <textarea
+                            rows={2}
+                            disabled={!potEditarConfig}
+                            value={skillDraft.anti_trigger}
+                            onChange={(e) =>
+                              setSkillDraft((prev) => ({ ...prev, anti_trigger: e.target.value }))
+                            }
+                            placeholder="Ex: NO usar per a facturació ni gestió de vehicles."
+                            className="w-full rounded-xl border border-outline-variant bg-surface-container-lowest text-on-surface p-2.5 text-xs outline-none focus:border-primary disabled:opacity-65"
+                          />
+                        </div>
+                      </div>
+
+                      {skillDraft.tipus === "operativa" && (
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <label className="text-[11px] font-bold text-on-surface">
+                              Eines del Catàleg Tancat ({skillDraft.tools.length} seleccionades)
+                            </label>
+                            <span className="text-[10px] font-mono text-on-surface-variant">
+                              Zero codi al disc client · Validat contra TOOL_REGISTRY
+                            </span>
+                          </div>
+                          <div className="max-h-40 overflow-y-auto rounded-xl border border-outline-variant/60 bg-surface-container-lowest p-2.5 grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                            {availableTools.map((tool) => {
+                              const checked = skillDraft.tools.includes(tool.name);
+                              return (
+                                <label
+                                  key={tool.name}
+                                  className={`flex items-start gap-2 p-1.5 rounded-lg text-[11px] cursor-pointer transition-colors ${
+                                    checked
+                                      ? "bg-primary/10 text-on-surface"
+                                      : "hover:bg-surface-container-low text-on-surface-variant"
+                                  }`}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    disabled={!potEditarConfig}
+                                    checked={checked}
+                                    onChange={() => toggleSkillTool(tool.name)}
+                                    className="mt-0.5 rounded border-outline-variant accent-primary"
+                                  />
+                                  <div className="min-w-0">
+                                    <div className="font-mono font-semibold text-on-surface truncate">
+                                      {tool.name}
+                                    </div>
+                                    <div className="text-[10px] text-on-surface-variant truncate">
+                                      {tool.description}
+                                    </div>
+                                  </div>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between">
+                          <label className="text-[11px] font-bold text-on-surface">
+                            Cos Markdown de SKILL.md (Ofici, Exemples Few-Shot i Errors a evitar)
+                          </label>
+                          <span className="text-[10px] font-mono text-on-surface-variant">
+                            {skillDraft.body.length} caràcters
+                          </span>
+                        </div>
                         <textarea
-                          rows={4}
+                          rows={8}
                           disabled={!potEditarConfig}
-                          value={valor}
+                          value={skillDraft.body}
                           onChange={(e) =>
-                            setCopilotConfig((prev) => ({
-                              ...prev,
-                              subagent_prompts: {
-                                ...prev.subagent_prompts,
-                                [sub.id]: e.target.value,
-                              },
-                            }))
+                            setSkillDraft((prev) => ({ ...prev, body: e.target.value }))
                           }
-                          placeholder={`Instruccions addicionals per a ${sub.nom}...`}
-                          className="w-full rounded-xl border border-outline-variant bg-surface-container-lowest text-on-surface p-2.5 text-xs leading-relaxed outline-none focus:border-primary disabled:opacity-70"
+                          placeholder="# Regles de negoci&#10;...&#10;# Exemples (Few-Shot)&#10;...&#10;# Errors a evitar"
+                          className="w-full rounded-xl border border-outline-variant bg-surface-container-lowest text-on-surface p-3 text-xs font-mono leading-relaxed outline-none focus:border-primary disabled:opacity-65"
                         />
                       </div>
-                    )}
-                  </div>
-                );
-              })}
+
+                      {potEditarConfig && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          <button
+                            type="submit"
+                            disabled={desantSkill}
+                            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-primary text-on-primary text-xs font-bold hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                          >
+                            <Save className="w-3.5 h-3.5" />
+                            <span>{desantSkill ? "Desant Skill..." : "Desar Skill"}</span>
+                          </button>
+
+                          {!creatingNewSkill && selectedSkillId && (
+                            <div className="flex items-center gap-2">
+                              {confirmDeleteSkillId === selectedSkillId ? (
+                                <>
+                                  <span className="text-[11px] text-error font-semibold">
+                                    Eliminar definitivament?
+                                  </span>
+                                  <button
+                                    type="button"
+                                    disabled={eliminantSkill}
+                                    onClick={() => eliminarSkill(selectedSkillId)}
+                                    className="px-3 py-1.5 rounded-lg bg-error text-on-error text-xs font-bold cursor-pointer disabled:opacity-50"
+                                  >
+                                    {eliminantSkill ? "Eliminant..." : "Sí, eliminar"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteSkillId(null)}
+                                    className="px-2.5 py-1.5 rounded-lg border border-outline-variant text-xs text-on-surface-variant cursor-pointer"
+                                  >
+                                    No
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteSkillId(selectedSkillId)}
+                                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-outline-variant/70 text-xs font-semibold text-on-surface-variant hover:border-error hover:text-error cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  <span>Eliminar</span>
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </form>
+                  )}
+                </div>
+              )}
             </div>
           </div>
-        </form>
+        </div>
       )}
 
       {/* 2. AUDITORIA GARANTIES 365 DIES */}
