@@ -675,27 +675,42 @@ class CopilotEngine:
             h = self.handlers.get_handler_for_skill(default_skill_id)
             if h is not None:
                 return h
-        # 1. Comprovar primer skills operatives ESPECÍFIQUES (excloent general_rag)
+        # 1. Comprovar primer skills operatives ESPECÍFIQUES (excloent general_rag) amb `can_handle`
         q_tokens = {w for w in re.findall(r"[a-zà-ÿ0-9]{4,}", (pregunta or "").lower())}
-        best_specific: Optional[SovereignDomainHandler] = None
-        best_score = 0
+        best_can_handle: Optional[SovereignDomainHandler] = None
+        best_can_score = 0
         for fm in skills_index:
             if fm.tipus != "operativa" or fm.id == "general_rag":
                 continue
             h = self.handlers.get_handler_for_skill(fm.id)
+            if h is not None and h.can_handle(pregunta, rol):
+                t_tokens = {w for w in re.findall(r"[a-zà-ÿ0-9]{4,}", fm.trigger.lower())}
+                score = 10 + len(q_tokens & t_tokens)
+                if score > best_can_score:
+                    best_can_score = score
+                    best_can_handle = h
+        if best_can_handle is not None:
+            return best_can_handle
+
+        # 2. Si cap específic fa `can_handle`, desempat per coincidències de trigger incloent `general_rag`
+        best_trigger_h: Optional[SovereignDomainHandler] = None
+        best_trigger_hits = 0
+        for fm in skills_index:
+            if fm.tipus != "operativa":
+                continue
+            h = self.handlers.get_handler_for_skill(fm.id)
             if h is None:
                 continue
-            score = 0
-            if h.can_handle(pregunta, rol):
-                score += 10
             t_tokens = {w for w in re.findall(r"[a-zà-ÿ0-9]{4,}", fm.trigger.lower())}
-            score += len(q_tokens & t_tokens)
-            if score > best_score:
-                best_score = score
-                best_specific = h
-        if best_specific is not None and best_score > 0:
-            return best_specific
-        # 2. Fallback a general_rag si està autoritzat
+            hits = len(q_tokens & t_tokens)
+            # En empat de coincidències, `general_rag` guanya si conté clients/fitxes/historial/protocols
+            if hits > best_trigger_hits or (hits == best_trigger_hits and hits > 0 and fm.id == "general_rag"):
+                best_trigger_hits = hits
+                best_trigger_h = h
+        if best_trigger_h is not None and best_trigger_hits > 0:
+            return best_trigger_h
+
+        # 3. Fallback final a general_rag si està autoritzat
         for fm in skills_index:
             if fm.id == "general_rag":
                 return self.handlers.general_rag
@@ -1486,7 +1501,7 @@ class CopilotEngine:
         )
 
         llm_resposta: Optional[str] = None
-        if execucions or not es_domini_operatiu or skill_bodies:
+        if execucions or not es_domini_operatiu or skill_bodies or not active_specs:
             llm_resposta, synth_timeout = await self._etapa_sintesi(
                 target_key=target_key,
                 model_name=active_model,

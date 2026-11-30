@@ -93,10 +93,10 @@ async def test_onboarding_persistencia_100_i_fitxers_inicials_disc(
     assert boss_db.email == blind_email(f"jjrovira_{slug}@sevalormante.cat")
     assert boss_db.telefon is None
 
-    # En connectar el PC del client via Túnel WSS, es creen les 38 carpetes i es drenen empresa.json, boss.json i copilot_profile.json
+    # En connectar el PC del client via Túnel WSS, es creen les 38 carpetes i es drenen empresa.json, boss.json i Copilot.md
     fitxa_empresa = disc_client / "11_configuracio_i_backups/identitat_camaleo/empresa.json"
     fitxa_boss = disc_client / f"08_flota_i_operaris/operaris/{boss_db.id}.json"
-    profile_file = disc_client / "09_copilot_ia/prompt_sistema/copilot_profile.json"
+    profile_file = disc_client / "09_copilot_ia/prompt_sistema/Copilot.md"
 
     try:
         async with LiveUvicornServer() as server:
@@ -119,11 +119,11 @@ async def test_onboarding_persistencia_100_i_fitxers_inicials_disc(
     assert profile_file.is_file()
     emp_disk_data = json.loads(fitxa_empresa.read_text("utf-8"))
     boss_disk_data = json.loads(fitxa_boss.read_text("utf-8"))
-    profile_disk_data = json.loads(profile_file.read_text("utf-8"))
+    harness_disk_text = profile_file.read_text("utf-8")
     assert emp_disk_data["nif"] == cif_empresa
     assert emp_disk_data["adreca"] == "Avinguda Generalitat 120, Tortosa"
     assert "agent_prompt_system" not in emp_disk_data
     assert boss_disk_data["nif"] == dni_boss
     assert boss_disk_data["nom"] == "Joan Josep"
     assert boss_disk_data["cognoms"] == "Rovira i Soler"
-    assert profile_disk_data["system_prompt"] == "Ets el Copilot tècnic de Sevalormante."
+    assert "Ets el Copilot tècnic de Sevalormante." in harness_disk_text

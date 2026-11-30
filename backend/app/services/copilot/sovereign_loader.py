@@ -96,8 +96,8 @@ _LEGACY_DOMAIN_META: Dict[str, Dict[str, Any]] = {
         "anti_trigger": "NO usar per a consultes d'agenda o flota.",
     },
     "subagent_general_rag": {
-        "allowed_roles": ["BOSS", "ADMIN", "ENGINYER", "SECRETARIA", "OPERARI", "CAP_DE_COLLA"],
-        "trigger": "Clients, finques, pressupostos pendents, custòdia d'eines, protocols interns i manuals.",
+        "allowed_roles": ["BOSS", "ADMIN", "ENGINYER", "SECRETARIA", "OPERARI", "CAP_DE_COLLA", "CAP_DE_MAGATZEM"],
+        "trigger": "Clients, fitxa de client, historial 360, finques, pressupostos pendents, custòdia d'eines, protocols interns i manuals.",
         "anti_trigger": "NO usar quan existeixi una skill operativa específica més precisa.",
     },
     "subagent_ocr_vision": {
