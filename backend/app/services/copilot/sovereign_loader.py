@@ -27,6 +27,7 @@ from app.services.copilot.schemas import (
     parse_harness_markdown,
     parse_markdown_frontmatter,
     parse_skill_frontmatter_safe,
+    strip_html_markers,
 )
 from app.services.copilot.tools_registry import (
     SUBAGENT_ID_TO_SKILL_ID,
@@ -334,6 +335,7 @@ async def load_skills_bodies(
             _meta, body = parse_markdown_frontmatter(raw_md)
         except ValueError:
             body = raw_md.strip()
+        body = strip_html_markers(body)
         if body:
             bodies[sid] = body
     return bodies

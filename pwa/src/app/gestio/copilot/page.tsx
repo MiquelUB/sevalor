@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   AlertTriangle,
@@ -9,11 +9,13 @@ import {
   Camera,
   CheckCircle2,
   Cpu,
+  Download,
   ExternalLink,
   FileText,
+  FolderUp,
   Layers,
   Pencil,
-  Plus,
+  Power,
   RefreshCw,
   Save,
   Search,
@@ -22,6 +24,7 @@ import {
   Shield,
   Sparkles,
   Trash2,
+  Upload,
   Wrench,
   X,
 } from "lucide-react";
@@ -45,6 +48,8 @@ interface CopilotHarnessState {
   timeout_budget_s: number;
   router_timeout_s: number;
   synthesis_max_tokens: number;
+  idioma: string;
+  tractament: string;
   body: string;
 }
 
@@ -61,40 +66,30 @@ interface CopilotSkillItem {
   body: string;
 }
 
-interface AvailableToolMeta {
-  name: string;
-  description: string;
-  domain: string;
-  allowed_roles: string[];
-}
-
 interface CopilotSkillsListResp {
   source: string;
   skills: CopilotSkillItem[];
-  available_tools: AvailableToolMeta[];
 }
 
-const TOTS_ELS_ROLS = ["BOSS", "ADMIN", "ENGINYER", "SECRETARIA", "OPERARI", "CAP_DE_COLLA"] as const;
-
-const SKILL_BUIDA: CopilotSkillItem = {
-  id: "",
-  tipus: "operativa",
-  allowed_roles: ["BOSS", "ADMIN", "ENGINYER", "SECRETARIA"],
-  trigger: "",
-  anti_trigger: "",
-  tools: [],
-  assets: [],
-  requires_body_before_call: false,
-  enabled: true,
-  body: "# Regles de negoci\n\n# Errors a evitar\n",
-};
+interface CopilotSkillsUploadResp {
+  uploaded_harness: boolean;
+  harness_filename?: string | null;
+  uploaded_skills: string[];
+  uploaded_assets: string[];
+  skipped: Array<{ filename: string; reason: string }>;
+  errors: Array<{ filename: string; error: string }>;
+}
 
 interface IaStatusResp {
   estat: string;
   node_ia_actiu?: boolean;
   url?: string | null;
   model_actiu?: string;
+  model_xat_recomanat?: string;
+  model_visio_recomanat?: string;
   models_disponibles?: string[];
+  models_xat?: string[];
+  models_visio?: string[];
   latencia_ms?: number | null;
   error?: string;
 }
@@ -173,7 +168,7 @@ export default function CopilotIAPage() {
   const [iaStatus, setIaStatus] = useState<IaStatusResp | null>(null);
   const [estatNode, setEstatNode] = useState<EstatNodeResp | null>(null);
 
-  // ── 0. CONFIGURACIÓ SOBIRANA COPILOT v4 (`Copilot.md` + `Skills`) ───────
+  // ── 0. CONFIGURACIÓ SOBIRANA COPILOT v4 (`Copilot.md` + `Skills .md`) ───
   const [harness, setHarness] = useState<CopilotHarnessState>({
     exists: false,
     source: "none",
@@ -184,22 +179,31 @@ export default function CopilotIAPage() {
     timeout_budget_s: 24,
     router_timeout_s: 8,
     synthesis_max_tokens: 700,
+    idioma: "ca",
+    tractament: "de tu",
     body: "",
   });
+  const [harnessDirty, setHarnessDirty] = useState(false);
+  const [refrescantModels, setRefrescantModels] = useState(false);
   const [skills, setSkills] = useState<CopilotSkillItem[]>([]);
   const [skillsSource, setSkillsSource] = useState<string>("none");
-  const [availableTools, setAvailableTools] = useState<AvailableToolMeta[]>([]);
   const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
-  const [creatingNewSkill, setCreatingNewSkill] = useState(false);
-  const [skillDraft, setSkillDraft] = useState<CopilotSkillItem>({ ...SKILL_BUIDA });
+  const [proposedSkillDraft, setProposedSkillDraft] = useState<CopilotSkillItem | null>(null);
   const [confirmDeleteSkillId, setConfirmDeleteSkillId] = useState<string | null>(null);
   const [desantConfig, setDesantConfig] = useState(false);
+  const [pujantSkills, setPujantSkills] = useState(false);
+  const [dragActiu, setDragActiu] = useState(false);
+  const [uploadReport, setUploadReport] = useState<CopilotSkillsUploadResp | null>(null);
+  const [commutantSkillId, setCommutantSkillId] = useState<string | null>(null);
   const [desantSkill, setDesantSkill] = useState(false);
   const [eliminantSkill, setEliminantSkill] = useState(false);
   const [inicialitzantSkills, setInicialitzantSkills] = useState(false);
   const [proposantSkill, setProposantSkill] = useState(false);
   const [feedbackConfig, setFeedbackConfig] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [feedbackSkill, setFeedbackSkill] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+  const filesInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const harnessFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // ── 1. XAT Multi-Agent ──────────────────────────────────────────────────
   const [missatgeXat, setMissatgeXat] = useState("");
@@ -282,24 +286,18 @@ export default function CopilotIAPage() {
           timeout_budget_s: Number(hResp.timeout_budget_s || (hw === "16GB" ? 30 : 24)),
           router_timeout_s: Number(hResp.router_timeout_s || (hw === "16GB" ? 12 : 8)),
           synthesis_max_tokens: Number(hResp.synthesis_max_tokens || 700),
+          idioma: hResp.idioma || "ca",
+          tractament: hResp.tractament || "de tu",
           body: hResp.body || "",
         });
+        setHarnessDirty(false);
       }
       if (sResp) {
         const list = Array.isArray(sResp.skills) ? sResp.skills : [];
         setSkills(list);
         setSkillsSource(sResp.source || "none");
-        setAvailableTools(Array.isArray(sResp.available_tools) ? sResp.available_tools : []);
-        if (!creatingNewSkill) {
-          const current = list.find((s) => s.id === selectedSkillId) || list[0] || null;
-          if (current) {
-            setSelectedSkillId(current.id);
-            setSkillDraft({ ...current });
-          } else {
-            setSelectedSkillId(null);
-            setSkillDraft({ ...SKILL_BUIDA });
-          }
-        }
+        const current = list.find((s) => s.id === selectedSkillId) || list[0] || null;
+        setSelectedSkillId(current ? current.id : null);
       }
       setRagDocs(Array.isArray(docs) ? docs : []);
       setClients(Array.isArray(clis) ? clis : []);
@@ -309,6 +307,37 @@ export default function CopilotIAPage() {
     } finally {
       setCarregantInicial(false);
     }
+  };
+
+  const refrescarModelsLMStudio = async () => {
+    setRefrescantModels(true);
+    try {
+      const st = await apiFetch<IaStatusResp>("/gestio/copilot/ia-status");
+      setIaStatus(st);
+      if (st?.estat === "ONLINE") {
+        setFeedbackConfig({
+          type: "ok",
+          text: `Models actualitzats des de LM Studio (${st.models_disponibles?.length ?? 0} detectats). Recorda prémer «Desar Copilot.md» si canvies la selecció.`,
+        });
+      } else {
+        setFeedbackConfig({
+          type: "err",
+          text: st?.error || "LM Studio local no respon a través del túnel WSS.",
+        });
+      }
+    } catch (err: any) {
+      setFeedbackConfig({
+        type: "err",
+        text: err?.message || "No s'han pogut consultar els models de LM Studio.",
+      });
+    } finally {
+      setRefrescantModels(false);
+    }
+  };
+
+  const actualitzarHarnessCamp = (patch: Partial<CopilotHarnessState>) => {
+    setHarness((prev) => ({ ...prev, ...patch }));
+    setHarnessDirty(true);
   };
 
   const desarHarnessAgent = async (e: React.FormEvent) => {
@@ -335,6 +364,8 @@ export default function CopilotIAPage() {
           timeout_budget_s: harness.timeout_budget_s,
           router_timeout_s: harness.router_timeout_s,
           synthesis_max_tokens: harness.synthesis_max_tokens,
+          idioma: harness.idioma || "ca",
+          tractament: harness.tractament || "de tu",
           body: harness.body.trim(),
         }),
       });
@@ -349,8 +380,11 @@ export default function CopilotIAPage() {
         timeout_budget_s: Number(saved.timeout_budget_s || (hw === "16GB" ? 30 : 24)),
         router_timeout_s: Number(saved.router_timeout_s || (hw === "16GB" ? 12 : 8)),
         synthesis_max_tokens: Number(saved.synthesis_max_tokens || 700),
+        idioma: saved.idioma || "ca",
+        tractament: saved.tractament || "de tu",
         body: saved.body || "",
       });
+      setHarnessDirty(false);
       setFeedbackConfig({
         type: "ok",
         text: "Copilot.md desat al disc dur dedicat de l'empresa (09_copilot_ia/prompt_sistema/Copilot.md).",
@@ -365,59 +399,105 @@ export default function CopilotIAPage() {
     }
   };
 
-  const seleccionarSkill = (skill: CopilotSkillItem) => {
-    setCreatingNewSkill(false);
-    setSelectedSkillId(skill.id);
-    setSkillDraft({ ...skill });
-    setConfirmDeleteSkillId(null);
-    setFeedbackSkill(null);
-  };
-
-  const iniciarNovaSkill = () => {
-    setCreatingNewSkill(true);
-    setSelectedSkillId(null);
-    setSkillDraft({ ...SKILL_BUIDA });
-    setConfirmDeleteSkillId(null);
-    setFeedbackSkill(null);
-  };
-
-  const toggleSkillRole = (role: string) => {
-    setSkillDraft((prev) => {
-      const exists = prev.allowed_roles.includes(role);
-      const next = exists
-        ? prev.allowed_roles.filter((r) => r !== role)
-        : [...prev.allowed_roles, role];
-      return { ...prev, allowed_roles: next.length > 0 ? next : [role] };
-    });
-  };
-
-  const toggleSkillTool = (toolName: string) => {
-    setSkillDraft((prev) => {
-      const exists = prev.tools.includes(toolName);
-      const next = exists
-        ? prev.tools.filter((t) => t !== toolName)
-        : [...prev.tools, toolName];
-      return { ...prev, tools: next };
-    });
-  };
-
-  const desarSkill = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const sid = skillDraft.id.trim().toLowerCase();
-    if (!/^[a-z0-9][a-z0-9_-]{1,63}$/.test(sid)) {
+  const pujarFitxersMarkdown = async (fileList: FileList | File[] | null) => {
+    if (!fileList || fileList.length === 0 || !potEditarConfig) return;
+    const rawFiles = Array.from(fileList);
+    const mdFiles = rawFiles.filter((f) => f.name.toLowerCase().endsWith(".md"));
+    if (mdFiles.length === 0) {
       setFeedbackSkill({
         type: "err",
-        text: "L'identificador ha de tenir entre 2 i 64 caràcters (minúscules a-z, dígits, '_' o '-').",
+        text: "No s'ha trobat cap fitxer Markdown (.md) entre els arxius seleccionats.",
       });
       return;
     }
-    if (!skillDraft.trigger.trim()) {
+
+    const formData = new FormData();
+    for (const file of mdFiles) {
+      const relPath =
+        (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+      formData.append("files", file, relPath);
+    }
+
+    setPujantSkills(true);
+    setFeedbackSkill(null);
+    setUploadReport(null);
+    try {
+      const res = await apiFetch<CopilotSkillsUploadResp>("/gestio/copilot/skills/upload", {
+        method: "POST",
+        body: formData,
+      });
+      setUploadReport(res);
+      const resumParts: string[] = [];
+      if (res.uploaded_harness) resumParts.push("Copilot.md actualitzat");
+      if (res.uploaded_skills.length > 0) {
+        resumParts.push(`${res.uploaded_skills.length} skill(s) instal·lades`);
+      }
+      if (res.uploaded_assets.length > 0) {
+        resumParts.push(`${res.uploaded_assets.length} exemple(s) vinculats`);
+      }
+      if (resumParts.length > 0) {
+        setFeedbackSkill({
+          type: res.errors.length > 0 ? "err" : "ok",
+          text:
+            resumParts.join(" · ") +
+            (res.errors.length > 0 ? ` (${res.errors.length} error(s) al lot).` : "."),
+        });
+      } else {
+        setFeedbackSkill({
+          type: "err",
+          text:
+            res.errors.length > 0
+              ? `Cap fitxer instal·lat (${res.errors.length} error(s)). Revisa el detall sota.`
+              : "Cap skill o exemple reconegut en els fitxers seleccionats.",
+        });
+      }
+      await carregarDades();
+    } catch (err: any) {
       setFeedbackSkill({
         type: "err",
-        text: "El camp Trigger (quan s'activa la skill) és obligatori.",
+        text: err?.message || "No s'han pogut pujar els fitxers .md al disc sobirà.",
       });
-      return;
+    } finally {
+      setPujantSkills(false);
+      if (filesInputRef.current) filesInputRef.current.value = "";
+      if (folderInputRef.current) folderInputRef.current.value = "";
+      if (harnessFileInputRef.current) harnessFileInputRef.current.value = "";
     }
+  };
+
+  const commutarEstatSkill = async (skill: CopilotSkillItem) => {
+    if (!potEditarConfig) return;
+    setCommutantSkillId(skill.id);
+    setFeedbackSkill(null);
+    try {
+      const saved = await apiFetch<CopilotSkillItem>(
+        `/gestio/copilot/skills/${encodeURIComponent(skill.id)}`,
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            ...skill,
+            enabled: !skill.enabled,
+          }),
+        },
+      );
+      setSkills((prev) => prev.map((s) => (s.id === saved.id ? saved : s)));
+      setFeedbackSkill({
+        type: "ok",
+        text: `Skill '${saved.id}' ${saved.enabled ? "activada" : "desactivada"} al disc sobirà.`,
+      });
+    } catch (err: any) {
+      setFeedbackSkill({
+        type: "err",
+        text: err?.message || "No s'ha pogut actualitzar l'estat de la skill.",
+      });
+    } finally {
+      setCommutantSkillId(null);
+    }
+  };
+
+  const publicarEsborranyProposat = async () => {
+    if (!proposedSkillDraft || !potEditarConfig) return;
+    const sid = proposedSkillDraft.id.trim().toLowerCase();
     setDesantSkill(true);
     setFeedbackSkill(null);
     try {
@@ -426,31 +506,56 @@ export default function CopilotIAPage() {
         {
           method: "PUT",
           body: JSON.stringify({
-            ...skillDraft,
+            ...proposedSkillDraft,
             id: sid,
-            tools: skillDraft.tipus === "context" ? [] : skillDraft.tools,
-            trigger: skillDraft.trigger.trim(),
-            anti_trigger: skillDraft.anti_trigger.trim(),
-            body: skillDraft.body.trim(),
+            tools: proposedSkillDraft.tipus === "context" ? [] : proposedSkillDraft.tools,
           }),
         },
       );
-      setCreatingNewSkill(false);
+      setProposedSkillDraft(null);
       setSelectedSkillId(saved.id);
-      setSkillDraft({ ...saved });
       setFeedbackSkill({
         type: "ok",
-        text: `Skill '${saved.id}' desada a 09_copilot_ia/skills/${saved.id}/SKILL.md.`,
+        text: `Esborrany HITL publicat a 09_copilot_ia/skills/${saved.id}/SKILL.md.`,
       });
       await carregarDades();
     } catch (err: any) {
       setFeedbackSkill({
         type: "err",
-        text: err?.message || "No s'ha pogut desar la skill.",
+        text: err?.message || "No s'ha pogut publicar l'esborrany de skill.",
       });
     } finally {
       setDesantSkill(false);
     }
+  };
+
+  const descarregarEsborranyMd = (draft: CopilotSkillItem) => {
+    const rolesYaml = JSON.stringify(draft.allowed_roles);
+    const toolsYaml = JSON.stringify(draft.tipus === "context" ? [] : draft.tools);
+    const assetsYaml = JSON.stringify(draft.assets || []);
+    const md = [
+      "---",
+      `id: ${draft.id}`,
+      `tipus: ${draft.tipus}`,
+      `enabled: ${draft.enabled ? "true" : "false"}`,
+      `allowed_roles: ${rolesYaml}`,
+      `trigger: ${JSON.stringify(draft.trigger)}`,
+      `anti_trigger: ${JSON.stringify(draft.anti_trigger || "")}`,
+      `tools: ${toolsYaml}`,
+      `assets: ${assetsYaml}`,
+      `requires_body_before_call: ${draft.requires_body_before_call ? "true" : "false"}`,
+      "---",
+      "",
+      (draft.body || "").trim(),
+      "",
+    ].join("\n");
+    const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${draft.id || "nova_skill"}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   const eliminarSkill = async (skillId: string) => {
@@ -462,7 +567,6 @@ export default function CopilotIAPage() {
       });
       setConfirmDeleteSkillId(null);
       setSelectedSkillId(null);
-      setCreatingNewSkill(false);
       setFeedbackSkill({
         type: "ok",
         text: `Skill '${skillId}' eliminada del disc sobirà.`,
@@ -534,9 +638,7 @@ export default function CopilotIAPage() {
         }),
       });
       if (res?.draft) {
-        setCreatingNewSkill(true);
-        setSelectedSkillId(null);
-        setSkillDraft({ ...res.draft });
+        setProposedSkillDraft({ ...res.draft });
         setConfirmDeleteSkillId(null);
         const warnTxt =
           Array.isArray(res.warnings) && res.warnings.length > 0
@@ -544,7 +646,7 @@ export default function CopilotIAPage() {
             : "";
         setFeedbackSkill({
           type: "ok",
-          text: `Esborrany HITL generat ('${res.draft.id}'). Revisa'l i prem «Desar Skill» per publicar-lo al disc sobirà.${warnTxt}`,
+          text: `Esborrany HITL generat ('${res.draft.id}'). Pots descarregar-lo com a .md o publicar-lo directament al disc sobirà.${warnTxt}`,
         });
         setPestanya("CONFIG");
       }
@@ -835,6 +937,23 @@ export default function CopilotIAPage() {
 
   const nodeOnline = iaStatus?.estat === "ONLINE";
   const copilotConfigurat = Boolean(harness.exists && harness.body.trim());
+  const modelsDisponiblesTots = iaStatus?.models_disponibles || [];
+  const modelsXat =
+    iaStatus?.models_xat && iaStatus.models_xat.length > 0
+      ? iaStatus.models_xat
+      : modelsDisponiblesTots.filter(
+          (m) =>
+            !m.toLowerCase().includes("embed") &&
+            !m.toLowerCase().includes("-vl-") &&
+            !m.toLowerCase().includes("vision"),
+        );
+  const modelsVisio =
+    iaStatus?.models_visio && iaStatus.models_visio.length > 0
+      ? iaStatus.models_visio
+      : modelsDisponiblesTots.filter(
+          (m) => m.toLowerCase().includes("-vl-") || m.toLowerCase().includes("vision"),
+        );
+  const selectedSkill = skills.find((s) => s.id === selectedSkillId) || null;
   const ragDocsFiltrats = ragDocs.filter((doc) => {
     const q = ragCerca.trim().toLowerCase();
     if (!q) return true;
@@ -1172,7 +1291,7 @@ export default function CopilotIAPage() {
         </div>
       )}
 
-      {/* 1B. CONFIGURACIÓ SOBIRANA COPILOT v4 (`Copilot.md` + `Skills` DECLARATIVES) */}
+      {/* 1B. CONFIGURACIÓ SOBIRANA COPILOT v4 (`Copilot.md` + `Skills .md` MULTICÀRREGA) */}
       {pestanya === "CONFIG" && (
         <div className="space-y-6">
           {!potEditarConfig && (
@@ -1180,7 +1299,7 @@ export default function CopilotIAPage() {
               <Shield className="w-4 h-4 text-primary shrink-0" />
               <span>
                 Mode lectura: només els rols de Direcció (<span className="font-mono">BOSS</span> /{" "}
-                <span className="font-mono">ADMIN</span>) poden modificar <span className="font-mono">Copilot.md</span> i les Skills del disc sobirà.
+                <span className="font-mono">ADMIN</span>) poden modificar <span className="font-mono">Copilot.md</span> i pujar Skills al disc sobirà.
               </span>
             </div>
           )}
@@ -1202,15 +1321,42 @@ export default function CopilotIAPage() {
                     <span className="font-mono">09_copilot_ia/prompt_sistema/Copilot.md</span>). Mai es guarda a Hetzner.
                   </p>
                 </div>
-                <span
-                  className={`px-2.5 py-1 rounded-full text-[11px] font-semibold shrink-0 border ${
-                    copilotConfigurat
-                      ? "bg-primary/10 border-primary/30 text-primary"
-                      : "bg-surface-container-high border-outline-variant text-on-surface-variant"
-                  }`}
-                >
-                  {copilotConfigurat ? (harness.source === "legacy_json_fallback" ? "Legacy JSON" : "v4 Actiu") : "Pendent"}
-                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {potEditarConfig && (
+                    <>
+                      <input
+                        ref={harnessFileInputRef}
+                        type="file"
+                        accept=".md"
+                        className="hidden"
+                        onChange={(e) => pujarFitxersMarkdown(e.target.files)}
+                      />
+                      <button
+                        type="button"
+                        disabled={pujantSkills}
+                        onClick={() => harnessFileInputRef.current?.click()}
+                        title="Carregar directament un fitxer Copilot.md des del teu equip"
+                        className="px-2.5 py-1 rounded-lg border border-outline-variant/70 bg-surface-container-low text-[11px] font-semibold text-on-surface hover:border-primary inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                      >
+                        <Upload className="w-3 h-3 text-primary" />
+                        <span>Carregar .md</span>
+                      </button>
+                    </>
+                  )}
+                  <span
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
+                      copilotConfigurat
+                        ? "bg-primary/10 border-primary/30 text-primary"
+                        : "bg-surface-container-high border-outline-variant text-on-surface-variant"
+                    }`}
+                  >
+                    {copilotConfigurat
+                      ? harness.source === "legacy_json_fallback"
+                        ? "Legacy JSON"
+                        : "v4 Actiu"
+                      : "Pendent"}
+                  </span>
+                </div>
               </div>
 
               {feedbackConfig && (
@@ -1240,12 +1386,11 @@ export default function CopilotIAPage() {
                     value={harness.hardware_profile}
                     onChange={(e) => {
                       const hw: "32GB" | "16GB" = e.target.value === "16GB" ? "16GB" : "32GB";
-                      setHarness((prev) => ({
-                        ...prev,
+                      actualitzarHarnessCamp({
                         hardware_profile: hw,
                         timeout_budget_s: hw === "16GB" ? 30 : 24,
                         router_timeout_s: hw === "16GB" ? 12 : 8,
-                      }));
+                      });
                     }}
                     className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface px-3 py-2 text-xs outline-none focus:border-primary disabled:opacity-70"
                   >
@@ -1265,13 +1410,12 @@ export default function CopilotIAPage() {
                     disabled={!potEditarConfig}
                     value={harness.synthesis_max_tokens}
                     onChange={(e) =>
-                      setHarness((prev) => ({
-                        ...prev,
+                      actualitzarHarnessCamp({
                         synthesis_max_tokens: Math.max(
                           250,
                           Math.min(1500, Number(e.target.value) || 700),
                         ),
-                      }))
+                      })
                     }
                     className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface px-3 py-2 text-xs font-mono outline-none focus:border-primary disabled:opacity-70"
                   />
@@ -1288,10 +1432,9 @@ export default function CopilotIAPage() {
                     disabled={!potEditarConfig}
                     value={harness.router_timeout_s}
                     onChange={(e) =>
-                      setHarness((prev) => ({
-                        ...prev,
+                      actualitzarHarnessCamp({
                         router_timeout_s: Math.max(3, Math.min(25, Number(e.target.value) || 8)),
-                      }))
+                      })
                     }
                     className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface px-3 py-2 text-xs font-mono outline-none focus:border-primary disabled:opacity-70"
                   />
@@ -1308,10 +1451,9 @@ export default function CopilotIAPage() {
                     disabled={!potEditarConfig}
                     value={harness.timeout_budget_s}
                     onChange={(e) =>
-                      setHarness((prev) => ({
-                        ...prev,
+                      actualitzarHarnessCamp({
                         timeout_budget_s: Math.max(8, Math.min(90, Number(e.target.value) || 24)),
-                      }))
+                      })
                     }
                     className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface px-3 py-2 text-xs font-mono outline-none focus:border-primary disabled:opacity-70"
                   />
@@ -1319,6 +1461,23 @@ export default function CopilotIAPage() {
               </div>
 
               <div className="space-y-3 pt-2 border-t border-outline-variant/30">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold text-on-surface-variant">
+                    Models carregats a LM Studio local
+                  </span>
+                  <button
+                    type="button"
+                    disabled={refrescantModels}
+                    onClick={refrescarModelsLMStudio}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-outline-variant/70 bg-surface-container-low text-[11px] font-semibold text-on-surface hover:border-primary cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`w-3 h-3 text-primary ${refrescantModels ? "animate-spin" : ""}`}
+                    />
+                    <span>{refrescantModels ? "Consultant..." : "Actualitzar models"}</span>
+                  </button>
+                </div>
+
                 <div className="space-y-1.5">
                   <label className="block text-xs font-bold text-on-surface">
                     Model LLM de Xat i Enrutament
@@ -1328,33 +1487,34 @@ export default function CopilotIAPage() {
                     disabled={!potEditarConfig}
                     value={harness.llm_chat_model}
                     onChange={(e) =>
-                      setHarness((prev) => ({ ...prev, llm_chat_model: e.target.value }))
+                      actualitzarHarnessCamp({ llm_chat_model: e.target.value })
                     }
-                    placeholder="Ex: qwen3-4b (buit detecta automàticament el model de xat)"
+                    placeholder="Ex: qwen3-4b (buit detecta automàticament)"
                     className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface px-3 py-2 text-xs font-mono outline-none focus:border-primary disabled:opacity-70"
                   />
-                  {iaStatus?.models_disponibles &&
-                    iaStatus.models_disponibles.length > 0 &&
-                    potEditarConfig && (
-                      <div className="flex flex-wrap gap-1.5 pt-1">
-                        {iaStatus.models_disponibles.map((m) => (
+                  {modelsXat.length > 0 && potEditarConfig && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {modelsXat.map((m) => {
+                        const isSelected = harness.llm_chat_model === m;
+                        const isRec = iaStatus?.model_xat_recomanat === m;
+                        return (
                           <button
                             key={m}
                             type="button"
-                            onClick={() =>
-                              setHarness((prev) => ({ ...prev, llm_chat_model: m }))
-                            }
+                            onClick={() => actualitzarHarnessCamp({ llm_chat_model: m })}
                             className={`px-2 py-1 rounded-lg text-[11px] font-mono border transition-colors cursor-pointer ${
-                              harness.llm_chat_model === m
+                              isSelected
                                 ? "bg-primary text-on-primary border-primary"
                                 : "bg-surface-container-low text-on-surface-variant border-outline-variant/60 hover:border-primary"
                             }`}
                           >
                             {m}
+                            {isRec ? " · Recomanat" : ""}
                           </button>
-                        ))}
-                      </div>
-                    )}
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
 
                 <div className="space-y-1.5">
@@ -1366,11 +1526,34 @@ export default function CopilotIAPage() {
                     disabled={!potEditarConfig}
                     value={harness.llm_vision_model}
                     onChange={(e) =>
-                      setHarness((prev) => ({ ...prev, llm_vision_model: e.target.value }))
+                      actualitzarHarnessCamp({ llm_vision_model: e.target.value })
                     }
                     placeholder="Ex: qwen2.5-vl-7b-instruct"
                     className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface px-3 py-2 text-xs font-mono outline-none focus:border-primary disabled:opacity-70"
                   />
+                  {modelsVisio.length > 0 && potEditarConfig && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {modelsVisio.map((m) => {
+                        const isSelected = harness.llm_vision_model === m;
+                        const isRec = iaStatus?.model_visio_recomanat === m;
+                        return (
+                          <button
+                            key={m}
+                            type="button"
+                            onClick={() => actualitzarHarnessCamp({ llm_vision_model: m })}
+                            className={`px-2 py-1 rounded-lg text-[11px] font-mono border transition-colors cursor-pointer ${
+                              isSelected
+                                ? "bg-primary text-on-primary border-primary"
+                                : "bg-surface-container-low text-on-surface-variant border-outline-variant/60 hover:border-primary"
+                            }`}
+                          >
+                            {m}
+                            {isRec ? " · Recomanat" : ""}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -1388,8 +1571,8 @@ export default function CopilotIAPage() {
                   required
                   disabled={!potEditarConfig}
                   value={harness.body}
-                  onChange={(e) => setHarness((prev) => ({ ...prev, body: e.target.value }))}
-                  placeholder="# Identitat de l'Empresa&#10;Ets el Copilot sobirà de [Nom Empresa]. Respon sempre en català i basant-te únicament en les dades verificades del disc local..."
+                  onChange={(e) => actualitzarHarnessCamp({ body: e.target.value })}
+                  placeholder="# Copilot de l'Empresa&#10;Ets el Copilot sobirà de l'empresa..."
                   className="w-full rounded-xl border border-outline-variant bg-surface-container-low text-on-surface p-3 text-xs font-mono leading-relaxed outline-none focus:border-primary disabled:opacity-70"
                 />
               </div>
@@ -1402,8 +1585,19 @@ export default function CopilotIAPage() {
                     className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-primary text-on-primary text-xs font-bold hover:opacity-90 disabled:opacity-50 cursor-pointer"
                   >
                     <Save className="w-3.5 h-3.5" />
-                    <span>{desantConfig ? "Desant..." : "Desar Copilot.md"}</span>
+                    <span>
+                      {desantConfig
+                        ? "Desant..."
+                        : harnessDirty
+                          ? "Desar canvis a Copilot.md"
+                          : "Desar Copilot.md"}
+                    </span>
                   </button>
+                  {harnessDirty && (
+                    <span className="text-[11px] font-semibold text-primary">
+                      Canvis pendents de desar
+                    </span>
+                  )}
                   {copilotConfigurat && (
                     <button
                       type="button"
@@ -1417,41 +1611,107 @@ export default function CopilotIAPage() {
               )}
             </form>
 
-            {/* COLUMNA DRETA: GESTOR DE SKILLS DECLARATIVES (09_copilot_ia/skills/<id>/SKILL.md) */}
+            {/* COLUMNA DRETA: MULTICÀRREGA DE SKILLS DES DE FITXERS .MD / CARPETA */}
             <div className="lg:col-span-7 bg-surface-container-lowest rounded-2xl border border-outline-variant/40 p-6 shadow-sm space-y-5">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
                   <h2 className="text-base font-bold text-on-surface flex items-center gap-2">
                     <BookOpen className="w-4 h-4 text-primary" />
-                    Skills Declaratives ({skills.length})
+                    Skills Declaratives des de fitxers .md ({skills.length})
                   </h2>
                   <p className="text-xs text-on-surface-variant mt-1">
-                    Capa 3 sota demanda (<span className="font-mono">09_copilot_ia/skills/&lt;id&gt;/SKILL.md</span>).
-                    Només Markdown/YAML: zero codi executable al disc client.
+                    Puja múltiples arxius <span className="font-mono">.md</span> o una carpeta sencera (skills, exemples i{" "}
+                    <span className="font-mono">Copilot.md</span>). Validació YAML estricta al servidor, zero codi executable al disc client.
                   </p>
                 </div>
                 {potEditarConfig && (
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={inicialitzarSkillsBase}
-                      disabled={inicialitzantSkills}
-                      className="px-3 py-2 rounded-xl border border-outline-variant/70 bg-surface-container-low text-on-surface text-xs font-bold hover:border-primary inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
-                    >
-                      <Sparkles className="w-3.5 h-3.5 text-primary" />
-                      <span>{inicialitzantSkills ? "Inicialitzant..." : "Inicialitzar Skills base"}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={iniciarNovaSkill}
-                      className="px-3 py-2 rounded-xl bg-primary text-on-primary text-xs font-bold hover:opacity-90 inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>Nova Skill</span>
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={inicialitzarSkillsBase}
+                    disabled={inicialitzantSkills}
+                    className="px-3 py-2 rounded-xl border border-outline-variant/70 bg-surface-container-low text-on-surface text-xs font-semibold hover:border-primary inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-primary" />
+                    <span>{inicialitzantSkills ? "Inicialitzant..." : "Inicialitzar Skills base"}</span>
+                  </button>
                 )}
               </div>
+
+              {/* ZONA DE MULTICÀRREGA .MD / CARPETA (DRAG & DROP + SELECTORS MÚLTIPLES) */}
+              {potEditarConfig && (
+                <div
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragActiu(true);
+                  }}
+                  onDragLeave={() => setDragActiu(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDragActiu(false);
+                    pujarFitxersMarkdown(e.dataTransfer.files);
+                  }}
+                  className={`rounded-2xl border-2 border-dashed p-5 transition-colors space-y-3 ${
+                    dragActiu
+                      ? "border-primary bg-primary/10"
+                      : "border-outline-variant/70 bg-surface-container-low/60"
+                  }`}
+                >
+                  <input
+                    ref={filesInputRef}
+                    type="file"
+                    multiple
+                    accept=".md"
+                    className="hidden"
+                    onChange={(e) => pujarFitxersMarkdown(e.target.files)}
+                  />
+                  <input
+                    ref={folderInputRef}
+                    type="file"
+                    multiple
+                    {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+                    className="hidden"
+                    onChange={(e) => pujarFitxersMarkdown(e.target.files)}
+                  />
+
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div className="space-y-1">
+                      <div className="text-xs font-bold text-on-surface flex items-center gap-2">
+                        <FolderUp className="w-4 h-4 text-primary shrink-0" />
+                        <span>
+                          {pujantSkills
+                            ? "Validant i transferint fitxers .md pel túnel WSS..."
+                            : "Arrossega fitxers .md aquí o selecciona una carpeta completa"}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-on-surface-variant">
+                        Admet multicàrrega simultània (fins a 40 fitxers .md): skills (<span className="font-mono">SKILL.md</span> o{" "}
+                        <span className="font-mono">REF-S*.md</span>), exemples (<span className="font-mono">exemples/*.md</span> o{" "}
+                        <span className="font-mono">REF-E*.md</span>) i <span className="font-mono">Copilot.md</span>. Si una skill ja existeix, s&apos;actualitza atòmicament.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={pujantSkills}
+                        onClick={() => filesInputRef.current?.click()}
+                        className="px-3.5 py-2 rounded-xl bg-primary text-on-primary text-xs font-bold hover:opacity-90 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>Seleccionar fitxers .md</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={pujantSkills}
+                        onClick={() => folderInputRef.current?.click()}
+                        className="px-3.5 py-2 rounded-xl border border-outline-variant bg-surface-container-lowest text-on-surface text-xs font-bold hover:border-primary inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <FolderUp className="w-3.5 h-3.5 text-primary" />
+                        <span>Pujar carpeta</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {feedbackSkill && (
                 <div
@@ -1470,377 +1730,311 @@ export default function CopilotIAPage() {
                 </div>
               )}
 
-              {/* ESTAT BUIT REAL (ZERO MOCK DATA) */}
-              {skills.length === 0 && !creatingNewSkill ? (
-                <div className="rounded-2xl border border-dashed border-outline-variant/70 bg-surface-container-low/60 p-8 text-center space-y-3">
-                  <BookOpen className="w-8 h-8 text-on-surface-variant/60 mx-auto" />
-                  <div className="space-y-1">
-                    <h3 className="text-sm font-bold text-on-surface">
-                      Encara no hi ha cap Skill al disc sobirà
-                    </h3>
-                    <p className="text-xs text-on-surface-variant max-w-md mx-auto">
-                      {skillsSource === "legacy_json_fallback"
-                        ? "S'ha detectat un perfil JSON antic. Inicialitza les 10 skills base v4 (8 operatives + 2 de context) per migrar a Markdown modular sense perdre dades."
-                        : "Inicialitza les 10 skills base de la teva vertical o crea manualment la primera skill operativa o de context."}
-                    </p>
+              {/* INFORME DETALLAT DE LA DARRERA MULTICÀRREGA */}
+              {uploadReport && (
+                <div className="rounded-xl border border-outline-variant/60 bg-surface-container-low/70 p-3.5 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-on-surface">Resultat de la darrera càrrega</span>
+                    <button
+                      type="button"
+                      onClick={() => setUploadReport(null)}
+                      className="text-on-surface-variant hover:text-on-surface cursor-pointer"
+                      aria-label="Tancar resum"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
                   </div>
-                  {potEditarConfig && (
-                    <div className="flex flex-wrap justify-center gap-2 pt-1">
-                      <button
-                        type="button"
-                        onClick={inicialitzarSkillsBase}
-                        disabled={inicialitzantSkills}
-                        className="px-4 py-2 rounded-xl bg-primary text-on-primary text-xs font-bold hover:opacity-90 inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
-                      >
-                        <Sparkles className="w-3.5 h-3.5" />
-                        <span>
-                          {inicialitzantSkills
-                            ? "Inicialitzant..."
-                            : "Inicialitzar 10 Skills Base"}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={iniciarNovaSkill}
-                        className="px-4 py-2 rounded-xl border border-outline-variant/70 text-xs font-bold text-on-surface hover:border-primary inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        <span>Crear Skill manualment</span>
-                      </button>
+                  {uploadReport.uploaded_harness && (
+                    <div className="text-[11px] text-on-surface">
+                      <span className="font-semibold text-primary">Copilot.md:</span> actualitzat des de{" "}
+                      <span className="font-mono">{uploadReport.harness_filename}</span>
+                    </div>
+                  )}
+                  {uploadReport.uploaded_skills.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-semibold text-primary">
+                        Skills instal·lades/actualitzades ({uploadReport.uploaded_skills.length}):
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {uploadReport.uploaded_skills.map((sid) => (
+                          <span
+                            key={sid}
+                            className="px-2 py-0.5 rounded-md bg-primary/10 text-primary font-mono text-[10px]"
+                          >
+                            {sid}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {uploadReport.uploaded_assets.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-semibold text-secondary">
+                        Exemples/plantilles vinculats ({uploadReport.uploaded_assets.length}):
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {uploadReport.uploaded_assets.map((ap) => (
+                          <span
+                            key={ap}
+                            className="px-2 py-0.5 rounded-md bg-secondary/10 text-secondary font-mono text-[10px]"
+                          >
+                            {ap}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {uploadReport.skipped.length > 0 && (
+                    <div className="text-[11px] text-on-surface-variant">
+                      <span className="font-semibold">Omesos ({uploadReport.skipped.length}):</span>{" "}
+                      {uploadReport.skipped.map((s) => s.filename).join(", ")}
+                    </div>
+                  )}
+                  {uploadReport.errors.length > 0 && (
+                    <div className="space-y-1 pt-1 border-t border-outline-variant/40">
+                      <div className="text-[11px] font-semibold text-error">
+                        Fitxers amb error ({uploadReport.errors.length}):
+                      </div>
+                      <ul className="space-y-0.5 text-[11px] text-error">
+                        {uploadReport.errors.map((er, idx) => (
+                          <li key={`${er.filename}-${idx}`}>
+                            <span className="font-mono font-semibold">{er.filename}</span>: {er.error}
+                          </li>
+                        ))}
+                      </ul>
                     </div>
                   )}
                 </div>
-              ) : (
-                <div className="space-y-5">
-                  {/* SELECTOR HORITZONTAL / GRAELLA DE SKILLS */}
-                  {skills.length > 0 && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-1">
-                      {skills.map((sk) => {
-                        const active = !creatingNewSkill && selectedSkillId === sk.id;
-                        return (
-                          <button
-                            key={sk.id}
-                            type="button"
-                            onClick={() => seleccionarSkill(sk)}
-                            className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
-                              active
-                                ? "bg-primary/10 border-primary shadow-xs"
-                                : "bg-surface-container-low border-outline-variant/40 hover:border-primary/50"
-                            } ${sk.enabled ? "" : "opacity-60"}`}
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-xs font-mono font-bold text-on-surface truncate">
-                                {sk.id}
-                              </span>
-                              <div className="flex items-center gap-1 shrink-0">
-                                <span
-                                  className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                                    sk.tipus === "context"
-                                      ? "bg-secondary/15 text-secondary"
-                                      : "bg-primary/15 text-primary"
-                                  }`}
-                                >
-                                  {sk.tipus}
-                                </span>
-                                {!sk.enabled && (
-                                  <span className="px-1.5 py-0.5 rounded bg-surface-container-high text-on-surface-variant text-[10px] font-semibold">
-                                    OFF
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-                            <p className="text-[11px] text-on-surface-variant line-clamp-2 mt-1">
-                              {sk.trigger}
-                            </p>
-                            <div className="text-[10px] font-mono text-on-surface-variant/80 mt-1.5">
-                              {sk.tipus === "context"
-                                ? "Context pur (0 tools)"
-                                : `${sk.tools.length} eines`}{" "}
-                              · {sk.allowed_roles.length} rols
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
+              )}
 
-                  {/* FORMULARI EDITOR DE SKILL SELECCIONADA O NOVA */}
-                  {(creatingNewSkill || selectedSkillId) && (
-                    <form
-                      onSubmit={desarSkill}
-                      className="rounded-2xl border border-outline-variant/50 bg-surface-container-low/50 p-4 space-y-4"
+              {/* ESBORRANY HITL DE SKILL_CREATOR (DES DEL XAT) */}
+              {proposedSkillDraft && potEditarConfig && (
+                <div className="rounded-2xl border border-primary/40 bg-primary/5 p-4 space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-bold text-on-surface">
+                        Esborrany HITL proposat: <span className="font-mono">{proposedSkillDraft.id}</span>
+                      </div>
+                      <p className="text-[11px] text-on-surface-variant mt-0.5">
+                        {proposedSkillDraft.trigger}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setProposedSkillDraft(null)}
+                      className="text-on-surface-variant hover:text-on-surface cursor-pointer"
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="text-xs font-bold text-on-surface flex items-center gap-2">
-                          <Pencil className="w-3.5 h-3.5 text-primary" />
-                          <span>
-                            {creatingNewSkill
-                              ? "Nova Skill Declarativa"
-                              : `Editant Skill: ${selectedSkillId}`}
-                          </span>
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <pre className="max-h-40 overflow-auto rounded-xl bg-surface-container-lowest border border-outline-variant/50 p-3 text-[11px] font-mono text-on-surface whitespace-pre-wrap">
+                    {proposedSkillDraft.body}
+                  </pre>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={desantSkill}
+                      onClick={publicarEsborranyProposat}
+                      className="px-3.5 py-2 rounded-xl bg-primary text-on-primary text-xs font-bold hover:opacity-90 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      <span>{desantSkill ? "Publicant..." : "Publicar esborrany al disc"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => descarregarEsborranyMd(proposedSkillDraft)}
+                      className="px-3.5 py-2 rounded-xl border border-outline-variant bg-surface-container-lowest text-on-surface text-xs font-semibold hover:border-primary inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5 text-primary" />
+                      <span>Descarregar .md</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* ESTAT BUIT REAL (ZERO MOCK DATA) */}
+              {skills.length === 0 ? (
+                <div className="rounded-2xl border border-outline-variant/50 bg-surface-container-low/40 p-7 text-center space-y-2">
+                  <BookOpen className="w-7 h-7 text-on-surface-variant/60 mx-auto" />
+                  <h3 className="text-sm font-bold text-on-surface">
+                    Encara no hi ha cap Skill instal·lada al disc sobirà
+                  </h3>
+                  <p className="text-xs text-on-surface-variant max-w-md mx-auto">
+                    {skillsSource === "legacy_json_fallback"
+                      ? "S'ha detectat un perfil JSON antic. Puja la carpeta de fitxers .md de l'empresa o inicialitza les skills base per migrar a Markdown modular."
+                      : "Selecciona els fitxers .md o la carpeta completa de skills de l'empresa a la zona de càrrega superior."}
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {/* GRAELLA DE SKILLS INSTAL·LADES */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-60 overflow-y-auto pr-1">
+                    {skills.map((sk) => {
+                      const active = selectedSkillId === sk.id;
+                      return (
+                        <button
+                          key={sk.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedSkillId(sk.id);
+                            setConfirmDeleteSkillId(null);
+                          }}
+                          className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                            active
+                              ? "bg-primary/10 border-primary shadow-xs"
+                              : "bg-surface-container-low border-outline-variant/40 hover:border-primary/50"
+                          } ${sk.enabled ? "" : "opacity-60"}`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-mono font-bold text-on-surface truncate">
+                              {sk.id}
+                            </span>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                  sk.tipus === "context"
+                                    ? "bg-secondary/15 text-secondary"
+                                    : "bg-primary/15 text-primary"
+                                }`}
+                              >
+                                {sk.tipus}
+                              </span>
+                              {!sk.enabled && (
+                                <span className="px-1.5 py-0.5 rounded bg-surface-container-high text-on-surface-variant text-[10px] font-semibold">
+                                  OFF
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <p className="text-[11px] text-on-surface-variant line-clamp-2 mt-1">
+                            {sk.trigger}
+                          </p>
+                          <div className="text-[10px] font-mono text-on-surface-variant/80 mt-1.5">
+                            {sk.tipus === "context"
+                              ? "Context pur (0 eines)"
+                              : `${sk.tools.length} eines`}{" "}
+                            · {sk.allowed_roles.length} rols
+                            {sk.assets.length > 0 ? ` · ${sk.assets.length} exemple(s)` : ""}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* INSPECTOR DE LECTURA DE LA SKILL SELECCIONADA */}
+                  {selectedSkill && (
+                    <div className="rounded-2xl border border-outline-variant/50 bg-surface-container-low/50 p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="text-xs font-bold text-on-surface flex items-center gap-2">
+                            <FileText className="w-3.5 h-3.5 text-primary" />
+                            <span className="font-mono">
+                              09_copilot_ia/skills/{selectedSkill.id}/SKILL.md
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-on-surface-variant mt-0.5">
+                            Per modificar el contingut, edita el fitxer <span className="font-mono">.md</span> i torna&apos;l a pujar a la zona superior.
+                          </p>
                         </div>
-                        {creatingNewSkill && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setCreatingNewSkill(false);
-                              if (skills[0]) seleccionarSkill(skills[0]);
-                            }}
-                            className="text-xs text-on-surface-variant hover:text-on-surface inline-flex items-center gap-1 cursor-pointer"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                            <span>Cancel·lar</span>
-                          </button>
+
+                        {potEditarConfig && (
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={commutantSkillId === selectedSkill.id}
+                              onClick={() => commutarEstatSkill(selectedSkill)}
+                              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-semibold cursor-pointer disabled:opacity-50 ${
+                                selectedSkill.enabled
+                                  ? "border-primary/40 bg-primary/10 text-primary"
+                                  : "border-outline-variant bg-surface-container-lowest text-on-surface-variant"
+                              }`}
+                            >
+                              <Power className="w-3.5 h-3.5" />
+                              <span>
+                                {commutantSkillId === selectedSkill.id
+                                  ? "Actualitzant..."
+                                  : selectedSkill.enabled
+                                    ? "Activa"
+                                    : "Desactivada"}
+                              </span>
+                            </button>
+
+                            {confirmDeleteSkillId === selectedSkill.id ? (
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={eliminantSkill}
+                                  onClick={() => eliminarSkill(selectedSkill.id)}
+                                  className="px-2.5 py-1.5 rounded-lg bg-error text-on-error text-xs font-bold cursor-pointer disabled:opacity-50"
+                                >
+                                  {eliminantSkill ? "Eliminant..." : "Confirmar"}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteSkillId(null)}
+                                  className="px-2 py-1.5 rounded-lg border border-outline-variant text-xs text-on-surface-variant cursor-pointer"
+                                >
+                                  No
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteSkillId(selectedSkill.id)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-outline-variant/70 text-xs font-semibold text-on-surface-variant hover:border-error hover:text-error cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                <span>Eliminar</span>
+                              </button>
+                            )}
+                          </div>
                         )}
                       </div>
 
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                        <div className="space-y-1">
-                          <label className="block text-[11px] font-bold text-on-surface">
-                            ID Skill (slug) *
-                          </label>
-                          <input
-                            type="text"
-                            required
-                            disabled={!potEditarConfig || !creatingNewSkill}
-                            value={skillDraft.id}
-                            onChange={(e) =>
-                              setSkillDraft((prev) => ({
-                                ...prev,
-                                id: e.target.value.toLowerCase().replace(/[^a-z0-9_-]/g, ""),
-                              }))
-                            }
-                            placeholder="ex: facturacio_especial"
-                            className="w-full rounded-xl border border-outline-variant bg-surface-container-lowest text-on-surface px-3 py-2 text-xs font-mono outline-none focus:border-primary disabled:opacity-65"
-                          />
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[11px]">
+                        <div className="rounded-xl bg-surface-container-lowest border border-outline-variant/40 p-2.5 space-y-1">
+                          <div className="font-bold text-on-surface">Trigger</div>
+                          <div className="text-on-surface-variant">{selectedSkill.trigger}</div>
                         </div>
-                        <div className="space-y-1">
-                          <label className="block text-[11px] font-bold text-on-surface">
-                            Tipus de Skill
-                          </label>
-                          <select
-                            disabled={!potEditarConfig}
-                            value={skillDraft.tipus}
-                            onChange={(e) => {
-                              const t: "operativa" | "context" =
-                                e.target.value === "context" ? "context" : "operativa";
-                              setSkillDraft((prev) => ({
-                                ...prev,
-                                tipus: t,
-                                tools: t === "context" ? [] : prev.tools,
-                              }));
-                            }}
-                            className="w-full rounded-xl border border-outline-variant bg-surface-container-lowest text-on-surface px-3 py-2 text-xs outline-none focus:border-primary disabled:opacity-65"
+                        <div className="rounded-xl bg-surface-container-lowest border border-outline-variant/40 p-2.5 space-y-1">
+                          <div className="font-bold text-on-surface">Anti-trigger</div>
+                          <div className="text-on-surface-variant">
+                            {selectedSkill.anti_trigger || "Sense exclusió explícita"}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5 text-[10px] font-mono">
+                        {selectedSkill.allowed_roles.map((r) => (
+                          <span
+                            key={r}
+                            className="px-2 py-0.5 rounded-md bg-surface-container-lowest border border-outline-variant/50 text-on-surface"
                           >
-                            <option value="operativa">Operativa (amb eines)</option>
-                            <option value="context">Context pur (0 eines, combinable)</option>
-                          </select>
-                        </div>
-                        <div className="flex flex-col justify-end gap-1.5 pb-1">
-                          <label className="inline-flex items-center gap-2 text-xs font-semibold text-on-surface cursor-pointer">
-                            <input
-                              type="checkbox"
-                              disabled={!potEditarConfig}
-                              checked={skillDraft.enabled}
-                              onChange={(e) =>
-                                setSkillDraft((prev) => ({ ...prev, enabled: e.target.checked }))
-                              }
-                              className="rounded border-outline-variant accent-primary"
-                            />
-                            <span>Skill activa</span>
-                          </label>
-                          <label className="inline-flex items-center gap-2 text-[11px] text-on-surface-variant cursor-pointer">
-                            <input
-                              type="checkbox"
-                              disabled={!potEditarConfig}
-                              checked={skillDraft.requires_body_before_call}
-                              onChange={(e) =>
-                                setSkillDraft((prev) => ({
-                                  ...prev,
-                                  requires_body_before_call: e.target.checked,
-                                }))
-                              }
-                              className="rounded border-outline-variant accent-primary"
-                            />
-                            <span>Llegir cos abans de cridar eines</span>
-                          </label>
-                        </div>
-                      </div>
-
-                      <div className="space-y-1.5">
-                        <label className="block text-[11px] font-bold text-on-surface">
-                          Rols Autoritzats (RBAC Capa 1)
-                        </label>
-                        <div className="flex flex-wrap gap-1.5">
-                          {TOTS_ELS_ROLS.map((role) => {
-                            const selected = skillDraft.allowed_roles.includes(role);
-                            return (
-                              <button
-                                key={role}
-                                type="button"
-                                disabled={!potEditarConfig}
-                                onClick={() => toggleSkillRole(role)}
-                                className={`px-2.5 py-1 rounded-lg text-[11px] font-mono border transition-colors cursor-pointer disabled:opacity-65 ${
-                                  selected
-                                    ? "bg-primary text-on-primary border-primary"
-                                    : "bg-surface-container-lowest text-on-surface-variant border-outline-variant/60 hover:border-primary"
-                                }`}
-                              >
-                                {role}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div className="space-y-1">
-                          <label className="block text-[11px] font-bold text-on-surface">
-                            Trigger (quan s&apos;ha d&apos;activar) *
-                          </label>
-                          <textarea
-                            rows={2}
-                            required
-                            disabled={!potEditarConfig}
-                            value={skillDraft.trigger}
-                            onChange={(e) =>
-                              setSkillDraft((prev) => ({ ...prev, trigger: e.target.value }))
-                            }
-                            placeholder="Ex: Consultes d'estoc, material sota mínims, proveïdors i albarans."
-                            className="w-full rounded-xl border border-outline-variant bg-surface-container-lowest text-on-surface p-2.5 text-xs outline-none focus:border-primary disabled:opacity-65"
-                          />
-                        </div>
-                        <div className="space-y-1">
-                          <label className="block text-[11px] font-bold text-on-surface">
-                            Anti-trigger (quan NO usar)
-                          </label>
-                          <textarea
-                            rows={2}
-                            disabled={!potEditarConfig}
-                            value={skillDraft.anti_trigger}
-                            onChange={(e) =>
-                              setSkillDraft((prev) => ({ ...prev, anti_trigger: e.target.value }))
-                            }
-                            placeholder="Ex: NO usar per a facturació ni gestió de vehicles."
-                            className="w-full rounded-xl border border-outline-variant bg-surface-container-lowest text-on-surface p-2.5 text-xs outline-none focus:border-primary disabled:opacity-65"
-                          />
-                        </div>
-                      </div>
-
-                      {skillDraft.tipus === "operativa" && (
-                        <div className="space-y-1.5">
-                          <div className="flex items-center justify-between">
-                            <label className="text-[11px] font-bold text-on-surface">
-                              Eines del Catàleg Tancat ({skillDraft.tools.length} seleccionades)
-                            </label>
-                            <span className="text-[10px] font-mono text-on-surface-variant">
-                              Zero codi al disc client · Validat contra TOOL_REGISTRY
-                            </span>
-                          </div>
-                          <div className="max-h-40 overflow-y-auto rounded-xl border border-outline-variant/60 bg-surface-container-lowest p-2.5 grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                            {availableTools.map((tool) => {
-                              const checked = skillDraft.tools.includes(tool.name);
-                              return (
-                                <label
-                                  key={tool.name}
-                                  className={`flex items-start gap-2 p-1.5 rounded-lg text-[11px] cursor-pointer transition-colors ${
-                                    checked
-                                      ? "bg-primary/10 text-on-surface"
-                                      : "hover:bg-surface-container-low text-on-surface-variant"
-                                  }`}
-                                >
-                                  <input
-                                    type="checkbox"
-                                    disabled={!potEditarConfig}
-                                    checked={checked}
-                                    onChange={() => toggleSkillTool(tool.name)}
-                                    className="mt-0.5 rounded border-outline-variant accent-primary"
-                                  />
-                                  <div className="min-w-0">
-                                    <div className="font-mono font-semibold text-on-surface truncate">
-                                      {tool.name}
-                                    </div>
-                                    <div className="text-[10px] text-on-surface-variant truncate">
-                                      {tool.description}
-                                    </div>
-                                  </div>
-                                </label>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      )}
-
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between">
-                          <label className="text-[11px] font-bold text-on-surface">
-                            Cos Markdown de SKILL.md (Ofici, Exemples Few-Shot i Errors a evitar)
-                          </label>
-                          <span className="text-[10px] font-mono text-on-surface-variant">
-                            {skillDraft.body.length} caràcters
+                            {r}
                           </span>
-                        </div>
-                        <textarea
-                          rows={8}
-                          disabled={!potEditarConfig}
-                          value={skillDraft.body}
-                          onChange={(e) =>
-                            setSkillDraft((prev) => ({ ...prev, body: e.target.value }))
-                          }
-                          placeholder="# Regles de negoci&#10;...&#10;# Exemples (Few-Shot)&#10;...&#10;# Errors a evitar"
-                          className="w-full rounded-xl border border-outline-variant bg-surface-container-lowest text-on-surface p-3 text-xs font-mono leading-relaxed outline-none focus:border-primary disabled:opacity-65"
-                        />
+                        ))}
+                        {selectedSkill.tools.map((t) => (
+                          <span
+                            key={t}
+                            className="px-2 py-0.5 rounded-md bg-primary/10 text-primary"
+                          >
+                            {t}
+                          </span>
+                        ))}
+                        {selectedSkill.assets.map((a) => (
+                          <span
+                            key={a}
+                            className="px-2 py-0.5 rounded-md bg-secondary/10 text-secondary"
+                          >
+                            {a}
+                          </span>
+                        ))}
                       </div>
 
-                      {potEditarConfig && (
-                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                          <button
-                            type="submit"
-                            disabled={desantSkill}
-                            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-primary text-on-primary text-xs font-bold hover:opacity-90 disabled:opacity-50 cursor-pointer"
-                          >
-                            <Save className="w-3.5 h-3.5" />
-                            <span>{desantSkill ? "Desant Skill..." : "Desar Skill"}</span>
-                          </button>
-
-                          {!creatingNewSkill && selectedSkillId && (
-                            <div className="flex items-center gap-2">
-                              {confirmDeleteSkillId === selectedSkillId ? (
-                                <>
-                                  <span className="text-[11px] text-error font-semibold">
-                                    Eliminar definitivament?
-                                  </span>
-                                  <button
-                                    type="button"
-                                    disabled={eliminantSkill}
-                                    onClick={() => eliminarSkill(selectedSkillId)}
-                                    className="px-3 py-1.5 rounded-lg bg-error text-on-error text-xs font-bold cursor-pointer disabled:opacity-50"
-                                  >
-                                    {eliminantSkill ? "Eliminant..." : "Sí, eliminar"}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setConfirmDeleteSkillId(null)}
-                                    className="px-2.5 py-1.5 rounded-lg border border-outline-variant text-xs text-on-surface-variant cursor-pointer"
-                                  >
-                                    No
-                                  </button>
-                                </>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmDeleteSkillId(selectedSkillId)}
-                                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-outline-variant/70 text-xs font-semibold text-on-surface-variant hover:border-error hover:text-error cursor-pointer"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                  <span>Eliminar</span>
-                                </button>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </form>
+                      <pre className="max-h-64 overflow-auto rounded-xl border border-outline-variant/50 bg-surface-container-lowest p-3 text-[11px] font-mono leading-relaxed text-on-surface whitespace-pre-wrap">
+                        {selectedSkill.body}
+                      </pre>
+                    </div>
                   )}
                 </div>
               )}

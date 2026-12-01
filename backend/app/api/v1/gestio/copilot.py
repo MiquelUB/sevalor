@@ -6,7 +6,7 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from pydantic import AliasChoices, BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1186,6 +1186,8 @@ class CopilotHarnessDTO(BaseModel):
     timeout_budget_s: float = 24.0
     router_timeout_s: float = 8.0
     synthesis_max_tokens: int = 700
+    idioma: str = "ca"
+    tractament: str = "de tu"
     body: str = ""
 
 
@@ -1208,6 +1210,15 @@ class CopilotSkillsListOut(BaseModel):
     source: str
     skills: List[CopilotSkillDTO]
     available_tools: List[Dict[str, Any]]
+
+
+class CopilotSkillsUploadOut(BaseModel):
+    uploaded_harness: bool = False
+    harness_filename: Optional[str] = None
+    uploaded_skills: List[str] = Field(default_factory=list)
+    uploaded_assets: List[str] = Field(default_factory=list)
+    skipped: List[Dict[str, str]] = Field(default_factory=list)
+    errors: List[Dict[str, str]] = Field(default_factory=list)
 
 
 @router.get("/harness", response_model=CopilotHarnessDTO)
@@ -1245,6 +1256,8 @@ async def obtenir_copilot_harness(
         timeout_budget_s=h.timeout_budget_s,
         router_timeout_s=h.router_timeout_s,
         synthesis_max_tokens=h.synthesis_max_tokens,
+        idioma=h.idioma,
+        tractament=h.tractament,
         body=h.body,
     )
 
@@ -1272,6 +1285,8 @@ async def desar_copilot_harness_endpoint(
         timeout_budget_s=payload.timeout_budget_s,
         router_timeout_s=payload.router_timeout_s,
         synthesis_max_tokens=payload.synthesis_max_tokens,
+        idioma=(payload.idioma or "ca").strip() or "ca",
+        tractament=(payload.tractament or "de tu").strip() or "de tu",
         body=(payload.body or "").strip(),
     )
     try:
@@ -1294,6 +1309,8 @@ async def desar_copilot_harness_endpoint(
         timeout_budget_s=harness.timeout_budget_s,
         router_timeout_s=harness.router_timeout_s,
         synthesis_max_tokens=harness.synthesis_max_tokens,
+        idioma=harness.idioma,
+        tractament=harness.tractament,
         body=harness.body,
     )
 
@@ -1383,6 +1400,147 @@ async def llistar_copilot_skills(
         "legacy_json_fallback" if idx_resp.get("has_legacy_profile") else "none"
     )
     return CopilotSkillsListOut(source=src, skills=skills_out, available_tools=available_tools)
+
+
+@router.post("/skills/upload", response_model=CopilotSkillsUploadOut)
+async def pujar_copilot_skills_markdown_endpoint(
+    files: List[UploadFile] = File(...),
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "ADMIN"])),
+) -> CopilotSkillsUploadOut:
+    """Multicàrrega de fitxers `.md` (skills, exemples i opcionalment `Copilot.md`) al disc sobirà via WSS."""
+    from app.services.copilot.schemas import (
+        SkillFrontmatter,
+        parse_markdown_frontmatter,
+        parse_skill_frontmatter_safe,
+        render_harness_markdown,
+        render_skill_markdown,
+    )
+    from app.services.copilot.tools_registry import TOOL_REGISTRY
+    from app.services.copilot.upload_parser import (
+        MAX_FILE_BYTES,
+        MAX_UPLOAD_FILES,
+        RawUploadedFile,
+        classify_markdown_upload_batch,
+    )
+    from app.services.vault_tunnel import VaultTunnelError
+
+    empresa_id = aplicar_tenant_context(claims)
+    if not files:
+        raise HTTPException(
+            status_code=422,
+            detail="Cal seleccionar com a mínim un fitxer Markdown (.md).",
+        )
+    if len(files) > MAX_UPLOAD_FILES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Massa fitxers en una sola càrrega (màxim {MAX_UPLOAD_FILES} fitxers .md).",
+        )
+
+    # Llegir en memòria amb topall de mida estricte (Zero-Storage Hetzner)
+    raw_items: List[RawUploadedFile] = []
+    for up in files:
+        fname = str(up.filename or "").strip()
+        raw_bytes = await up.read(MAX_FILE_BYTES + 1)
+        await up.close()
+        raw_items.append(RawUploadedFile(filename=fname, raw_bytes=raw_bytes))
+
+    allowed_names = frozenset(TOOL_REGISTRY.keys())
+
+    # Carregar índex actual del disc sobirà per poder associar exemples pujats sols a skills ja existents
+    existing_skills: Dict[str, SkillFrontmatter] = {}
+    try:
+        idx_resp = await SovereignStorageGateway.llegir_copilot_index(empresa_id, timeout=8.0)
+        for entry in idx_resp.get("skills_index") or []:
+            if not isinstance(entry, dict):
+                continue
+            fm = parse_skill_frontmatter_safe(
+                str(entry.get("id") or ""),
+                str(entry.get("frontmatter_raw") or ""),
+                allowed_tool_names=allowed_names,
+            )
+            if fm is not None:
+                existing_skills[fm.id] = fm
+    except VaultTunnelError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": exc.code, "message": exc.detail},
+        ) from exc
+
+    plan = classify_markdown_upload_batch(
+        raw_items,
+        allowed_tool_names=allowed_names,
+        existing_skills=existing_skills,
+    )
+
+    uploaded_harness = False
+    uploaded_skills: List[str] = []
+    uploaded_assets: List[str] = []
+
+    try:
+        # 1) Desar Copilot.md si venia inclòs al lot
+        if plan.harness is not None:
+            await SovereignStorageGateway.desar_copilot_harness(
+                empresa_id, render_harness_markdown(plan.harness)
+            )
+            uploaded_harness = True
+
+        # 2) Desar totes les skills del lot (junt amb els seus assets si n'hi ha)
+        for sid, (fm, body) in plan.skills.items():
+            skill_assets = plan.assets_by_skill.get(sid) or None
+            await SovereignStorageGateway.desar_copilot_skill(
+                empresa_id,
+                sid,
+                render_skill_markdown(fm, body),
+                assets=skill_assets,
+            )
+            uploaded_skills.append(sid)
+            if skill_assets:
+                for rel_a in skill_assets:
+                    uploaded_assets.append(f"{sid}/{rel_a}")
+
+        # 3) Si s'han pujat exemples per a una skill JA existent (no inclosa al lot), actualitzar-la atòmicament
+        orphan_asset_sids = [
+            sid for sid in plan.assets_by_skill.keys() if sid not in plan.skills and sid in existing_skills
+        ]
+        if orphan_asset_sids:
+            existing_bodies = await SovereignStorageGateway.llegir_copilot_skills(
+                empresa_id, orphan_asset_sids
+            )
+            for sid in orphan_asset_sids:
+                fm_exist = existing_skills[sid]
+                raw_md = existing_bodies.get(sid, "")
+                try:
+                    _m, body_exist = parse_markdown_frontmatter(raw_md)
+                except ValueError:
+                    body_exist = raw_md.strip()
+                new_assets = plan.assets_by_skill[sid]
+                merged_assets = list(fm_exist.assets)
+                for rel_a in new_assets:
+                    if rel_a not in merged_assets:
+                        merged_assets.append(rel_a)
+                fm_updated = fm_exist.model_copy(update={"assets": merged_assets})
+                await SovereignStorageGateway.desar_copilot_skill(
+                    empresa_id,
+                    sid,
+                    render_skill_markdown(fm_updated, body_exist),
+                    assets=new_assets,
+                )
+                for rel_a in new_assets:
+                    uploaded_assets.append(f"{sid}/{rel_a}")
+    except VaultTunnelError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": exc.code, "message": exc.detail},
+        ) from exc
+
+    return CopilotSkillsUploadOut(
+        uploaded_harness=uploaded_harness,
+        harness_filename=plan.harness_filename if uploaded_harness else None,
+        uploaded_skills=sorted(uploaded_skills),
+        uploaded_assets=sorted(uploaded_assets),
+        skipped=plan.skipped,
+        errors=plan.errors,
+    )
 
 
 @router.put("/skills/{skill_id}", response_model=CopilotSkillDTO)
@@ -1660,13 +1818,24 @@ async def obtenir_estat_ia(
             if isinstance(m, dict) and m.get("id")
         ]
         chat_models = [m for m in models if "embed" not in m.lower()]
+        vision_models = [
+            m for m in chat_models if "-vl-" in m.lower() or "vision" in m.lower()
+        ]
         text_only = [
             m for m in chat_models if "-vl-" not in m.lower() and "vision" not in m.lower()
         ]
         preferred_default = str(getattr(settings, "LM_STUDIO_MODEL", "qwen3-4b") or "").strip()
+        preferred_vision = str(
+            getattr(settings, "LM_STUDIO_VISION_MODEL", "qwen2.5-vl-7b-instruct") or ""
+        ).strip()
         if text_only:
             model_actiu = next(
-                (m for m in text_only if preferred_default and m.lower() == preferred_default.lower()),
+                (
+                    m
+                    for m in text_only
+                    if preferred_default
+                    and (m.lower() == preferred_default.lower() or preferred_default.lower() in m.lower())
+                ),
                 text_only[0],
             )
         elif chat_models:
@@ -1675,6 +1844,16 @@ async def obtenir_estat_ia(
             model_actiu = models[0]
         else:
             model_actiu = preferred_default or "qwen3-4b"
+
+        model_visio_recomanat = next(
+            (
+                m
+                for m in vision_models
+                if preferred_vision
+                and (m.lower() == preferred_vision.lower() or preferred_vision.lower() in m.lower())
+            ),
+            vision_models[0] if vision_models else (preferred_vision or "qwen2.5-vl-7b-instruct"),
+        )
         return {
             "estat": "ONLINE",
             "status": "ONLINE",
@@ -1684,8 +1863,12 @@ async def obtenir_estat_ia(
             "url": wss_uri,
             "transport": "WSS",
             "model_actiu": model_actiu,
+            "model_xat_recomanat": model_actiu,
+            "model_visio_recomanat": model_visio_recomanat,
             "models": models,
             "models_disponibles": models,
+            "models_xat": text_only if text_only else chat_models,
+            "models_visio": vision_models,
             "latencia_ms": elapsed_ms,
         }
     except VaultTunnelRemoteError as exc:

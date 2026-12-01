@@ -24,6 +24,7 @@ HardwareProfile = Literal["32GB", "16GB"]
 SkillType = Literal["operativa", "context"]
 
 SKILL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_\-]{0,63}$")
+_HTML_MARKER_COMMENT_RE = re.compile(r"<!--.*?-->\n?", re.S)
 ALLOWED_ASSET_ROOTS = ("exemples", "plantilles")
 ALLOWED_ASSET_EXTS = frozenset({".md", ".txt", ".yaml", ".yml", ".json", ".csv"})
 FORBIDDEN_EXEC_EXTS = frozenset(
@@ -40,6 +41,11 @@ DEFAULT_ROUTER_TIMEOUT_16GB: float = 12.0
 DEFAULT_TIMEOUT_BUDGET_32GB: float = 24.0
 DEFAULT_TIMEOUT_BUDGET_16GB: float = 32.0
 HARNESS_SCHEMA_VERSION: int = 4
+
+
+def strip_html_markers(body: str) -> str:
+    """Elimina comentaris HTML de demarcació (`<!-- sevalor:base v1 -->`, `<!-- empresa -->`) abans del LLM."""
+    return _HTML_MARKER_COMMENT_RE.sub("", body or "").strip()
 
 
 def is_valid_skill_id(skill_id: str) -> bool:
@@ -113,6 +119,8 @@ class CopilotHarnessConfig(BaseModel):
     timeout_budget_s: float = DEFAULT_TIMEOUT_BUDGET_32GB
     router_timeout_s: float = DEFAULT_ROUTER_TIMEOUT_32GB
     synthesis_max_tokens: int = DEFAULT_SYNTHESIS_MAX_TOKENS
+    idioma: str = "ca"
+    tractament: str = "de tu"
     body: str = ""
 
     @field_validator("hardware_profile", mode="before")
@@ -180,6 +188,8 @@ def parse_harness_markdown(raw_markdown: str) -> CopilotHarnessConfig:
         timeout_budget_s=meta.get("timeout_budget_s", _default_timeout_budget(hw)),
         router_timeout_s=meta.get("router_timeout_s", _default_router_timeout(hw)),
         synthesis_max_tokens=meta.get("synthesis_max_tokens", DEFAULT_SYNTHESIS_MAX_TOKENS),
+        idioma=str(meta.get("idioma") or "ca").strip() or "ca",
+        tractament=str(meta.get("tractament") or "de tu").strip() or "de tu",
         body=body,
     )
 
@@ -194,6 +204,8 @@ def render_harness_markdown(harness: CopilotHarnessConfig) -> str:
         "synthesis_max_tokens": harness.synthesis_max_tokens,
         "llm_chat_model": harness.llm_chat_model,
         "llm_vision_model": harness.llm_vision_model,
+        "idioma": (harness.idioma or "ca").strip() or "ca",
+        "tractament": (harness.tractament or "de tu").strip() or "de tu",
     }
     fm_yaml = yaml.safe_dump(fm_dict, sort_keys=False, allow_unicode=True).strip()
     body_clean = (harness.body or "").strip()
