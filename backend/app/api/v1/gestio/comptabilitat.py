@@ -291,10 +291,12 @@ async def _sync_factura_al_disc_sobira(
     factura: FacturaCapcalera,
     *,
     client_nom: Optional[str] = None,
+    item_id_override: Optional[str] = None,
 ) -> None:
     """Sincronitza atòmicament la fitxa JSON completa d'una factura/prefactura al disc sobirà."""
     try:
         emp_uuid = empresa_id if isinstance(empresa_id, uuid.UUID) else uuid.UUID(str(empresa_id))
+        await set_tenant_context(db, str(emp_uuid), is_superadmin=False, role="BOSS")
         cnom = client_nom
         if not cnom and factura.client_id:
             cnom = (
@@ -340,7 +342,7 @@ async def _sync_factura_al_disc_sobira(
             db=db,
             empresa_id=emp_uuid,
             categoria="factures_pdf",
-            item_id=str(factura.id),
+            item_id=item_id_override or str(factura.id),
             dades={
                 "id": str(factura.id),
                 "empresa_id": str(emp_uuid),
@@ -355,7 +357,7 @@ async def _sync_factura_al_disc_sobira(
                 ),
                 "data_venciment": (
                     factura.data_venciment.isoformat()
-                    if getattr(factura, "data_venciment", None)
+                    if factura.data_venciment is not None
                     else None
                 ),
                 "base_imposable": float(factura.base_imposable or 0.0),
@@ -372,6 +374,7 @@ async def _sync_factura_al_disc_sobira(
                 "pdf_path": factura.pdf_path,
                 "linies": f_linies,
                 "created_at": factura.created_at.isoformat() if factura.created_at else None,
+                "synced_at": datetime.now(timezone.utc).isoformat(),
             },
         )
     except Exception as exc:
@@ -572,7 +575,13 @@ async def crear_factura(
 
     db.add(nova_factura)
     await db.commit()
-    await _sync_factura_al_disc_sobira(db, empresa_id, nova_factura, client_nom=client_nom)
+    await _sync_factura_al_disc_sobira(
+        db,
+        empresa_id,
+        nova_factura,
+        client_nom=client_nom,
+        item_id_override=f"FACTURA_{payload.serie}_{payload.numero_factura:05d}",
+    )
 
     # Registrar intent d'enviament a AEAT (outbox pattern)
     await registrar_enviament_outbox(
@@ -1063,7 +1072,8 @@ async def descartar_prefactura_esborrany(
         db=db, empresa_id=empresa_id, usuari_id=usuari_id, factura_id=factura_id
     )
     try:
-        await SovereignStorageGateway.eliminar_entitat_json(
+        await set_tenant_context(db, str(empresa_id), is_superadmin=False, role="BOSS")
+        await SovereignStorageGateway.esborrar_entitat_json(
             db, empresa_id, "factures_pdf", str(factura_id)
         )
     except Exception:

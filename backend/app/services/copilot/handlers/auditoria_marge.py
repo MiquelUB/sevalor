@@ -130,10 +130,13 @@ class SubagentAuditoriaMarge(BaseSubagent):
             if prev is None:
                 by_key[key] = f
                 continue
-            # Preferir la fitxa més rica (amb `id` i `estat_cobrament`)
+            # Preferir la fitxa més rica (amb `id`, `estat_cobrament`, `client_nom`) i, en empat, la més recent
             score_prev = (1 if prev.get("id") else 0) + (1 if prev.get("estat_cobrament") else 0) + (1 if prev.get("client_nom") else 0)
             score_new = (1 if f.get("id") else 0) + (1 if f.get("estat_cobrament") else 0) + (1 if f.get("client_nom") else 0)
-            if score_new >= score_prev:
+            if score_new > score_prev or (
+                score_new == score_prev
+                and str(f.get("synced_at") or "") >= str(prev.get("synced_at") or "")
+            ):
                 by_key[key] = f
         return list(by_key.values())
 
