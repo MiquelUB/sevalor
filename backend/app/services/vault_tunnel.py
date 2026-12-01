@@ -951,14 +951,90 @@ class VaultTunnelBroker:
             payload["_sevalor_priority"] = str(priority).strip().upper()
         return await self.call(target_key, "llm_chat", payload, timeout=timeout)
 
+    @staticmethod
+    def _is_unknown_action_error(exc: Exception) -> bool:
+        """Detecta un `client_vault_agent.py` v3 antic que encara no implementa accions `copilot_*`."""
+        if not isinstance(exc, VaultTunnelRemoteError):
+            return False
+        code = str(exc.code or "").upper()
+        detail = str(exc.detail or "")
+        return code == "UNKNOWN_ACTION" or "Acció desconeguda" in detail
+
+    @staticmethod
+    def _extract_frontmatter_raw(raw_md: str) -> str:
+        """Extreu el bloc YAML entre els dos delimitadors `---` (idèntic a l'agent v4)."""
+        text = (raw_md or "").lstrip("\ufeff")
+        if not text.startswith("---"):
+            return ""
+        lines = text.splitlines()
+        if not lines or lines[0].strip() != "---":
+            return ""
+        for idx in range(1, len(lines)):
+            if lines[idx].strip() == "---":
+                return "\n".join(lines[1:idx])
+        return ""
+
     async def copilot_read_index(
         self,
         target_key: str,
         *,
         timeout: float = 10.0,
     ) -> Dict[str, Any]:
-        """Recupera en 1 sola crida WSS `Copilot.md` i només els frontmatters YAML de `skills/`."""
-        return await self.call(target_key, "copilot_read_index", {}, timeout=timeout)
+        """Recupera en 1 sola crida WSS `Copilot.md` i només els frontmatters YAML de `skills/`.
+
+        Si l'agent remot del PC dedicat encara corre una versió v3 sense accions `copilot_*`,
+        degrada transparentment a `file_get` + `json_get_list` sobre el mateix disc sobirà.
+        """
+        try:
+            return await self.call(target_key, "copilot_read_index", {}, timeout=timeout)
+        except VaultTunnelRemoteError as exc:
+            if not self._is_unknown_action_error(exc):
+                raise
+            logger.warning(
+                "Agent WSS %s sense acció v4 'copilot_read_index'; aplicant compatibilitat v3 "
+                "(recomanat actualitzar client_vault_agent.py al PC dedicat).",
+                target_key,
+            )
+
+        harness_md: Optional[str] = None
+        try:
+            raw_h, _ = await self.file_get(
+                target_key, "09_copilot_ia/prompt_sistema/Copilot.md", timeout=timeout
+            )
+            harness_md = raw_h.decode("utf-8", errors="replace")
+        except VaultTunnelRemoteError as exc:
+            if exc.code != "NOT_FOUND" and exc.status_code != 404:
+                raise
+
+        has_legacy_profile = False
+        if harness_md is None:
+            try:
+                await self.file_get(
+                    target_key, "09_copilot_ia/prompt_sistema/copilot_profile.json", timeout=timeout
+                )
+                has_legacy_profile = True
+            except VaultTunnelRemoteError as exc:
+                if exc.code != "NOT_FOUND" and exc.status_code != 404:
+                    raise
+
+        manifest_items = await self.json_get_list(
+            target_key, "09_copilot_ia/skills_manifest", timeout=timeout
+        )
+        skills_index: List[Dict[str, Any]] = []
+        for item in manifest_items:
+            if not isinstance(item, dict):
+                continue
+            sid = str(item.get("id") or "").strip()
+            fm_raw = str(item.get("frontmatter_raw") or "")
+            if sid and fm_raw:
+                skills_index.append({"id": sid, "frontmatter_raw": fm_raw})
+        skills_index.sort(key=lambda e: e["id"])
+        return {
+            "harness_md": harness_md,
+            "skills_index": skills_index,
+            "has_legacy_profile": has_legacy_profile,
+            "legacy_v3_compat": True,
+        }
 
     async def copilot_read_skills(
         self,
@@ -968,14 +1044,35 @@ class VaultTunnelBroker:
         timeout: float = 10.0,
     ) -> Dict[str, str]:
         """Llegeix en 1 sola crida WSS els cossos complets `SKILL.md` dels IDs demanats."""
-        res = await self.call(
-            target_key,
-            "copilot_read_skills",
-            {"skill_ids": list(skill_ids)},
-            timeout=timeout,
-        )
-        skills = res.get("skills")
-        return {str(k): str(v) for k, v in skills.items()} if isinstance(skills, dict) else {}
+        try:
+            res = await self.call(
+                target_key,
+                "copilot_read_skills",
+                {"skill_ids": list(skill_ids)},
+                timeout=timeout,
+            )
+            skills = res.get("skills")
+            return {str(k): str(v) for k, v in skills.items()} if isinstance(skills, dict) else {}
+        except VaultTunnelRemoteError as exc:
+            if not self._is_unknown_action_error(exc):
+                raise
+
+        from app.services.copilot.schemas import is_valid_skill_id
+
+        out: Dict[str, str] = {}
+        for sid in dict.fromkeys(skill_ids):
+            if not is_valid_skill_id(sid):
+                continue
+            try:
+                raw_s, _ = await self.file_get(
+                    target_key, f"09_copilot_ia/skills/{sid}/SKILL.md", timeout=timeout
+                )
+                out[sid] = raw_s.decode("utf-8", errors="replace")
+            except VaultTunnelRemoteError as exc:
+                if exc.code == "NOT_FOUND" or exc.status_code == 404:
+                    continue
+                raise
+        return out
 
     async def copilot_read_asset(
         self,
@@ -986,13 +1083,29 @@ class VaultTunnelBroker:
         timeout: float = 10.0,
     ) -> str:
         """Llegeix un asset textual (`exemples/` o `plantilles/`) d'una skill del disc sobirà."""
-        res = await self.call(
-            target_key,
-            "copilot_read_asset",
-            {"skill_id": skill_id, "asset_path": asset_path},
-            timeout=timeout,
+        try:
+            res = await self.call(
+                target_key,
+                "copilot_read_asset",
+                {"skill_id": skill_id, "asset_path": asset_path},
+                timeout=timeout,
+            )
+            return str(res.get("content") or "")
+        except VaultTunnelRemoteError as exc:
+            if not self._is_unknown_action_error(exc):
+                raise
+
+        from app.services.copilot.schemas import is_valid_skill_id, normalize_safe_asset_path
+
+        if not is_valid_skill_id(skill_id):
+            raise VaultTunnelRemoteError("Identificador de skill invàlid.", code="PATH_TRAVERSAL", status_code=400)
+        norm_asset = normalize_safe_asset_path(asset_path)
+        if not norm_asset:
+            raise VaultTunnelRemoteError("Ruta d'asset invàlida.", code="PATH_TRAVERSAL", status_code=400)
+        raw_a, _ = await self.file_get(
+            target_key, f"09_copilot_ia/skills/{skill_id}/{norm_asset}", timeout=timeout
         )
-        return str(res.get("content") or "")
+        return raw_a.decode("utf-8", errors="replace")
 
     async def copilot_write_harness(
         self,
@@ -1002,10 +1115,26 @@ class VaultTunnelBroker:
         timeout: float = 12.0,
     ) -> Dict[str, Any]:
         """Escriu atòmicament `09_copilot_ia/prompt_sistema/Copilot.md` via túnel WSS."""
-        return await self.call(
+        try:
+            return await self.call(
+                target_key,
+                "copilot_write_harness",
+                {"content": content},
+                timeout=timeout,
+            )
+        except VaultTunnelRemoteError as exc:
+            if not self._is_unknown_action_error(exc):
+                raise
+            logger.warning(
+                "Agent WSS %s sense acció v4 'copilot_write_harness'; usant file_put v3.",
+                target_key,
+            )
+        return await self.file_put(
             target_key,
-            "copilot_write_harness",
-            {"content": content},
+            "09_copilot_ia/prompt_sistema",
+            "Copilot.md",
+            content.encode("utf-8"),
+            content_type="text/markdown; charset=utf-8",
             timeout=timeout,
         )
 
@@ -1022,7 +1151,65 @@ class VaultTunnelBroker:
         payload: Dict[str, Any] = {"skill_id": skill_id, "content": content}
         if assets:
             payload["assets"] = assets
-        return await self.call(target_key, "copilot_write_skill", payload, timeout=timeout)
+        try:
+            return await self.call(target_key, "copilot_write_skill", payload, timeout=timeout)
+        except VaultTunnelRemoteError as exc:
+            if not self._is_unknown_action_error(exc):
+                raise
+            logger.warning(
+                "Agent WSS %s sense acció v4 'copilot_write_skill'; usant file_put + skills_manifest v3.",
+                target_key,
+            )
+
+        from app.services.copilot.schemas import is_valid_skill_id, normalize_safe_asset_path
+
+        if not is_valid_skill_id(skill_id):
+            raise VaultTunnelRemoteError("Identificador de skill invàlid.", code="PATH_TRAVERSAL", status_code=400)
+
+        res_skill = await self.file_put(
+            target_key,
+            f"09_copilot_ia/skills/{skill_id}",
+            "SKILL.md",
+            content.encode("utf-8"),
+            content_type="text/markdown; charset=utf-8",
+            timeout=timeout,
+        )
+        written_assets: List[str] = []
+        if assets:
+            for rel_key, asset_content in assets.items():
+                norm_asset = normalize_safe_asset_path(rel_key)
+                if not norm_asset:
+                    continue
+                parts = norm_asset.split("/")
+                sub_dir = "/".join([f"09_copilot_ia/skills/{skill_id}", *parts[:-1]])
+                fname = parts[-1]
+                await self.file_put(
+                    target_key,
+                    sub_dir,
+                    fname,
+                    str(asset_content).encode("utf-8"),
+                    content_type="text/markdown; charset=utf-8",
+                    timeout=timeout,
+                )
+                written_assets.append(norm_asset)
+
+        await self.json_put(
+            target_key,
+            "09_copilot_ia/skills_manifest",
+            skill_id,
+            {
+                "id": skill_id,
+                "frontmatter_raw": self._extract_frontmatter_raw(content),
+            },
+            timeout=timeout,
+        )
+        return {
+            "status": "OK",
+            "skill_id": skill_id,
+            "rel_path": res_skill.get("rel_path", f"09_copilot_ia/skills/{skill_id}/SKILL.md"),
+            "written_assets": written_assets,
+            "legacy_v3_compat": True,
+        }
 
     async def copilot_delete_skill(
         self,
@@ -1032,13 +1219,30 @@ class VaultTunnelBroker:
         timeout: float = 10.0,
     ) -> bool:
         """Elimina una skill del disc sobirà via túnel WSS."""
-        res = await self.call(
-            target_key,
-            "copilot_delete_skill",
-            {"skill_id": skill_id},
-            timeout=timeout,
+        try:
+            res = await self.call(
+                target_key,
+                "copilot_delete_skill",
+                {"skill_id": skill_id},
+                timeout=timeout,
+            )
+            return bool(res.get("deleted", False))
+        except VaultTunnelRemoteError as exc:
+            if not self._is_unknown_action_error(exc):
+                raise
+
+        from app.services.copilot.schemas import is_valid_skill_id
+
+        if not is_valid_skill_id(skill_id):
+            raise VaultTunnelRemoteError("Identificador de skill invàlid.", code="PATH_TRAVERSAL", status_code=400)
+
+        deleted_file = await self.file_delete(
+            target_key, f"09_copilot_ia/skills/{skill_id}/SKILL.md", timeout=timeout
         )
-        return bool(res.get("deleted", False))
+        deleted_manifest = await self.json_delete(
+            target_key, "09_copilot_ia/skills_manifest", skill_id, timeout=timeout
+        )
+        return bool(deleted_file or deleted_manifest)
 
 
 vault_tunnel_broker = VaultTunnelBroker()
