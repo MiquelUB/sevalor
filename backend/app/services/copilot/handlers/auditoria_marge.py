@@ -43,6 +43,13 @@ class SubagentAuditoriaMarge(BaseSubagent):
             "unbilled",
             "no facturat",
             "falta facturar",
+            "factura",
+            "factures",
+            "prefactura",
+            "pendent de cobrar",
+            "pendents de cobrar",
+            "impagada",
+            "impagades",
             "marge",
             "rendibilitat",
             "desviació",
@@ -103,6 +110,33 @@ class SubagentAuditoriaMarge(BaseSubagent):
             res.append(o)
         return res
 
+    @staticmethod
+    def _deduplicar_factures(factures_raw: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Deduplica fitxes legacy (`FACTURA_A_00001.json`) i canòniques (`<uuid>.json`) del disc."""
+        by_key: Dict[str, Dict[str, Any]] = {}
+        for f in factures_raw:
+            if not isinstance(f, dict):
+                continue
+            serie = str(f.get("serie") or "").strip().upper()
+            num = f.get("numero_factura")
+            fid = str(f.get("id") or "").strip()
+            if serie and num is not None:
+                key = f"{serie}:{num}"
+            elif fid:
+                key = f"id:{fid}"
+            else:
+                key = f"anon:{len(by_key)}"
+            prev = by_key.get(key)
+            if prev is None:
+                by_key[key] = f
+                continue
+            # Preferir la fitxa més rica (amb `id` i `estat_cobrament`)
+            score_prev = (1 if prev.get("id") else 0) + (1 if prev.get("estat_cobrament") else 0) + (1 if prev.get("client_nom") else 0)
+            score_new = (1 if f.get("id") else 0) + (1 if f.get("estat_cobrament") else 0) + (1 if f.get("client_nom") else 0)
+            if score_new >= score_prev:
+                by_key[key] = f
+        return list(by_key.values())
+
     async def tool_get_unbilled_money(
         self,
         db: AsyncSession,
@@ -112,19 +146,21 @@ class SubagentAuditoriaMarge(BaseSubagent):
     ) -> dict:
         ots = await self._load_ots(db, empresa_id)
 
-        def _matches_year(val: Any) -> bool:
-            if any is None:
-                return True
-            if not isinstance(val, str) or len(val.strip()) < 4:
+        def _matches_period(val: Any) -> bool:
+            if mes is not None and _extract_month(val) != mes:
                 return False
-            return val.strip()[:4] == str(any)
+            if any is not None:
+                if not isinstance(val, str) or len(val.strip()) < 4:
+                    return False
+                if val.strip()[:4] != str(any):
+                    return False
+            return True
 
         ots_tancades = [
             o
             for o in ots
-            if str(o.get("estat") or "").upper() == "TANCADA"
-            and (mes is None or _extract_month(o.get("data_planificacio")) == mes)
-            and _matches_year(o.get("data_planificacio") or o.get("created_at"))
+            if str(o.get("estat") or "").upper() in ("TANCADA", "FINALITZADA")
+            and _matches_period(o.get("data_planificacio") or o.get("created_at"))
         ]
         ots_tancades_ids = {str(o.get("id")) for o in ots_tancades if o.get("id")}
         ots_tancades_codis = {str(o.get("codi")) for o in ots_tancades if o.get("codi")}
@@ -156,8 +192,20 @@ class SubagentAuditoriaMarge(BaseSubagent):
                 )
                 cost_materials_esperat += qty * unit_pvp
 
-        factures = await self.read_sovereign_category(db, empresa_id, "factures_pdf")
+        clients = await self.read_sovereign_category(db, empresa_id, "clients")
+        clients_map = {
+            str(c.get("id")): str(c.get("rao_social") or c.get("nom") or "")
+            for c in clients
+            if c.get("id")
+        }
+
+        factures_raw = await self.read_sovereign_category(db, empresa_id, "factures_pdf")
+        factures = self._deduplicar_factures(factures_raw)
+
         facturat_real = 0.0
+        factures_pendents_cobrament: List[Dict[str, Any]] = []
+        prefactures_pendents_emetre: List[Dict[str, Any]] = []
+
         for f in factures:
             linies = f.get("linies")
             if isinstance(linies, list) and linies:
@@ -172,17 +220,134 @@ class SubagentAuditoriaMarge(BaseSubagent):
             elif str(f.get("ordre_treball_id") or "") in ots_tancades_ids:
                 facturat_real += float(f.get("base_imposable") or f.get("total") or 0.0)
 
+            data_ref = f.get("data_emissio") or f.get("created_at")
+            if (mes is not None or any is not None) and not _matches_period(data_ref):
+                continue
+
+            estat_doc = str(f.get("estat_document") or "EMESA").upper()
+            serie = str(f.get("serie") or "").upper()
+            estat_cob = str(f.get("estat_cobrament") or "PENDENT").upper()
+            total_f = float(f.get("liquid_exigible") or f.get("total") or f.get("base_imposable") or 0.0)
+            cobrat_f = float(f.get("import_cobrat") or 0.0)
+            raw_pend = f.get("import_pendent_cobrament")
+            pendent_f = (
+                float(raw_pend)
+                if raw_pend is not None
+                else round(max(0.0, total_f - cobrat_f), 2)
+            )
+            client_nom = (
+                str(f.get("client_nom") or "").strip()
+                or clients_map.get(str(f.get("client_id") or ""), "")
+                or "Client sense nom"
+            )
+            num_label = (
+                str(f.get("num_serie_verifactu") or "").strip()
+                or (f"{serie}-{f.get('numero_factura')}" if f.get("numero_factura") is not None else str(f.get("id") or "N/D"))
+            )
+
+            if estat_doc == "ANULADA":
+                continue
+            if estat_doc == "ESBORRANY_PREFACTURA" or serie == "PRE":
+                prefactures_pendents_emetre.append(
+                    {
+                        "numero": num_label,
+                        "client": client_nom,
+                        "data_emissio": data_ref,
+                        "total": round(total_f, 2),
+                        "estat": estat_doc,
+                    }
+                )
+            elif estat_cob in ("PENDENT", "IMPAGADA", "PARCIAL") and pendent_f > 0:
+                factures_pendents_cobrament.append(
+                    {
+                        "numero": num_label,
+                        "client": client_nom,
+                        "data_emissio": data_ref,
+                        "data_venciment": f.get("data_venciment"),
+                        "total": round(total_f, 2),
+                        "pendent": round(pendent_f, 2),
+                        "estat_cobrament": estat_cob,
+                    }
+                )
+
+        factures_pendents_cobrament.sort(key=lambda x: x["pendent"], reverse=True)
+        prefactures_pendents_emetre.sort(key=lambda x: x["total"], reverse=True)
+
+        # Factures de proveïdors pendents de pagament (04_factures/factures_proveidors)
+        factures_prov_raw = await self.read_sovereign_category(db, empresa_id, "factures_proveidors")
+        factures_proveidors_pendents: List[Dict[str, Any]] = []
+        for fp in factures_prov_raw:
+            if not isinstance(fp, dict):
+                continue
+            data_fp = fp.get("data_factura") or fp.get("created_at")
+            if (mes is not None or any is not None) and not _matches_period(data_fp):
+                continue
+            pagada = bool(fp.get("pagada", False))
+            est_pag = str(fp.get("estat_pagament") or fp.get("estat") or "PENDENT").upper()
+            if pagada or est_pag == "PAGADA":
+                continue
+            tot_fp = float(fp.get("total") or fp.get("base_imposable") or 0.0)
+            factures_proveidors_pendents.append(
+                {
+                    "numero": fp.get("numero_factura") or fp.get("numero") or "N/D",
+                    "proveidor": fp.get("proveidor_nom") or fp.get("proveidor") or "Proveïdor",
+                    "data_factura": data_fp,
+                    "data_venciment": fp.get("data_venciment"),
+                    "total": round(tot_fp, 2),
+                    "estat_pagament": est_pag,
+                }
+            )
+        factures_proveidors_pendents.sort(key=lambda x: x["total"], reverse=True)
+
+        total_pendent_cobrament = round(sum(x["pendent"] for x in factures_pendents_cobrament), 2)
+        total_prefactures_pendents = round(sum(x["total"] for x in prefactures_pendents_emetre), 2)
+        total_proveidors_pendent = round(sum(x["total"] for x in factures_proveidors_pendents), 2)
         diferencia = round(cost_materials_esperat - facturat_real, 2)
+
+        parts_msg: List[str] = []
+        if factures_pendents_cobrament:
+            parts_msg.append(
+                f"{len(factures_pendents_cobrament)} factura(es) emesa(es) pendent(s) de cobrament "
+                f"per {total_pendent_cobrament:.2f}€"
+            )
+        if prefactures_pendents_emetre:
+            parts_msg.append(
+                f"{len(prefactures_pendents_emetre)} prefactura(es) en esborrany pendent(s) d'emetre "
+                f"per {total_prefactures_pendents:.2f}€"
+            )
+        if factures_proveidors_pendents:
+            parts_msg.append(
+                f"{len(factures_proveidors_pendents)} factura(es) de proveïdors pendent(s) de pagament "
+                f"per {total_proveidors_pendent:.2f}€"
+            )
+        if cost_materials_esperat > 0 or facturat_real > 0:
+            parts_msg.append(
+                f"material consumit en OTs tancades a PVP de {cost_materials_esperat:.2f}€, "
+                f"facturat vinculat {facturat_real:.2f}€ (diferència: {diferencia:.2f}€)"
+            )
+
+        if parts_msg:
+            missatge = "Resum financer del disc sobirà: " + "; ".join(parts_msg) + "."
+        else:
+            missatge = (
+                f"No hi ha cap factura pendent de cobrar, cap prefactura pendent d'emetre, "
+                f"cap factura de proveïdor pendent de pagar ni material pendent de facturar en OTs tancades "
+                f"(factures emeses llegides al disc: {len(factures)}, proveïdors: {len(factures_prov_raw)})."
+            )
+
         return {
             "trobat": True,
+            "total_factures_llegides": len(factures),
+            "factures_pendents_cobrament": factures_pendents_cobrament[:20],
+            "total_pendent_cobrament": total_pendent_cobrament,
+            "prefactures_pendents_emetre": prefactures_pendents_emetre[:20],
+            "total_prefactures_pendents": total_prefactures_pendents,
+            "factures_proveidors_pendents_pagament": factures_proveidors_pendents[:20],
+            "total_proveidors_pendent_pagament": total_proveidors_pendent,
             "cost_materials_consumit_pvp": round(cost_materials_esperat, 2),
             "facturat_real": round(facturat_real, 2),
             "diner_no_facturat": diferencia,
-            "missatge": (
-                f"L'anàlisi sobre el disc de l'empresa mostra material consumit a PVP de "
-                f"{cost_materials_esperat:.2f}€, facturat real de {facturat_real:.2f}€. "
-                f"Pendents de facturar: {diferencia:.2f}€."
-            ),
+            "missatge": missatge,
         }
 
     async def tool_reconcile_post_obra(

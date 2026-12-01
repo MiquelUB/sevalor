@@ -617,7 +617,11 @@ class SubagentLogisticaEstoc(BaseSubagent):
                 if len(docs) >= limit:
                     break
 
-        if tipus_filtre in ("", "factura", "factures") and caller_role in ("BOSS", "ADMIN"):
+        if tipus_filtre in ("", "factura", "factures") and caller_role in (
+            "BOSS",
+            "ADMIN",
+            "COMPTABILITAT",
+        ):
             factures_prov = await self.read_sovereign_category(db, empresa_id, "factures_proveidors")
             for fac in factures_prov:
                 p_nom = (
@@ -633,7 +637,10 @@ class SubagentLogisticaEstoc(BaseSubagent):
                         "numero": fac.get("numero_factura") or fac.get("numero"),
                         "proveidor": p_nom,
                         "data": fac.get("data_factura") or fac.get("data"),
+                        "data_venciment": fac.get("data_venciment"),
                         "estat": fac.get("estat"),
+                        "estat_pagament": fac.get("estat_pagament"),
+                        "pagada": bool(fac.get("pagada", False)),
                         "total": float(fac.get("total") or 0.0),
                     }
                 )

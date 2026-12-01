@@ -1,3 +1,4 @@
+import logging
 import os
 import uuid
 from datetime import date, datetime, timezone
@@ -62,6 +63,8 @@ from app.services.verifactu import (
     renderitzar_pdf_factura_verifactu,
 )
 from app.services.verifactu_xml import generar_xml_factura_complet_aeat
+
+logger = logging.getLogger("sevalor.comptabilitat")
 
 router = APIRouter(
     prefix="/gestio/comptabilitat",
@@ -282,6 +285,104 @@ async def _serialitzar_factures(
     ]
 
 
+async def _sync_factura_al_disc_sobira(
+    db: AsyncSession,
+    empresa_id: uuid.UUID | str,
+    factura: FacturaCapcalera,
+    *,
+    client_nom: Optional[str] = None,
+) -> None:
+    """Sincronitza atòmicament la fitxa JSON completa d'una factura/prefactura al disc sobirà."""
+    try:
+        emp_uuid = empresa_id if isinstance(empresa_id, uuid.UUID) else uuid.UUID(str(empresa_id))
+        cnom = client_nom
+        if not cnom and factura.client_id:
+            cnom = (
+                await db.execute(
+                    select(Client.rao_social).where(
+                        Client.id == factura.client_id, Client.empresa_id == emp_uuid
+                    )
+                )
+            ).scalar_one_or_none()
+        linies_rows = (
+            await db.execute(
+                select(FacturaLinia).where(
+                    FacturaLinia.factura_id == factura.id,
+                    FacturaLinia.empresa_id == emp_uuid,
+                )
+            )
+        ).scalars().all()
+        f_linies = [
+            {
+                "id": str(lin.id),
+                "obra_id": str(lin.obra_id) if lin.obra_id else None,
+                "ordre_treball_id": str(lin.obra_id) if lin.obra_id else None,
+                "article_id": str(lin.article_id) if lin.article_id else None,
+                "concepte": lin.concepte,
+                "quantitat": float(lin.quantitat or 0.0),
+                "preu_venda_unitari": float(lin.preu_venda_unitari or 0.0),
+                "tipus_iva": float(lin.tipus_iva or 21.0),
+                "subtotal": float(lin.subtotal or 0.0),
+            }
+            for lin in linies_rows
+        ]
+        first_obra = next((x["obra_id"] for x in f_linies if x.get("obra_id")), None)
+        liquid = float(factura.liquid_exigible or 0.0)
+        cobrat = float(getattr(factura, "import_cobrat", 0.0) or 0.0)
+        estat_cob = str(factura.estat_cobrament or "PENDENT").upper()
+        estat_doc = str(factura.estat_document or "EMESA").upper()
+        pendent = (
+            0.0
+            if (estat_cob == "COBRADA" or estat_doc == "ANULADA")
+            else round(max(0.0, liquid - cobrat), 2)
+        )
+        await SovereignStorageGateway.desar_entitat_json(
+            db=db,
+            empresa_id=emp_uuid,
+            categoria="factures_pdf",
+            item_id=str(factura.id),
+            dades={
+                "id": str(factura.id),
+                "empresa_id": str(emp_uuid),
+                "serie": factura.serie,
+                "numero_factura": factura.numero_factura,
+                "num_serie_verifactu": getattr(factura, "num_serie_verifactu", None),
+                "client_id": str(factura.client_id) if factura.client_id else None,
+                "client_nom": cnom,
+                "ordre_treball_id": first_obra,
+                "data_emissio": (
+                    factura.data_emissio.isoformat() if factura.data_emissio else None
+                ),
+                "data_venciment": (
+                    factura.data_venciment.isoformat()
+                    if getattr(factura, "data_venciment", None)
+                    else None
+                ),
+                "base_imposable": float(factura.base_imposable or 0.0),
+                "quota_iva": float(factura.quota_iva or 0.0),
+                "liquid_exigible": liquid,
+                "total": liquid,
+                "import_cobrat": cobrat,
+                "import_pendent_cobrament": pendent,
+                "estat_cobrament": estat_cob,
+                "estat_document": estat_doc,
+                "estat_enviament": getattr(factura, "estat_enviament", None),
+                "hash_sha256": factura.hash_sha256,
+                "hash_anterior": factura.hash_anterior,
+                "pdf_path": factura.pdf_path,
+                "linies": f_linies,
+                "created_at": factura.created_at.isoformat() if factura.created_at else None,
+            },
+        )
+    except Exception as exc:
+        logger.warning(
+            "No s'ha pogut sincronitzar la factura %s al disc sobirà (empresa=%s): %s",
+            getattr(factura, "id", "?"),
+            empresa_id,
+            exc,
+        )
+
+
 @router.get("/factures", response_model=List[FacturaResponse])
 async def llistar_factures(
     request: Request, db: AsyncSession = Depends(get_db_with_tenant_context)
@@ -441,27 +542,7 @@ async def crear_factura(
     except OSError:
         pass
 
-    # Sincronitzar la fitxa JSON de la factura al disc dur del client
-    await SovereignStorageGateway.desar_entitat_json(
-        db=db,
-        empresa_id=empresa_id,
-        categoria="factures_pdf",
-        item_id=f"FACTURA_{payload.serie}_{payload.numero_factura:05d}",
-        dades={
-            "serie": payload.serie,
-            "numero_factura": payload.numero_factura,
-            "client_nom": client_nom,
-            "client_nif": client_nif,
-            "base_imposable": payload.base_imposable,
-            "quota_iva": payload.quota_iva,
-            "liquid_exigible": import_total,
-            "data_emissio": data_emissio,
-            "hash_sha256": hash_actual,
-            "hash_anterior": hash_ant,
-            "pdf_path": ruta_pdf_sobirana,
-        },
-    )
-
+    # Sincronitzar la fitxa JSON completa de la factura al disc dur del client (incloent estat_cobrament)
     nova_factura = FacturaCapcalera(
         empresa_id=uuid.UUID(empresa_id),
         exercici=int(resultat_pdf.get("exercici") or data_emissio_dt.year),
@@ -491,6 +572,7 @@ async def crear_factura(
 
     db.add(nova_factura)
     await db.commit()
+    await _sync_factura_al_disc_sobira(db, empresa_id, nova_factura, client_nom=client_nom)
 
     # Registrar intent d'enviament a AEAT (outbox pattern)
     await registrar_enviament_outbox(
@@ -896,6 +978,7 @@ async def convertir_wip_a_prefactura(
     prefactura = await EconomicSuiteService.crear_prefactura_esborrany(
         db=db, empresa_id=empresa_id, usuari_id=usuari_id, payload=dto_pre
     )
+    await _sync_factura_al_disc_sobira(db, empresa_id, prefactura)
     return {
         "id": prefactura.id,
         "numero_factura": prefactura.numero_factura,
@@ -938,6 +1021,7 @@ async def crear_prefactura_directa(
         bool(getattr(request.state, "is_superadmin", False)),
         role=getattr(request.state, "user_role", None) or rol,
     )
+    await _sync_factura_al_disc_sobira(db, empresa_id, pref, client_nom=cli.rao_social)
     return (await _serialitzar_factures(db, empresa_id, [pref]))[0]
 
 
@@ -963,6 +1047,7 @@ async def editar_prefactura_esborrany(
         bool(getattr(request.state, "is_superadmin", False)),
         role=getattr(request.state, "user_role", None) or rol,
     )
+    await _sync_factura_al_disc_sobira(db, empresa_id, pref)
     return (await _serialitzar_factures(db, empresa_id, [pref]))[0]
 
 
@@ -977,6 +1062,12 @@ async def descartar_prefactura_esborrany(
     await EconomicSuiteService.descartar_prefactura_esborrany(
         db=db, empresa_id=empresa_id, usuari_id=usuari_id, factura_id=factura_id
     )
+    try:
+        await SovereignStorageGateway.eliminar_entitat_json(
+            db, empresa_id, "factures_pdf", str(factura_id)
+        )
+    except Exception:
+        pass
     return {"status": "DESCARTADA", "factura_id": str(factura_id)}
 
 
@@ -1003,6 +1094,7 @@ async def emetre_prefactura_definitiva(
         bool(getattr(request.state, "is_superadmin", False)),
         role=getattr(request.state, "user_role", None) or rol,
     )
+    await _sync_factura_al_disc_sobira(db, empresa_id, factura)
     return (await _serialitzar_factures(db, empresa_id, [factura]))[0]
 
 
@@ -1108,6 +1200,7 @@ async def emetre_rectificativa_serie_r(
     rect = await EconomicSuiteService.emetre_factura_verifactu(
         db=db, empresa_id=empresa_id, usuari_id=usuari_id, payload=dto_rect
     )
+    await _sync_factura_al_disc_sobira(db, empresa_id, rect)
     return {
         "id": rect.id,
         "serie": rect.serie,
@@ -1147,6 +1240,7 @@ async def anular_factura_emesa_verifactu(
         bool(getattr(request.state, "is_superadmin", False)),
         role=getattr(request.state, "user_role", None) or rol,
     )
+    await _sync_factura_al_disc_sobira(db, empresa_id, factura)
     return (await _serialitzar_factures(db, empresa_id, [factura]))[0]
 
 
@@ -1172,6 +1266,7 @@ async def registrar_cobrament_manual_factura(
         bool(getattr(request.state, "is_superadmin", False)),
         role=getattr(request.state, "user_role", None) or rol,
     )
+    await _sync_factura_al_disc_sobira(db, empresa_id, factura)
     return (await _serialitzar_factures(db, empresa_id, [factura]))[0]
 
 
@@ -1185,6 +1280,7 @@ async def emetre_factura_suite(
     factura = await EconomicSuiteService.emetre_factura_verifactu(
         db=db, empresa_id=empresa_id, usuari_id=usuari_id, payload=payload
     )
+    await _sync_factura_al_disc_sobira(db, empresa_id, factura)
     return {
         "id": factura.id,
         "exercici": factura.exercici,

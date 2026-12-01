@@ -183,9 +183,17 @@ class SubagentGeneralRag(BaseSubagent):
         )
         scored_docs: List[Tuple[float, Dict[str, Any]]] = []
         for d in tots_docs:
-            preg = str(d.get("pregunta") or d.get("titol") or "")
-            resp = str(d.get("resposta") or d.get("contingut") or d.get("resum") or "")
-            tags = str(d.get("paraules_clau") or d.get("tags") or "")
+            preg = str(d.get("pregunta") or d.get("titol") or d.get("nom") or "")
+            resp = str(
+                d.get("resposta")
+                or d.get("contingut")
+                or d.get("resum")
+                or d.get("descripcio")
+                or d.get("text")
+                or d.get("body")
+                or ""
+            )
+            tags = str(d.get("paraules_clau") or d.get("tags") or d.get("categoria") or "")
 
             norm_preg = _norm_rag_text(preg)
             norm_tags = _norm_rag_text(tags)
@@ -307,11 +315,28 @@ class SubagentGeneralRag(BaseSubagent):
                 }
             )
 
+        pressupostos_raw = await self.read_sovereign_category(db, empresa_id, "pressupostos")
+        pressupostos_pendents = [
+            {
+                "id": str(p.get("id")),
+                "numero": p.get("numero"),
+                "estat": p.get("estat"),
+                "data": p.get("created_at") or p.get("data"),
+            }
+            for p in pressupostos_raw
+            if str(p.get("client_id") or "") == matched_id
+            and str(p.get("estat") or "").upper()
+            in ("PENDENT", "EMES", "EN_REVISIO", "ENVIAT", "ESBORRANY")
+        ][:5]
+        matched_cli = next((c for c in clients if str(c.get("id")) == matched_id), None)
+
         return {
             "trobat": True,
             "client_id": matched_id,
+            "client_nom": (matched_cli.get("rao_social") or matched_cli.get("nom")) if matched_cli else None,
             "total_intervencions_365d": len(intervencions),
             "intervencions": intervencions,
+            "pressupostos_pendents": pressupostos_pendents,
         }
 
     async def tool_search_clients(
@@ -428,7 +453,13 @@ class SubagentGeneralRag(BaseSubagent):
         pendents: List[Dict[str, Any]] = []
         filter_c = (client_nom or client_id or "").strip().lower()
         for p in pressupostos:
-            if str(p.get("estat", "")).upper() not in ("PENDENT", "EMES", "EN_REVISIO"):
+            if str(p.get("estat", "")).upper() not in (
+                "PENDENT",
+                "EMES",
+                "EN_REVISIO",
+                "ENVIAT",
+                "ESBORRANY",
+            ):
                 continue
             cid = str(p.get("client_id") or "")
             cnom = clients_map.get(cid) or p.get("client_nom") or "Sense client"
@@ -442,7 +473,7 @@ class SubagentGeneralRag(BaseSubagent):
                 "estat": p.get("estat"),
                 "data": p.get("created_at") or p.get("data"),
             }
-            if caller_role in ("BOSS", "ADMIN"):
+            if caller_role in ("BOSS", "ADMIN", "COMPTABILITAT"):
                 item["total"] = float(p.get("total") or 0.0)
             pendents.append(item)
             if len(pendents) >= limit:

@@ -13,7 +13,7 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.sovereign_storage import SovereignStorageGateway
-from app.services.sovereign_sync_service import reparar_categoria_buida_si_cal
+from app.services.sovereign_sync_service import reparar_categoria_si_desfasada
 
 
 async def _load_sovereign_category_with_repair(
@@ -21,11 +21,9 @@ async def _load_sovereign_category_with_repair(
     empresa_id: uuid.UUID,
     categoria: str,
 ) -> List[Dict[str, Any]]:
-    """Llegeix del disc sobirà; si la carpeta és buida i el PC és online, auto-repara i rellegeix."""
+    """Llegeix del disc sobirà; si la carpeta és buida o incompleta i el PC és online, auto-repara i rellegeix."""
     items = await SovereignStorageGateway.llegir_entitats_json(db, empresa_id, categoria)
-    if items:
-        return items
-    repaired = await reparar_categoria_buida_si_cal(db, empresa_id, categoria)
+    repaired = await reparar_categoria_si_desfasada(db, empresa_id, categoria, disk_items=items)
     if repaired:
         return await SovereignStorageGateway.llegir_entitats_json(db, empresa_id, categoria)
     return items

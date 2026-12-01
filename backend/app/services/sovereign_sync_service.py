@@ -28,7 +28,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from sqlalchemy import select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import AsyncSessionLocal, set_tenant_context
@@ -612,6 +612,10 @@ async def _collect_pressupostos(db: AsyncSession, emp_id: uuid.UUID) -> List[Tup
 
 
 async def _collect_factures_pdf(db: AsyncSession, emp_id: uuid.UUID) -> List[Tuple[str, Dict[str, Any]]]:
+    clients = (
+        await db.execute(select(Client.id, Client.rao_social).where(Client.empresa_id == emp_id))
+    ).all()
+    cli_map = {str(cid): nom for cid, nom in clients}
     caps = (
         await db.execute(select(FacturaCapcalera).where(FacturaCapcalera.empresa_id == emp_id))
     ).scalars().all()
@@ -638,6 +642,14 @@ async def _collect_factures_pdf(db: AsyncSession, emp_id: uuid.UUID) -> List[Tup
         fid = str(f.id)
         f_linies = linies_map.get(fid, [])
         first_obra = next((x["obra_id"] for x in f_linies if x.get("obra_id")), None)
+        liquid = float(_num(f.liquid_exigible, 0.0) or 0.0)
+        cobrat = float(_num(getattr(f, "import_cobrat", 0.0), 0.0) or 0.0)
+        estat_cob = str(f.estat_cobrament or "PENDENT").upper()
+        estat_doc = str(f.estat_document or "EMESA").upper()
+        if estat_cob == "COBRADA" or estat_doc == "ANULADA":
+            pendent = 0.0
+        else:
+            pendent = round(max(0.0, liquid - cobrat), 2)
         items.append(
             (
                 fid,
@@ -646,15 +658,21 @@ async def _collect_factures_pdf(db: AsyncSession, emp_id: uuid.UUID) -> List[Tup
                     "empresa_id": str(emp_id),
                     "numero_factura": f.numero_factura,
                     "serie": f.serie,
+                    "num_serie_verifactu": getattr(f, "num_serie_verifactu", None),
                     "client_id": str(f.client_id) if f.client_id else None,
+                    "client_nom": cli_map.get(str(f.client_id)),
                     "ordre_treball_id": first_obra,
                     "data_emissio": _iso(f.data_emissio),
+                    "data_venciment": _iso(getattr(f, "data_venciment", None)),
                     "base_imposable": _num(f.base_imposable, 0.0),
                     "quota_iva": _num(f.quota_iva, 0.0),
-                    "liquid_exigible": _num(f.liquid_exigible, 0.0),
-                    "total": _num(f.liquid_exigible, 0.0),
-                    "estat_cobrament": f.estat_cobrament,
-                    "estat_document": f.estat_document,
+                    "liquid_exigible": liquid,
+                    "total": liquid,
+                    "import_cobrat": cobrat,
+                    "import_pendent_cobrament": pendent,
+                    "estat_cobrament": estat_cob,
+                    "estat_document": estat_doc,
+                    "estat_enviament": getattr(f, "estat_enviament", None),
                     "linies": f_linies,
                     "created_at": _iso(f.created_at),
                 },
@@ -675,11 +693,12 @@ async def _collect_ots_by_closed(
     fin_map = {str(fid): nom for fid, nom in finques}
     op_map = {str(uid): f"{nom or ''} {cog or ''}".strip() for uid, nom, cog in usuaris}
 
+    closed_states = ("TANCADA", "FINALITZADA")
     stmt = select(OrdreTreball).where(OrdreTreball.empresa_id == emp_id)
     if closed:
-        stmt = stmt.where(OrdreTreball.estat == "TANCADA")
+        stmt = stmt.where(OrdreTreball.estat.in_(closed_states))
     else:
-        stmt = stmt.where(OrdreTreball.estat != "TANCADA")
+        stmt = stmt.where(OrdreTreball.estat.not_in(closed_states))
     rows = (await db.execute(stmt)).scalars().all()
 
     items: List[Tuple[str, Dict[str, Any]]] = []
@@ -1140,12 +1159,30 @@ async def sincronitzar_categoria_al_disc(
     # Aïllament RLS obligatori abans de consultar PostgreSQL (serialitzat per sessió asyncpg)
     db_lock = db.info.setdefault("_sevalor_db_lock", asyncio.Lock())
     async with db_lock:
+        prev_super = None
+        prev_role = None
         try:
-            await set_tenant_context(db, str(emp_uuid))
+            prev_super = (
+                await db.execute(text("SELECT current_setting('app.is_superadmin', true)"))
+            ).scalar()
+            prev_role = (
+                await db.execute(text("SELECT current_setting('app.current_user_role', true)"))
+            ).scalar()
+            # `role="BOSS"` manté RLS estricte per `empresa_id` sota `sevalor_app` permetent llegir
+            # taules econòmiques protegides per `economics_boss_only` (`factures_capcalera`, etc.).
+            await set_tenant_context(db, str(emp_uuid), is_superadmin=False, role="BOSS")
         except Exception as exc:
             logger.warning("No s'ha pogut establir context RLS per sync %s/%s: %s", emp_uuid, categoria, exc)
-
-        rows = await collector(db, emp_uuid)
+        try:
+            rows = await collector(db, emp_uuid)
+        finally:
+            try:
+                if prev_super == "true":
+                    await set_tenant_context(db, str(emp_uuid), is_superadmin=True)
+                elif prev_role:
+                    await set_tenant_context(db, str(emp_uuid), is_superadmin=False, role=str(prev_role))
+            except Exception:
+                pass
     total_bd = len(rows)
     if total_bd == 0:
         return {"escrits": 0, "existents": 0, "total_bd": 0, "errors": 0}
@@ -1277,19 +1314,95 @@ async def sincronitzar_entitats_empresa_al_disc(
     }
 
 
-async def reparar_categoria_buida_si_cal(
+_COUNT_MODELS: Dict[str, Any] = {
+    "clients": Client,
+    "finques": Finca,
+    "contractes": ContracteMantenimentMRR,
+    "proveidors": Proveidor,
+    "magatzem_articles": Article,
+    "magatzem_eines": EinaCustodia,
+    "albarans": AlbaraProveidor,
+    "factures_proveidors": FacturaProveidor,
+    "picking": LiniaPicking,
+    "pressupostos": Pressupost,
+    "factures_pdf": FacturaCapcalera,
+    "ots_informes": AuditoriaPostObra,
+    "incidencies_registres": Incidencia,
+    "vehicles": Vehicle,
+    "operaris": Usuari,
+    "jornades": RegistreJornadaLaboral,
+    "copilot_memorandums": MemorandumTecnicCopilot,
+    "protocols_interns": FaqCorporativaRag,
+}
+
+
+async def _count_categoria_bd(db: AsyncSession, emp_uuid: uuid.UUID, categoria: str) -> Optional[int]:
+    """Comptador ràpid (1 consulta lleugera) per detectar carpetes del disc sobirà incompletes."""
+    db_lock = db.info.setdefault("_sevalor_db_lock", asyncio.Lock())
+    async with db_lock:
+        prev_super = None
+        prev_role = None
+        try:
+            prev_super = (
+                await db.execute(text("SELECT current_setting('app.is_superadmin', true)"))
+            ).scalar()
+            prev_role = (
+                await db.execute(text("SELECT current_setting('app.current_user_role', true)"))
+            ).scalar()
+            await set_tenant_context(db, str(emp_uuid), is_superadmin=False, role="BOSS")
+        except Exception:
+            pass
+        try:
+            if categoria == "ots_actives":
+                res = await db.execute(
+                    select(func.count())
+                    .select_from(OrdreTreball)
+                    .where(
+                        OrdreTreball.empresa_id == emp_uuid,
+                        OrdreTreball.estat.not_in(("TANCADA", "FINALITZADA")),
+                    )
+                )
+                return int(res.scalar() or 0)
+            if categoria == "ots_historic":
+                res = await db.execute(
+                    select(func.count())
+                    .select_from(OrdreTreball)
+                    .where(
+                        OrdreTreball.empresa_id == emp_uuid,
+                        OrdreTreball.estat.in_(("TANCADA", "FINALITZADA")),
+                    )
+                )
+                return int(res.scalar() or 0)
+            model = _COUNT_MODELS.get(categoria)
+            if model is None:
+                return None
+            res = await db.execute(
+                select(func.count()).select_from(model).where(model.empresa_id == emp_uuid)
+            )
+            return int(res.scalar() or 0)
+        finally:
+            try:
+                if prev_super == "true":
+                    await set_tenant_context(db, str(emp_uuid), is_superadmin=True)
+                elif prev_role:
+                    await set_tenant_context(db, str(emp_uuid), is_superadmin=False, role=str(prev_role))
+            except Exception:
+                pass
+
+
+async def reparar_categoria_si_desfasada(
     db: Any,
     empresa_id: uuid.UUID | str,
     categoria: str,
+    disk_items: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> bool:
-    """Auto-repara una carpeta buida del disc sobirà escrivint els registres faltants via WSS.
+    """Auto-repara una carpeta del disc sobirà si és buida, li falten fitxes o té factures obsoletes.
 
     IMPORTANT:
     - Mai s'executa si `db` no és una `AsyncSession` real (protegeix tests amb stubs).
     - Mai s'executa si el disc no és escrivible ara mateix (WSS offline).
+    - Si a BD hi ha 0 registres, retorna `False` sense tocar cap fitxer existent al disc sobirà.
     - Aplica un cooldown de 30s per `(empresa_id, categoria)` i un lock per evitar tempestes.
-    - Retorna `True` només si s'ha escrit almenys 1 fitxa nova al disc (el llamador torna a
-      llegir del disc sobirà verificat amb HMAC).
     """
     if categoria not in _COLLECTORS:
         return False
@@ -1313,19 +1426,45 @@ async def reparar_categoria_buida_si_cal(
         _READ_REPAIR_LAST_TS[key] = now
         try:
             emp_uuid = empresa_id if isinstance(empresa_id, uuid.UUID) else uuid.UUID(emp_str)
+            items_list = list(disk_items) if disk_items is not None else []
+            disk_count = len(items_list)
             sync_s = getattr(db, "sync_session", None)
             is_savepoint = getattr(sync_s, "join_transaction_mode", None) == "create_savepoint"
-            if is_savepoint:
+
+            async def _run_check_and_sync(session: AsyncSession) -> int:
+                needs_full_refresh = False
+                if disk_count > 0:
+                    count_bd = await _count_categoria_bd(session, emp_uuid, categoria)
+                    if count_bd == 0:
+                        return 0
+                    if categoria == "factures_pdf":
+                        # Detectar fitxes de factura velles sense `estat_cobrament` o `client_nom`
+                        has_stale_schema = any(
+                            "estat_cobrament" not in it or "client_nom" not in it
+                            for it in items_list
+                        )
+                        if has_stale_schema:
+                            needs_full_refresh = True
+                        elif count_bd is not None and count_bd <= disk_count:
+                            return 0
+                    elif count_bd is None or count_bd <= disk_count:
+                        return 0
+
                 stats = await sincronitzar_categoria_al_disc(
-                    db, emp_uuid, categoria, only_missing=True
+                    session,
+                    emp_uuid,
+                    categoria,
+                    only_missing=not needs_full_refresh,
                 )
+                return int(stats["escrits"])
+
+            if is_savepoint:
+                escrits = await _run_check_and_sync(db)
             else:
                 async with AsyncSessionLocal() as repair_db:
-                    stats = await sincronitzar_categoria_al_disc(
-                        repair_db, emp_uuid, categoria, only_missing=True
-                    )
+                    escrits = await _run_check_and_sync(repair_db)
                     await repair_db.commit()
-            return stats["escrits"] > 0
+            return escrits > 0
         except Exception as exc:
             logger.warning(
                 "Auto-reparació de categoria=%s per empresa=%s fallida: %s",
@@ -1334,3 +1473,12 @@ async def reparar_categoria_buida_si_cal(
                 exc,
             )
             return False
+
+
+async def reparar_categoria_buida_si_cal(
+    db: Any,
+    empresa_id: uuid.UUID | str,
+    categoria: str,
+) -> bool:
+    """Wrapper retrocompatible per auto-reparar una carpeta buida del disc sobirà."""
+    return await reparar_categoria_si_desfasada(db, empresa_id, categoria, disk_items=[])
