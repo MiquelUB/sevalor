@@ -139,7 +139,7 @@ def build_default_harness(
 
 
 def build_default_skills_bundle(vertical: str) -> List[Tuple[SkillFrontmatter, str]]:
-    """Construeix les 8 skills operatives + 2 skills de context pur base per al disc sobirà."""
+    """Construeix les 8 skills operatives + 3 skills de context pur base per al disc sobirà."""
     v_key = (vertical or "SEVALOR").strip().upper()
 
     def _tools_of(sub_id: str) -> List[str]:
@@ -149,110 +149,133 @@ def build_default_skills_bundle(vertical: str) -> List[Tuple[SkillFrontmatter, s
         (
             "subagent_planificacio_equip",
             ["BOSS", "ADMIN", "ENGINYER", "SECRETARIA", "OPERARI", "CAP_DE_COLLA", "CAP_DE_MAGATZEM"],
-            "Ordres de treball (OT), agenda del dia/setmana, detall d'OT, equip disponible, fitxatges, hores i incidències obertes.",
-            "NO usar per consultar nivells d'estoc de magatzem sense referència d'OT ni per a càlculs de marge financer.",
+            "Feines i OT d'avui, en curs o d'altres dies, detall d'OT, qui treballa avui, hores fitxades i incidències obertes.",
+            "Estoc de magatzem, eines d'inventari («eines actives»), vehicles, marges financers o garanties.",
             (
-                "# Regles de negoci i excepcions\n"
-                "- Distingeix sempre estat real de l'OT (PENDENT, EN_CURS, FINALITZADA) i operaris assignats.\n"
-                "- Per a operaris de camp, mostra exclusivament les seves pròpies OTs, fitxatges i incidències.\n"
-                "- Si hi ha manca de material o de disponibilitat en una OT, creua-ho explícitament amb magatzem o flota.\n\n"
-                "# Exemples (Few-Shot)\n"
-                "- Pregunta: «Quines OTs tenim per avui?» -> Llista codi d'OT, client, estat i operari assignat.\n\n"
-                "# Errors a no cometre\n"
+                "# Planificació i equip\n\n"
+                "<!-- sevalor:base v1 -->\n"
+                "## Com treballar\n"
+                "- Quan preguntin per feines o OT «actives», «en curs» o «avui», valida coincidència exacta amb la data d'avui; mai barregis OTs `FACTURADA`/`TANCADA` ni d'altres dates com si estiguessin actives avui.\n"
+                "- Si avui hi ha 0 OTs actives però consten OTs obertes d'altres dates, indica primer que avui no n'hi ha cap en curs i resumeix en 1 línia el pendent d'altres dies.\n"
+                "- De cada OT indica codi, títol, estat, data, tècnic i client només si consten a les dades.\n"
+                "- Per a operaris de camp, mostra exclusivament les seves pròpies OTs, fitxatges i incidències.\n\n"
+                "## Errors a evitar\n"
                 "- No confonguis hores previstes amb hores reals fitxades.\n"
+                "- No suposis l'estat d'una OT ni el tècnic assignat fora de les dades.\n"
+                "<!-- /sevalor:base -->\n"
             ),
         ),
         (
             "subagent_logistica_estoc",
             ["BOSS", "ADMIN", "ENGINYER", "SECRETARIA", "OPERARI", "CAP_DE_COLLA", "CAP_DE_MAGATZEM"],
-            "Estoc real de magatzem, materials amb menys unitats, ruptures sota mínims, moviments d'estoc, eines, reserves, comandes de compra i albarans de proveïdors.",
-            "NO usar per a facturació emesa a clients, ITV de vehicles ni fitxatges d'operaris.",
+            "Estoc de material i d'eines, eines actives en curs avui, alertes de mínims, moviments, comandes i albarans de proveïdors.",
+            "Agenda d'ordres de treball («feines actives»), vehicles, marges financers, garanties o OCR d'imatges.",
             (
-                "# Regles de negoci i excepcions\n"
-                "- Indica sempre unitats disponibles reals, unitat de mesura (UT, m, kg) i si cau sota l'estoc mínim.\n"
-                "- Quan es contrasti estoc disponible amb una quantitat necessària per a una OT, calcula i exposa clarament el dèficit exacte.\n"
-                "- Les propostes de comanda de compra són sempre esborranys pendents d'aprovació humana (HITL).\n\n"
-                "# Exemples (Few-Shot)\n"
-                "- Pregunta: «Quin material té menys estoc?» -> Ordena de menor a major estoc disponible indicant referència i unitats.\n\n"
-                "# Errors a no cometre\n"
-                "- No diguis mai que una comanda s'ha enviat al proveïdor sense confirmació humana.\n"
+                "# Logística i estoc\n\n"
+                "<!-- sevalor:base v1 -->\n"
+                "## Com treballar\n"
+                "- Distingeix material consumible d'eines/maquinària en custòdia.\n"
+                "- Per a «eines actives» o «eines en curs», mostra només les vinculades a una OT activa amb data d'avui (`activa_avui: true`); si avui n'hi ha 0, indica-ho clarament.\n"
+                "- Indica sempre quantitat disponible amb la seva unitat i alerta si cau sota l'estoc mínim.\n"
+                "- Quan contrastis estoc amb material necessari d'una OT, exposa el dèficit exacte.\n"
+                "- Tota comanda de compra o replanificació és una proposta pendent de confirmació humana (HITL).\n\n"
+                "## Errors a evitar\n"
+                "- No confonguis «eines» (maquinària) amb «feines» (ordres de treball).\n"
+                "- Mai afirmis que una comanda s'ha enviat al proveïdor sense confirmació humana.\n"
+                "<!-- /sevalor:base -->\n"
             ),
         ),
         (
             "subagent_flota_despatx",
             ["BOSS", "ADMIN", "ENGINYER", "SECRETARIA", "OPERARI", "CAP_DE_COLLA", "CAP_DE_MAGATZEM"],
-            "Vehicles, matrícules, estat de la flota, ITV, assegurances, manteniments de taller, consum de combustible, vehicles pesants amb grua i proximitat GPS.",
-            "NO usar per consultar estoc de magatzem, pressupostos ni marges econòmics.",
+            "Vehicles, matrícules, vehicles lliures/en ruta, ITV, assegurances, taller, consum de combustible i proximitat GPS.",
+            "Estoc de magatzem, eines manuals, pressupostos o marges econòmics.",
             (
-                "# Regles de negoci i excepcions\n"
-                "- Identifica sempre cada vehicle per matrícula exacta i model.\n"
+                "# Flota i despatx\n\n"
+                "<!-- sevalor:base v1 -->\n"
+                "## Com treballar\n"
+                "- Identifica cada vehicle per matrícula exacta, model i disponibilitat real.\n"
                 "- Destaca com a alerta prioritària qualsevol ITV o assegurança caducada o pròxima a vèncer.\n"
-                "- Verifica el requisit de permís de conduir (ex. C, C+E) quan es recomani un vehicle pesant.\n\n"
-                "# Exemples (Few-Shot)\n"
-                "- Pregunta: «Quins vehicles tenen ITV pendent?» -> Llista matrícules, data de venciment i estat.\n\n"
-                "# Errors a no cometre\n"
-                "- No inventis matrícules ni quilometratges que no figurin a les fitxes de flota.\n"
+                "- Verifica el permís de conduir requerit (C, C+E) abans de recomanar vehicles pesants.\n\n"
+                "## Errors a evitar\n"
+                "- No inventis matrícules, quilometratges ni coordenades GPS.\n"
+                "<!-- /sevalor:base -->\n"
             ),
         ),
         (
             "subagent_auditoria_marge",
             ["BOSS", "ADMIN"],
-            "Diners pendents de facturar, reconciliació econòmica post-obra, desviacions pressupost vs real i fuites de marge brut.",
-            "RESTRINGIT EXCLUSIVAMENT A DIRECCIÓ (BOSS/ADMIN). NO activar mai per operaris ni enginyers.",
+            "Factures pendents de cobrar, prefactures, factures de proveïdors pendents, treballs no facturats i desviacions de marge.",
+            "RESTRINGIT A DIRECCIÓ (BOSS/ADMIN). Mai activar per operaris ni enginyers.",
             (
-                "# Regles de negoci i excepcions\n"
-                "- Quantifica sempre pressupost aprovat, cost real consolidat i desviació en euros i percentatge.\n"
-                "- Identifica la causa principal de cada fuita de marge (excés d'hores, merma de material o desplaçament).\n\n"
-                "# Errors a no cometre\n"
-                "- Mai arrodoneixis imports legals sense reflectir les xifres reals dels registres.\n"
+                "# Auditoria financera i marge\n\n"
+                "<!-- sevalor:base v1 -->\n"
+                "## Com treballar\n"
+                "- Desglossa clarament factures emeses pendents de cobrament, prefactures en esborrany, factures de proveïdor pendents de pagament i OTs tancades sense facturar.\n"
+                "- En reconciliació post-obra, quantifica pressupost aprovat, cost real i desviació exacta.\n\n"
+                "## Errors a evitar\n"
+                "- Mai arrodoneixis imports legals ni barregis factures cobrades amb pendents.\n"
+                "<!-- /sevalor:base -->\n"
             ),
         ),
         (
             "subagent_peritatge_camp",
             ["BOSS", "ADMIN", "ENGINYER", "OPERARI", "CAP_DE_COLLA"],
-            "Auditoria de garanties d'equips, instal·lacions o finques i redacció de memoràndums tècnics pericials (Extra Facturable vs Cost Intern).",
-            "NO usar per a consultes d'estoc general o estat de flota.",
+            "Auditoria de garanties d'equips o finques i redacció de memoràndums tècnics pericials (Extra Facturable vs Cost Intern).",
+            "Consultes generals d'estoc, agenda o flota.",
             (
-                "# Regles de negoci i excepcions\n"
-                "- Distingeix sempre garantia oficial de fabricant (2-3 anys) i garantia de mà d'obra corporativa (3 mesos).\n"
-                "- Tots els memoràndums pericials generats són propostes HITL pendents de validació de l'oficina tècnica.\n\n"
-                "# Errors a no cometre\n"
-                "- No donis per garantit un equip sense verificar la data d'instal·lació i les intervencions prèvies.\n"
+                "# Peritatge tècnic de camp\n\n"
+                "<!-- sevalor:base v1 -->\n"
+                "## Com treballar\n"
+                "- Distingeix garantia oficial de fabricant i garantia de mà d'obra segons data d'instal·lació.\n"
+                "- Presenta tot memoràndum pericial com a esborrany HITL pendent de validació tècnica.\n\n"
+                "## Errors a evitar\n"
+                "- No donis per coberta una garantia sense comprovar dates i antecedents reals.\n"
+                "<!-- /sevalor:base -->\n"
             ),
         ),
         (
             "subagent_general_rag",
             ["BOSS", "ADMIN", "ENGINYER", "SECRETARIA", "OPERARI", "CAP_DE_COLLA", "CAP_DE_MAGATZEM"],
-            "Fitxes de clients, historial de client, detall de finques/parcel·les, pressupostos pendents, custòdia d'eines, protocols interns, manuals i guies d'ús del panell.",
-            "NO usar com a primera opció quan la consulta sigui específica d'estoc, flota, OTs o marge.",
+            "Fitxes i historial de clients, finques, pressupostos pendents, custòdia d'eines, manuals tècnics i guies «com es fa».",
+            "No usar com a primera opció quan la consulta sigui específica d'OTs d'avui, estoc, flota o facturació.",
             (
-                "# Regles de negoci i excepcions\n"
-                "- Distingeix clarament entre guies procedimentals ('com es fa') i dades operatives reals d'un client o finca.\n"
-                "- Si una finca no té antecedents registrats, indica-ho explícitament com a primer servei.\n\n"
-                "# Errors a no cometre\n"
-                "- No barregis dades d'un client amb un altre amb nom similar.\n"
+                "# Coneixement intern, clients i finques\n\n"
+                "<!-- sevalor:base v1 -->\n"
+                "## Com treballar\n"
+                "- Separa consultes procedimentals («com es fa») de la consulta de fitxes reals de client o finca.\n"
+                "- Si un client o instal·lació no té antecedents, indica-ho com a primera intervenció.\n\n"
+                "## Errors a evitar\n"
+                "- No barregis dades de clients amb noms similars.\n"
+                "<!-- /sevalor:base -->\n"
             ),
         ),
         (
             "subagent_ocr_vision",
             ["BOSS", "ADMIN", "ENGINYER", "SECRETARIA"],
-            "Digitalització OCR Zero Data Entry d'albarans, tiquets de combustible, targetes tècniques de vehicles i mapeig de columnes CSV de clients.",
-            "NO usar en consultes de xat operatiu sense document o importació.",
+            "Digitalització OCR d'albarans, tiquets de combustible, fitxes tècniques de vehicles i importació CSV de clients.",
+            "Consultes de xat sense document ni CSV adjunt.",
             (
-                "# Regles de negoci i excepcions\n"
-                "- Extreu únicament camps visibles al document i deixa nuls els camps absents sense endevinar.\n"
-                "- Tota alta OCR es presenta com a esborrany per a confirmació humana.\n"
+                "# OCR i digitalització documental\n\n"
+                "<!-- sevalor:base v1 -->\n"
+                "## Com treballar\n"
+                "- Extreu únicament camps llegibles del document i deixa nuls els camps absents.\n"
+                "- Presenta tota extracció com a esborrany HITL per a confirmació humana.\n"
+                "<!-- /sevalor:base -->\n"
             ),
         ),
         (
             "subagent_client_telegram",
             ["BOSS", "ADMIN", "ENGINYER", "SECRETARIA"],
-            "Comunicació amb client final via bot de Telegram: notificacions d'arribada de tècnic, enviament de pressupostos interactius i gestió de multimèdia rebuda.",
-            "NO usar per a consultes internes de magatzem, flota o planificació interna.",
+            "Comunicació amb client final per Telegram: avís d'arribada de tècnic, enviament de pressupost i recepció multimèdia.",
+            "Consultes internes d'oficina, magatzem o flota.",
             (
-                "# Regles de negoci i excepcions\n"
-                "- Utilitza un to cortès, clar i sense exposar costos interns ni dades d'altres clients.\n"
-                "- Qualsevol pressupost enviat per aprovació a 1 clic ha d'estar validat prèviament.\n"
+                "# Comunicació amb client (Telegram)\n\n"
+                "<!-- sevalor:base v1 -->\n"
+                "## Com treballar\n"
+                "- Mantén un to cortès i clar sense exposar costos interns ni notes privades.\n"
+                "- Demana sempre confirmació humana abans d'enviar qualsevol avís o pressupost.\n"
+                "<!-- /sevalor:base -->\n"
             ),
         ),
     ]
@@ -273,23 +296,24 @@ def build_default_skills_bundle(vertical: str) -> List[Tuple[SkillFrontmatter, s
         )
         bundle.append((fm, body))
 
-    # 2 skills de context pur (`tools: []`), combinables amb qualsevol skill operativa
+    # 3 skills de context pur (`tools: []`), combinables sense eines addicionals
     bundle.append(
         (
             SkillFrontmatter(
                 id="glossari_i_criteris",
                 tipus="context",
                 allowed_roles=["BOSS", "ADMIN", "ENGINYER", "SECRETARIA", "OPERARI", "CAP_DE_COLLA", "CAP_DE_MAGATZEM"],
-                trigger="Quan la pregunta mencioni zones internes, horaris de magatzem, nivells d'urgència SLA o nomenclatura pròpia de l'empresa.",
-                anti_trigger="No activar en salutacions simples.",
+                trigger="Sigles internes, zones geogràfiques, horaris de guàrdia o nivells d'urgència SLA de l'empresa.",
+                anti_trigger="Salutacions simples.",
                 tools=[],
                 assets=[],
                 enabled=True,
             ),
             (
-                "# Glossari intern i criteris operatius\n"
-                "- Afegeix aquí els noms curts de naus, quadres, zones geogràfiques, horaris de magatzem i prioritats d'urgència (SLA) propis de l'empresa.\n"
-                "- Aquesta skill es combina automàticament amb qualsevol skill operativa quan apareguin aquests termes.\n"
+                "# Glossari intern i criteris operatius\n\n"
+                "<!-- sevalor:base v1 -->\n"
+                "- Defineix al bloc d'empresa les sigles, zones de ruta, horaris i nivells SLA propis.\n"
+                "<!-- /sevalor:base -->\n"
             ),
         )
     )
@@ -299,8 +323,8 @@ def build_default_skills_bundle(vertical: str) -> List[Tuple[SkillFrontmatter, s
                 id="seguretat_i_normativa",
                 tipus="context",
                 allowed_roles=["BOSS", "ADMIN", "ENGINYER", "SECRETARIA", "OPERARI", "CAP_DE_COLLA", "CAP_DE_MAGATZEM"],
-                trigger="Quan hi hagi intervencions tècniques amb risc, normativa sectorial (REBT, RITE, PRL), seguretat en obra o equips de protecció.",
-                anti_trigger="No activar per consultes purament administratives o d'agenda simple.",
+                trigger="Intervencions amb risc elèctric, alçada, gasos, espais confinats o normativa sectorial (REBT, RITE, RSIF, PRL).",
+                anti_trigger="Consultes purament administratives.",
                 tools=[],
                 assets=[],
                 enabled=True,
@@ -308,10 +332,39 @@ def build_default_skills_bundle(vertical: str) -> List[Tuple[SkillFrontmatter, s
             _VERTICAL_SAFETY_SKILL.get(
                 v_key,
                 (
-                    "# Normativa i seguretat operativa\n"
-                    "- Verifica sempre els EPIs obligatoris i les condicions de seguretat abans d'iniciar treballs.\n"
-                    "- Documenta qualsevol anomalia amb fotografia de camp abans de tancar l'OT.\n"
+                    "# Normativa i seguretat operativa\n\n"
+                    "<!-- sevalor:base v1 -->\n"
+                    "- Verifica EPIs obligatoris i consignació segura abans d'iniciar qualsevol intervenció.\n"
+                    "- Documenta anomalies amb fotografia de camp abans de tancar l'OT.\n"
+                    "<!-- /sevalor:base -->\n"
                 ),
+            ),
+        )
+    )
+    bundle.append(
+        (
+            SkillFrontmatter(
+                id="pressupostos_ia",
+                tipus="context",
+                allowed_roles=["BOSS", "ADMIN", "ENGINYER", "SECRETARIA"],
+                trigger="Generació i autocompletat d'esborranys de pressupost tècnic amb autoaprenentatge d'històric, materials, eines, vehicle lliure, operari per especialitat i hores.",
+                anti_trigger="Consultes generals d'agenda, estoc o factures ja emeses.",
+                tools=[],
+                assets=[],
+                enabled=True,
+            ),
+            (
+                "# Generació intel·ligent de pressupostos (Autoaprenentatge HITL)\n\n"
+                "<!-- sevalor:base v1 -->\n"
+                "## Com treballar\n"
+                "- Analitza el títol i la descripció de la feina i compara'ls amb pressupostos aprovats i OTs tancades similars del disc de l'empresa.\n"
+                "- Proposa només materials, eines disponibles, vehicle lliure i operari amb especialitat adequada que existeixin realment al catàleg de l'empresa.\n"
+                "- Calcula les hores de mà d'obra ponderant les hores pressupostades en feines semblants i les hores reals executades en OTs tancades.\n"
+                "- Redacta una justificació tècnica breu (màxim 4 línies) clara per al client i deixa sempre la proposta en revisió humana (Man-in-the-Loop).\n\n"
+                "## Errors a evitar\n"
+                "- Mai inventis articles, preus, eines, matrícules ni operaris inexistents.\n"
+                "- No donis mai el pressupost per aprovat ni enviat sense validació humana explícita.\n"
+                "<!-- /sevalor:base -->\n"
             ),
         )
     )

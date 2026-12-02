@@ -105,6 +105,10 @@ class GetEinesStockArgs(_StrictToolArgs):
         max_length=120,
         description="Nom, model o tipus d'eina o maquinària (buit retorna totes les eines)",
     )
+    nomes_actives: bool = Field(
+        default=False,
+        description="True quan es pregunti per eines actives, en curs o desplegades avui en feines obertes",
+    )
 
 
 class CheckAllocationSafetyArgs(_StrictToolArgs):
@@ -275,11 +279,18 @@ class GetToolsCustodyArgs(_StrictToolArgs):
 
 # ── 8. Planificació, Agenda i Equip de Treball ───────────────────────────────
 class GetWorkOrdersArgs(_StrictToolArgs):
-    data: Optional[str] = Field(default=None, max_length=32, description="Data YYYY-MM-DD o 'avui'")
+    data: Optional[str] = Field(
+        default=None,
+        max_length=32,
+        description=(
+            "Data YYYY-MM-DD, 'avui' o 'dema'. Usa 'avui' quan es pregunti per feines o OTs actives, "
+            "en curs, actuals o d'ara sense una altra data explícita."
+        ),
+    )
     estat: Optional[str] = Field(
         default=None,
         max_length=32,
-        description="Estat ('PENDENT', 'ASSIGNADA', 'EN_CURS', 'COMPLETADA')",
+        description="Estat ('ACTIVA', 'EN_CURS', 'PENDENT', 'ASSIGNADA', 'COMPLETADA')",
     )
     operari_nom: Optional[str] = Field(default=None, max_length=120, description="Nom de l'operari assignat")
     limit: int = Field(default=10, ge=1, le=50, description="Nombre màxim d'ordres")

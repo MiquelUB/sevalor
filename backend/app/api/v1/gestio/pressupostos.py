@@ -1,6 +1,5 @@
 """Endpoints per a la gestió completa de Pressupostos, plantilla HTML/PDF WeasyPrint, edició prèvia i enviament multi-canal."""
 
-import asyncio
 import logging
 import re
 import uuid
@@ -290,7 +289,12 @@ class PressupostConvertirOTRequest(BaseModel):
 
 class GenerarPressupostIABody(BaseModel):
     prompt: Optional[str] = Field(None, max_length=2000)
+    titol: Optional[str] = Field(None, max_length=200)
+    descripcio: Optional[str] = Field(None, max_length=1800)
     client_id: Optional[uuid.UUID] = None
+    finca_id: Optional[uuid.UUID] = None
+    adreca_obra: Optional[str] = Field(None, max_length=300)
+    data_prevista: Optional[date] = None
 
 
 class PressupostResponse(BaseModel):
@@ -2355,11 +2359,13 @@ async def generar_pressupost_ia(
     body: Optional[GenerarPressupostIABody] = Body(default=None),
     db: AsyncSession = Depends(get_db_with_tenant_context),
     claims: Dict[str, Any] = Depends(get_current_user_claims),
-):
-    """Genera un esborrany de pressupost via Node IA Local + Catàleg al Disc de l'Empresa (Zero Fallback / Zero Mock)."""
+) -> Dict[str, Any]:
+    """Genera un esborrany HITL complet de pressupost via Copilot IA local + Autoaprenentatge sobirà."""
+    titol_eff = (body.titol if body and body.titol else "").strip()
+    desc_eff = (body.descripcio if body and body.descripcio else "").strip()
     prompt_eff = ((body.prompt if body and body.prompt else prompt) or "").strip()
-    client_id_eff = (body.client_id if body and body.client_id else client_id)
-    if not prompt_eff:
+    client_id_eff = body.client_id if (body and body.client_id) else client_id
+    if not (prompt_eff or titol_eff or desc_eff):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Cal indicar una descripció o títol de la feina per generar la proposta amb el Copilot IA.",
@@ -2387,200 +2393,19 @@ async def generar_pressupost_ia(
             },
         )
 
-    from app.api.v1.gestio.copilot import cridar_lm_studio
-    from app.services.copilot.sovereign_loader import load_harness_optional
-    from app.services.vault_tunnel import (
-        VaultTunnelTimeoutError,
-        empresa_target_key,
-        vault_tunnel_broker,
+    from app.services.copilot.quote_learning_service import (
+        generar_proposta_pressupost_autoaprenentatge,
     )
 
-    target_key = empresa_target_key(empresa_id)
-    if not await vault_tunnel_broker.is_online(target_key):
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={
-                "code": "NODE_IA_OFFLINE",
-                "message": "L'ordinador dedicat de l'empresa no està connectat al túnel WSS de Sevalor. Zero fallback a Hetzner.",
-            },
-        )
-
-    # Lectures del disc dedicat en paral·lel per minimitzar latència i evitar timeouts 504 de proxy
-    articles_res, ots_res, cfg_res = await asyncio.gather(
-        SovereignStorageGateway.llegir_entitats_json(db, empresa_id, "magatzem_articles"),
-        SovereignStorageGateway.llegir_entitats_json(db, empresa_id, "ots_historic"),
-        load_harness_optional(empresa_id),
-        return_exceptions=True,
-    )
-    articles_disc: List[Dict[str, Any]] = articles_res if isinstance(articles_res, list) else []
-    ots_hist: List[Dict[str, Any]] = ots_res if isinstance(ots_res, list) else []
-    cfg_copilot = None if isinstance(cfg_res, BaseException) else cfg_res
-
-    # Si al disc encara no s'ha sincronitzat el catàleg d'articles, consultem els articles reals de BD del tenant
-    if not articles_disc:
-        db_arts = (
-            await db.execute(
-                select(Article)
-                .where(Article.empresa_id == empresa_id, Article.actiu.is_(True))
-                .limit(200)
-            )
-        ).scalars().all()
-        articles_disc = [
-            {
-                "id": str(a.id),
-                "nom": a.nom,
-                "referencia_inventari": a.referencia_inventari,
-                "preu_venda": float(a.preu_venda) if a.preu_venda is not None else None,
-            }
-            for a in db_arts
-        ]
-
-    tokens = [t for t in re.split(r"[\s,;:.!?—\-/]+", prompt_eff.lower()) if len(t) >= 3]
-    linies: List[Dict[str, Any]] = []
-    total_calculat = 0.0
-    te_preus_reals = True
-    pot_veure_preus = rol in ("BOSS", "ADMIN", "SECRETARIA")
-
-    for art in articles_disc:
-        nom_art = str(art.get("nom") or "")
-        ref_art = str(art.get("referencia_inventari") or "")
-        blob = f"{nom_art} {ref_art}".lower()
-        if any(tok in blob for tok in tokens):
-            pvp_raw = art.get("preu_venda")
-            pvp = float(pvp_raw) if (pot_veure_preus and pvp_raw is not None and float(pvp_raw) > 0) else None
-            if pvp is None:
-                te_preus_reals = False
-            else:
-                total_calculat += pvp
-            linies.append(
-                {
-                    "article_id": str(art["id"]) if art.get("id") else None,
-                    "seccio": "Materials i subministraments",
-                    "tipus_linia": "MATERIAL",
-                    "concepte": nom_art or ref_art,
-                    "quantitat": 1,
-                    "preu_unitari": pvp,
-                    "total": pvp,
-                }
-            )
-            if len(linies) >= 5:
-                break
-
-    hist_match = [
-        o
-        for o in ots_hist
-        if any(tok in f"{o.get('titol', '')} {o.get('descripcio', '')}".lower() for tok in tokens)
-    ]
-
-    context_str = (
-        f"Articles coincidents al catàleg del disc: {len(linies)}. "
-        f"Feines històriques similars: {len(hist_match)}."
-    )
-    # Pressupost de temps ampli (65s-78s, dins els 90s del proxy Next.js i 180s de Nginx)
-    # per suportar inferència local CPU/iGPU en mini-PCs dedicats sense falsos 503 per timeout.
-    budget_s = min(
-        max(65.0, float(getattr(cfg_copilot, "timeout_budget_s", None) or 65.0)),
-        78.0,
-    )
-
-    try:
-        llm_summary = await cridar_lm_studio(
-            pregunta=(
-                f"Redacta en català una justificació tècnica clara i concisa (màxim 4 línies) "
-                f"per incloure a la descripció del pressupost d'aquesta feina: {prompt_eff[:600]}"
-            ),
-            vertical=empresa.vertical or "SEVALOR",
-            context_addicional=context_str,
-            empresa=empresa,
-            db=db,
-            max_tokens=180,
-            timeout_s=budget_s,
-            raise_on_timeout=True,
-            concise_system=True,
-        )
-    except VaultTunnelTimeoutError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={
-                "code": "NODE_IA_TIMEOUT",
-                "message": (
-                    f"El Copilot IA local no ha completat la resposta en {int(budget_s)} s. "
-                    "Verifica a LM Studio del PC dedicat que el model estigui carregat en memòria i no hi hagi cues."
-                ),
-            },
-        ) from exc
-
-    if llm_summary is None:
-        models_vius: List[str] = []
-        llm_port_ok = False
-        try:
-            m_probe = await vault_tunnel_broker.call_llm_models(target_key, timeout=3.5)
-            llm_port_ok = True
-            models_vius = [
-                str(m.get("id"))
-                for m in m_probe.get("data", [])
-                if isinstance(m, dict) and m.get("id") and "embed" not in str(m.get("id")).lower()
-            ]
-        except Exception:
-            pass
-
-        msg_503 = (
-            "LM Studio al PC de l'empresa respon al port 1234, però no té cap model de xat carregat en memòria. "
-            "Carrega un model a LM Studio i torna-ho a provar."
-            if (llm_port_ok and not models_vius)
-            else "El PC de l'empresa està connectat, però LM Studio/Ollama local no respon a 127.0.0.1:1234 (comprova que 'Local Server' estigui iniciat). Zero fallback a Hetzner."
-        )
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={
-                "code": "NODE_IA_OFFLINE",
-                "message": msg_503,
-            },
-        )
-
-    if not linies:
-        te_preus_reals = False
-        linies.append(
-            {
-                "seccio": "Mà d'obra i instal·lació",
-                "tipus_linia": "MA_OBRA",
-                "concepte": prompt_eff[:120],
-                "quantitat": 1,
-                "preu_unitari": None,
-                "total": None,
-            }
-        )
-
-    draft_id = str(uuid.uuid4())
-    total_estimat = round(total_calculat, 2) if (pot_veure_preus and te_preus_reals and total_calculat > 0) else None
-    draft_payload: Dict[str, Any] = {
-        "titol": f"Esborrany Pressupost Copilot — {prompt_eff[:60]}",
-        "resum_tecnic": llm_summary,
-        "feines_historiques_similars": len(hist_match),
-        "linies": linies,
-        "total_estimat": total_estimat,
-    }
-
-    await SovereignStorageGateway.desar_entitat_json(
+    return await generar_proposta_pressupost_autoaprenentatge(
         db=db,
-        empresa_id=empresa_id,
-        categoria="pressupostos",
-        item_id=f"draft_{draft_id}",
-        dades={
-            "id": draft_id,
-            "client_id": str(client_id_eff) if client_id_eff else None,
-            "estat": "PENDENT_AUDITORIA",
-            "origen": "COPILOT_IA",
-            "prompt": prompt_eff,
-            "draft": draft_payload,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        },
+        empresa=empresa,
+        rol=rol,
+        titol=titol_eff or None,
+        descripcio=desc_eff or None,
+        prompt=prompt_eff or None,
+        client_id=client_id_eff,
+        finca_id=body.finca_id if body else None,
+        adreca_obra=body.adreca_obra if body else None,
+        data_prevista=body.data_prevista if body else None,
     )
-
-    return {
-        "id": draft_id,
-        "status": "PENDENT_AUDITORIA",
-        "estat": "PENDENT_AUDITORIA",
-        "draft": draft_payload,
-        "missatge": "Proposta PENDENT_AUDITORIA desada al disc de l'empresa per a validació humana (HITL).",
-    }

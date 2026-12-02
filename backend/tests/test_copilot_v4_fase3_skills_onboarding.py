@@ -67,9 +67,9 @@ async def test_fase3_onboarding_bootstrap_zero_storage(
     await admin_session.commit()
 
     bundle = build_default_skills_bundle("ELECTRICPRO")
-    assert len(bundle) == 10
+    assert len(bundle) == 11
     context_ids = {fm.id for fm, _body in bundle if fm.tipus == "context"}
-    assert context_ids == {"glossari_i_criteris", "seguretat_i_normativa"}
+    assert context_ids == {"glossari_i_criteris", "seguretat_i_normativa", "pressupostos_ia"}
 
     try:
         async with live_empresa_wss_context(
@@ -86,7 +86,7 @@ async def test_fase3_onboarding_bootstrap_zero_storage(
             )
             assert res1["initialized"] is True
             assert res1["harness_written"] is True
-            assert len(res1["skills_written"]) == 10
+            assert len(res1["skills_written"]) == 11
 
             harness_file = disk_a / "09_copilot_ia" / "prompt_sistema" / "Copilot.md"
             assert harness_file.is_file()
@@ -115,7 +115,7 @@ async def test_fase3_onboarding_bootstrap_zero_storage(
             assert res2["initialized"] is True
             assert res2["harness_written"] is False
             assert res2["skills_written"] == []
-            assert len(res2["skills_skipped"]) == 10
+            assert len(res2["skills_skipped"]) == 11
             assert custom_marker in glossari_file.read_text(encoding="utf-8")
     finally:
         await admin_session.execute(
@@ -256,7 +256,7 @@ async def test_fase3_rest_endpoints_rbac_and_multitenant_isolation(
                         "/api/v1/gestio/copilot/skills/bootstrap", headers=headers_boss_a
                     )
                     assert r_boot_a.status_code == 200
-                    assert len(r_boot_a.json()["skills_written"]) == 10
+                    assert len(r_boot_a.json()["skills_written"]) == 11
 
                     # 4. BOSS A actualitza Copilot.md (Harness)
                     r_put_h = await client.put(

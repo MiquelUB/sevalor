@@ -4,6 +4,7 @@ import re
 import uuid
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -11,6 +12,11 @@ from app.services.copilot.disk_cache import SovereignDomainHandler as BaseSubage
 from app.services.copilot.handlers._openai_schemas import SCHEMAS_PLANIFICACIO_EQUIP
 
 _ROLES_OPERARI = ("OPERARI", "CAPATAZ", "CAP_DE_COLLA")
+_CLOSED_OT_ESTATS = frozenset({"TANCADA", "FINALITZADA", "FACTURADA", "CANCELADA", "ANULADA"})
+
+
+def _avui_local() -> date:
+    return datetime.now(ZoneInfo("Europe/Madrid")).date()
 
 
 def _parse_date(val: Any) -> Optional[date]:
@@ -191,28 +197,39 @@ class SubagentPlanificacioEquip(BaseSubagent):
         }
 
         target_date: Optional[date] = None
-        avui = date.today()
+        avui = _avui_local()
         if data:
             d_str = data.strip().lower()
-            if d_str in ("avui", "today"):
+            if d_str in ("avui", "today", "ara", "actual"):
                 target_date = avui
             elif d_str in ("dema", "demà", "tomorrow"):
                 target_date = avui + timedelta(days=1)
+            elif d_str in ("ahir", "yesterday"):
+                target_date = avui - timedelta(days=1)
             else:
                 target_date = _parse_date(d_str)
 
+        estat_norm = (estat or "").strip().upper()
+        es_filtre_actives = estat_norm in ("ACTIVA", "ACTIVES", "OBERTA", "OBERTES")
+        es_filtre_en_curs = estat_norm in ("EN_CURS", "EN CURS", "ACTIVA_AVUI")
+        vol_tancades = any(
+            kw in estat_norm
+            for kw in ("TANCADA", "FINALITZADA", "FACTURADA", "COMPLETADA", "HISTORIC", "TOTES", "ALL")
+        )
+
         ots_filtrades: List[Dict[str, Any]] = []
+        obertes_altres_dies = 0
         for o in ots_raw:
             if caller_role in _ROLES_OPERARI and caller_user_id:
                 if str(o.get("cap_de_colla_id")) != str(caller_user_id):
                     continue
 
-            if target_date is not None:
-                o_date = _parse_date(o.get("data_planificacio"))
-                if o_date != target_date:
-                    continue
+            o_estat = str(o.get("estat") or "").strip().upper()
+            d_plan = _parse_date(o.get("data_planificacio"))
+            es_tancada = o_estat in _CLOSED_OT_ESTATS
 
-            if estat and estat.strip().lower() not in str(o.get("estat") or "").lower():
+            # Excloure sempre ordres ja facturades/tancades excepte si s'han demanat explícitament
+            if es_tancada and not vol_tancades:
                 continue
 
             tecnic = (
@@ -224,9 +241,28 @@ class SubagentPlanificacioEquip(BaseSubagent):
                 if operari_nom.strip().lower() not in tecnic.lower():
                     continue
 
+            if not es_tancada and d_plan != avui:
+                obertes_altres_dies += 1
+
+            if target_date is not None and d_plan != target_date:
+                continue
+
+            if es_filtre_en_curs:
+                # En curs real: estat EN_CURS o bé planificada per avui i oberta (ASSIGNADA/PENDENT)
+                if o_estat != "EN_CURS" and not (d_plan == avui and not es_tancada):
+                    continue
+            elif es_filtre_actives:
+                if es_tancada:
+                    continue
+            elif estat_norm:
+                if estat_norm == "COMPLETADA":
+                    if o_estat not in ("FINALITZADA", "TANCADA", "FACTURADA", "COMPLETADA"):
+                        continue
+                elif estat_norm.lower() not in o_estat.lower():
+                    continue
+
             cl_nom = clients_map.get(str(o.get("client_id"))) or o.get("client_nom") or "Client no indicat"
             f_nom = finques_map.get(str(o.get("finca_id"))) or o.get("finca_nom") or "Finca no indicada"
-            d_plan = _parse_date(o.get("data_planificacio"))
 
             ots_filtrades.append(
                 {
@@ -234,6 +270,7 @@ class SubagentPlanificacioEquip(BaseSubagent):
                     "titol": o.get("titol"),
                     "estat": o.get("estat"),
                     "data_planificacio": str(d_plan) if d_plan else "Pendent",
+                    "coincideix_data_avui": bool(d_plan == avui),
                     "client": cl_nom,
                     "finca": f_nom,
                     "tecnic": tecnic,
@@ -244,10 +281,27 @@ class SubagentPlanificacioEquip(BaseSubagent):
                 break
 
         total = len(ots_filtrades)
+        ordres_avui = [x for x in ots_filtrades if x.get("coincideix_data_avui")]
+        avui_fmt = avui.strftime("%d/%m/%Y")
         if total == 0:
-            missatge = "No s'ha trobat cap ordre de treball amb els filtres especificats."
+            if target_date == avui or es_filtre_en_curs:
+                extra_txt = (
+                    f" Consten {obertes_altres_dies} ordres obertes d'altres dates pendents d'execució o reprogramació."
+                    if obertes_altres_dies > 0
+                    else ""
+                )
+                missatge = (
+                    f"Avui ({avui_fmt}) no hi ha cap ordre de treball activa ni en curs.{extra_txt}"
+                )
+            else:
+                missatge = "No s'ha trobat cap ordre de treball amb els filtres especificats."
         else:
-            linies = [f"S'han trobat {total} ordres de treball:"]
+            header = (
+                f"Ordres de treball actives avui ({avui_fmt}): {total}"
+                if target_date == avui
+                else f"S'han trobat {total} ordres de treball (actives avui {avui_fmt}: {len(ordres_avui)}):"
+            )
+            linies = [header]
             for o_item in ots_filtrades:
                 linies.append(
                     f"• {o_item['codi']} - {o_item['titol']} (Estat: {o_item['estat']}, Data: {o_item['data_planificacio']}, Tècnic: {o_item['tecnic']}, Client: {o_item['client']})"
@@ -256,7 +310,11 @@ class SubagentPlanificacioEquip(BaseSubagent):
 
         return {
             "trobat": total > 0,
+            "data_avui": str(avui),
+            "filtre_data": str(target_date) if target_date else None,
             "total": total,
+            "total_avui": len(ordres_avui),
+            "ordres_obertes_altres_dates": obertes_altres_dies,
             "ordres": ots_filtrades,
             "ordres_treball": ots_filtrades,
             "missatge": missatge,
@@ -739,9 +797,18 @@ class SubagentPlanificacioEquip(BaseSubagent):
             return tool_res.get("missatge", ""), tool_name, tool_args, tool_res, enllacos
 
         tool_name = "get_work_orders"
-        d_val = "avui" if any(k in q for k in ["avui", "today", "del dia"]) else None
-        tool_args = {"data": d_val}
+        es_avui_o_en_curs = any(
+            k in q for k in ["avui", "today", "del dia", "en curs", "actives", "activa", "actuals", "ara"]
+        )
+        d_val = "avui" if es_avui_o_en_curs else None
+        est_val = "EN_CURS" if "en curs" in q else ("ACTIVA" if es_avui_o_en_curs else None)
+        tool_args = {"data": d_val, "estat": est_val}
         tool_res = await self.tool_get_work_orders(
-            db, empresa_id, data=d_val, caller_role=caller_role, caller_user_id=caller_user_id
+            db,
+            empresa_id,
+            data=d_val,
+            estat=est_val,
+            caller_role=caller_role,
+            caller_user_id=caller_user_id,
         )
         return tool_res.get("missatge", ""), tool_name, tool_args, tool_res, enllacos

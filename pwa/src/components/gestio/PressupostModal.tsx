@@ -1245,6 +1245,29 @@ export function PressupostModal({
   // Estats de procés i flux post-desat (Vista prèvia / Enviament)
   const [saving, setSaving] = useState(false);
   const [copilotLoading, setCopilotLoading] = useState(false);
+  const [copilotProposalSummary, setCopilotProposalSummary] = useState<{
+    pressupostosComparats: number;
+    otsComparades: number;
+    origenHores: string;
+    horesProposades: number | null;
+    dominiDetectat: string | null;
+    pressupostosReferencia: Array<{
+      numero?: string | null;
+      titol?: string | null;
+      similitud_pct?: number;
+      hores_ma_obra?: number | null;
+    }>;
+    operariProposat: {
+      nom_complet: string;
+      especialitat?: string | null;
+      motiu?: string;
+    } | null;
+    vehicleProposat: {
+      nom_complet: string;
+      motiu?: string;
+    } | null;
+    einesProposades: Array<{ nom: string; motiu?: string }>;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [previewItem, setPreviewItem] = useState<PressupostItem | null>(null);
@@ -1908,9 +1931,11 @@ export function PressupostModal({
   };
 
   const handlePropostaCopilot = async () => {
-    const basePrompt = [formTitol.trim(), formDescripcio.trim()].filter(Boolean).join(" — ");
+    const titolClean = formTitol.trim();
+    const descClean = formDescripcio.trim();
+    const basePrompt = [titolClean, descClean].filter(Boolean).join(" — ");
     if (!basePrompt) {
-      setError("Escriu un títol o descripció de la feina perquè el Copilot IA redacti partides.");
+      setError("Escriu un títol o descripció de la feina perquè el Copilot IA autocompleti recursos i partides.");
       return;
     }
     setCopilotLoading(true);
@@ -1921,11 +1946,55 @@ export function PressupostModal({
         draft?: {
           titol?: string;
           resum_tecnic?: string;
+          hores_proposades?: number | null;
+          termini_execucio?: string | null;
+          notes_exclusions?: string | null;
+          operari_proposat?: {
+            id: string;
+            nom_complet: string;
+            especialitat?: string | null;
+            cost_hora_eur?: number | null;
+            motiu?: string;
+          } | null;
+          vehicle_proposat?: {
+            id: string;
+            matricula?: string | null;
+            marca?: string | null;
+            model?: string | null;
+            nom_complet: string;
+            suplement_desplacament_eur?: number | null;
+            preu_km_eur?: number | null;
+            motiu?: string;
+          } | null;
+          eines_proposades?: Array<{
+            id: string;
+            nom: string;
+            model?: string | null;
+            numero_serie?: string | null;
+            quantitat?: number;
+            unitat?: string;
+            motiu?: string;
+          }>;
+          pressupostos_similars?: Array<{
+            numero?: string | null;
+            titol?: string | null;
+            similitud_pct?: number;
+            hores_ma_obra?: number | null;
+          }>;
+          aprenentatge_historic?: {
+            pressupostos_similars_comparats?: number;
+            ots_tancades_comparades?: number;
+            origen_hores?: string;
+            hores_proposades?: number | null;
+            domini_detectat?: string | null;
+          };
           linies?: Array<{
             article_id?: string | null;
+            operari_id?: string | null;
             seccio?: string;
             tipus_linia?: string;
             concepte: string;
+            detall?: string | null;
             quantitat?: number;
             preu_unitari?: number | null;
           }>;
@@ -1934,10 +2003,17 @@ export function PressupostModal({
       }>(`/gestio/pressupostos/generar-ia`, {
         method: "POST",
         body: JSON.stringify({
+          titol: titolClean || null,
+          descripcio: descClean || null,
           prompt: basePrompt,
           client_id: formClientId || null,
+          finca_id: formFincaId || null,
+          adreca_obra: formAdrecaObra.trim() || null,
         }),
       });
+
+      const draft = res?.draft;
+      if (!draft) return;
 
       const aplicarResumCopilot = (resum?: string) => {
         const cleanResum = (resum || "").trim();
@@ -1950,16 +2026,18 @@ export function PressupostModal({
         });
       };
 
-      if (res?.draft?.linies && res.draft.linies.length > 0) {
+      // 1. Autocompletar partides (materials + mà d'obra apresa)
+      if (draft.linies && draft.linies.length > 0) {
         setFormLinies(
-          res.draft.linies.map((l, idx) =>
+          draft.linies.map((l, idx) =>
             toEditableLinia(
               {
                 article_id: l.article_id || null,
+                operari_id: l.operari_id || null,
                 seccio: l.seccio || "Materials i subministraments",
                 tipus_linia: l.tipus_linia || "ALTRE",
                 concepte: l.concepte,
-                detall: "",
+                detall: l.detall || "",
                 quantitat: Math.max(0.01, Number(l.quantitat || 1)),
                 preu_unitari: esEnginyer ? 0 : Number(l.preu_unitari ?? 0),
                 descompte_pct: 0,
@@ -1969,12 +2047,96 @@ export function PressupostModal({
             )
           )
         );
-        aplicarResumCopilot(res.draft.resum_tecnic);
-        setInfoMsg(res.missatge || "Partides proposades pel Copilot IA carregades per revisió HITL.");
-      } else if (res?.draft?.resum_tecnic) {
-        aplicarResumCopilot(res.draft.resum_tecnic);
-        setInfoMsg(res.missatge || "Justificació tècnica proposada pel Copilot IA carregada.");
       }
+
+      // 2. Autocompletar eines disponibles proposades (editable HITL)
+      if (Array.isArray(draft.eines_proposades) && draft.eines_proposades.length > 0) {
+        setSelectedEines(
+          draft.eines_proposades.map((e, idx) => {
+            const catMatch = eines.find((cat) => cat.id === e.id);
+            const u = e.unitat === "h" || e.unitat === "dia" || e.unitat === "ut" ? e.unitat : "ut";
+            return {
+              localId: `eina-ia-${Date.now()}-${idx}`,
+              id: e.id || "",
+              nom: catMatch?.nom || e.nom || "Eina proposada",
+              model: catMatch?.model ?? e.model ?? null,
+              numero_serie: catMatch?.numero_serie ?? e.numero_serie ?? null,
+              quantitat: String(Math.max(1, Number(e.quantitat ?? 1))),
+              unitat: u,
+              cost_eur: "",
+            };
+          })
+        );
+      }
+
+      // 3. Autocompletar vehicle lliure proposat al primer slot (editable HITL)
+      if (draft.vehicle_proposat?.id) {
+        const vp = draft.vehicle_proposat;
+        setDesplacamentSlots((prev) => {
+          const first = prev[0] || nouSlotDesplacament("");
+          const updatedFirst: DesplacamentSlotState = {
+            ...first,
+            vehicle_id: vp.id,
+            import_fix:
+              !esEnginyer && !first.import_fix && vp.suplement_desplacament_eur != null
+                ? String(vp.suplement_desplacament_eur)
+                : first.import_fix,
+            preu_km:
+              !esEnginyer && !first.preu_km && vp.preu_km_eur != null
+                ? String(vp.preu_km_eur)
+                : first.preu_km,
+          };
+          return [updatedFirst, ...prev.slice(1)];
+        });
+      }
+
+      // 4. Autocompletar operari especialista i hores apreses al selector de mà d'obra
+      if (draft.operari_proposat?.id) {
+        setSelectedOperariId(draft.operari_proposat.id);
+      }
+      if (draft.hores_proposades != null && Number(draft.hores_proposades) > 0) {
+        setMaObraHores(String(draft.hores_proposades));
+      }
+
+      // 5. Autocompletar termini i exclusions només si estaven buits
+      if (draft.termini_execucio && !formTerminiExecucio.trim()) {
+        setFormTerminiExecucio(draft.termini_execucio);
+      }
+      if (draft.notes_exclusions && !formNotesExclusions.trim()) {
+        setFormNotesExclusions(draft.notes_exclusions);
+      }
+
+      // 6. Resum tècnic + targeta transparent d'autoaprenentatge HITL
+      aplicarResumCopilot(draft.resum_tecnic);
+      const apr = draft.aprenentatge_historic;
+      setCopilotProposalSummary({
+        pressupostosComparats: apr?.pressupostos_similars_comparats ?? draft.pressupostos_similars?.length ?? 0,
+        otsComparades: apr?.ots_tancades_comparades ?? 0,
+        origenHores: apr?.origen_hores || "sense_historic",
+        horesProposades: draft.hores_proposades ?? null,
+        dominiDetectat: apr?.domini_detectat ?? null,
+        pressupostosReferencia: Array.isArray(draft.pressupostos_similars) ? draft.pressupostos_similars : [],
+        operariProposat: draft.operari_proposat
+          ? {
+              nom_complet: draft.operari_proposat.nom_complet,
+              especialitat: draft.operari_proposat.especialitat,
+              motiu: draft.operari_proposat.motiu,
+            }
+          : null,
+        vehicleProposat: draft.vehicle_proposat
+          ? {
+              nom_complet: draft.vehicle_proposat.nom_complet,
+              motiu: draft.vehicle_proposat.motiu,
+            }
+          : null,
+        einesProposades: Array.isArray(draft.eines_proposades)
+          ? draft.eines_proposades.map((e) => ({ nom: e.nom, motiu: e.motiu }))
+          : [],
+      });
+      setInfoMsg(
+        res.missatge ||
+          "Proposta HITL del Copilot IA autocompletada (materials, eines, vehicle lliure, operari i hores). Revisa abans de desar."
+      );
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "El Node IA local no ha respost.");
     } finally {
@@ -2475,10 +2637,24 @@ export function PressupostModal({
 
           {/* 2. OBJECTE I DESCRIPCIÓ DE LA FEINA */}
           <section className="rounded-xl border border-outline-variant/40 bg-surface p-4 space-y-3">
-            <h4 className="font-bold text-on-surface flex items-center gap-2 text-xs">
-              <FileText className="w-4 h-4 text-primary" />
-              Objecte i descripció de la feina
-            </h4>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h4 className="font-bold text-on-surface flex items-center gap-2 text-xs">
+                <FileText className="w-4 h-4 text-primary" />
+                Objecte i descripció de la feina
+              </h4>
+              {copilotActiu && (
+                <button
+                  type="button"
+                  disabled={copilotLoading || (!formTitol.trim() && !formDescripcio.trim())}
+                  onClick={handlePropostaCopilot}
+                  title="Llegeix el títol i la descripció, compara pressupostos anteriors i autocompleta materials, eines, vehicle lliure, operari i hores (revisable HITL)"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-secondary-container px-3 py-1.5 text-[11px] font-semibold text-on-secondary-container hover:opacity-90 cursor-pointer disabled:opacity-45 transition-opacity"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  {copilotLoading ? "Analitzant històric i recursos..." : "Autocompletar amb Copilot IA"}
+                </button>
+              )}
+            </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block font-semibold text-on-surface mb-1">
@@ -2517,6 +2693,111 @@ export function PressupostModal({
                 className="w-full rounded-lg border border-outline-variant/60 bg-surface-container-lowest p-2.5 text-on-surface"
               />
             </div>
+
+            {copilotProposalSummary && (
+              <div className="rounded-lg border border-primary/30 bg-primary/5 p-3 space-y-2 text-[11px]">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-bold text-primary">
+                    <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                    <span>Proposta Copilot IA carregada (Man-in-the-Loop — tot editable abans de desar)</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setCopilotProposalSummary(null)}
+                    className="rounded p-0.5 text-on-surface-variant hover:text-on-surface cursor-pointer"
+                    title="Amagar resum"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 text-on-surface-variant">
+                  {copilotProposalSummary.pressupostosComparats > 0 ||
+                  copilotProposalSummary.otsComparades > 0 ? (
+                    <span>
+                      Autoaprenentatge sobre{" "}
+                      <strong className="text-on-surface">
+                        {copilotProposalSummary.pressupostosComparats} pressupost
+                        {copilotProposalSummary.pressupostosComparats === 1 ? "" : "os"} similar
+                        {copilotProposalSummary.pressupostosComparats === 1 ? "" : "s"}
+                      </strong>{" "}
+                      i{" "}
+                      <strong className="text-on-surface">
+                        {copilotProposalSummary.otsComparades} OT
+                        {copilotProposalSummary.otsComparades === 1 ? "" : "s"} tancad
+                        {copilotProposalSummary.otsComparades === 1 ? "a" : "es"}
+                      </strong>
+                      .
+                    </span>
+                  ) : (
+                    <span>
+                      Sense pressupostos anteriors similars encara al disc — proposta basada en el catàleg i disponibilitat real.
+                    </span>
+                  )}
+                  {copilotProposalSummary.pressupostosReferencia.map((ref, idx) => (
+                    <span
+                      key={`${ref.numero || "ref"}-${idx}`}
+                      className="inline-flex items-center gap-1 rounded-md border border-outline-variant/50 bg-surface px-2 py-0.5 font-mono text-[10px] text-on-surface"
+                    >
+                      {ref.numero || "Ref"}
+                      {ref.similitud_pct != null ? ` · ${ref.similitud_pct}%` : ""}
+                      {ref.hores_ma_obra != null ? ` · ${ref.hores_ma_obra}h` : ""}
+                    </span>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+                  <div className="rounded-md border border-outline-variant/40 bg-surface-container-lowest p-2">
+                    <div className="flex items-center gap-1 text-[10px] font-semibold text-on-surface-variant">
+                      <UserCheck className="w-3 h-3 text-primary" />
+                      Operari i hores
+                    </div>
+                    <div className="mt-0.5 font-semibold text-on-surface">
+                      {copilotProposalSummary.operariProposat
+                        ? copilotProposalSummary.operariProposat.nom_complet
+                        : "Sense operari assignat"}
+                      {copilotProposalSummary.horesProposades != null
+                        ? ` · ${copilotProposalSummary.horesProposades} h`
+                        : ""}
+                    </div>
+                    {copilotProposalSummary.operariProposat?.motiu && (
+                      <div className="text-[10px] text-on-surface-variant truncate">
+                        {copilotProposalSummary.operariProposat.motiu}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="rounded-md border border-outline-variant/40 bg-surface-container-lowest p-2">
+                    <div className="flex items-center gap-1 text-[10px] font-semibold text-on-surface-variant">
+                      <Truck className="w-3 h-3 text-primary" />
+                      Vehicle lliure
+                    </div>
+                    <div className="mt-0.5 font-semibold text-on-surface">
+                      {copilotProposalSummary.vehicleProposat
+                        ? copilotProposalSummary.vehicleProposat.nom_complet
+                        : "Cap vehicle lliure disponible"}
+                    </div>
+                    {copilotProposalSummary.vehicleProposat?.motiu && (
+                      <div className="text-[10px] text-on-surface-variant truncate">
+                        {copilotProposalSummary.vehicleProposat.motiu}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="rounded-md border border-outline-variant/40 bg-surface-container-lowest p-2">
+                    <div className="flex items-center gap-1 text-[10px] font-semibold text-on-surface-variant">
+                      <Wrench className="w-3 h-3 text-primary" />
+                      Eines disponibles
+                    </div>
+                    <div className="mt-0.5 font-semibold text-on-surface">
+                      {copilotProposalSummary.einesProposades.length > 0
+                        ? copilotProposalSummary.einesProposades.map((e) => e.nom).join(", ")
+                        : "Sense eines específiques requerides"}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
           </section>
 
           {/* 3. RECURSOS OPERATIUS: VEHICLE, MAQUINÀRIA, DESPLAÇAMENT I EINES */}

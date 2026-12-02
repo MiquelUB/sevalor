@@ -681,6 +681,9 @@ async def _collect_factures_pdf(db: AsyncSession, emp_id: uuid.UUID) -> List[Tup
     return items
 
 
+_CLOSED_OT_STATES: Tuple[str, ...] = ("TANCADA", "FINALITZADA", "FACTURADA", "CANCELADA", "ANULADA")
+
+
 async def _collect_ots_by_closed(
     db: AsyncSession, emp_id: uuid.UUID, *, closed: bool
 ) -> List[Tuple[str, Dict[str, Any]]]:
@@ -693,12 +696,11 @@ async def _collect_ots_by_closed(
     fin_map = {str(fid): nom for fid, nom in finques}
     op_map = {str(uid): f"{nom or ''} {cog or ''}".strip() for uid, nom, cog in usuaris}
 
-    closed_states = ("TANCADA", "FINALITZADA")
     stmt = select(OrdreTreball).where(OrdreTreball.empresa_id == emp_id)
     if closed:
-        stmt = stmt.where(OrdreTreball.estat.in_(closed_states))
+        stmt = stmt.where(OrdreTreball.estat.in_(_CLOSED_OT_STATES))
     else:
-        stmt = stmt.where(OrdreTreball.estat.not_in(closed_states))
+        stmt = stmt.where(OrdreTreball.estat.not_in(_CLOSED_OT_STATES))
     rows = (await db.execute(stmt)).scalars().all()
 
     items: List[Tuple[str, Dict[str, Any]]] = []
@@ -722,11 +724,15 @@ async def _collect_ots_by_closed(
                     "tecnic": op_map.get(str(o.cap_de_colla_id)),
                     "vehicle_id": str(o.vehicle_id) if o.vehicle_id else None,
                     "data_planificacio": _iso(o.data_planificacio),
+                    "hora_inici_prevista": _iso(o.hora_inici_prevista),
+                    "hora_fi_prevista": _iso(o.hora_fi_prevista),
                     "latitud": _num(o.latitud),
                     "longitud": _num(o.longitud),
                     "vertical": o.vertical,
                     "import_pressupostat": _num(o.import_pressupostat),
                     "hores_imputades_facturables": _num(o.hores_imputades_facturables),
+                    "preu_venda_hora_aplicat": _num(o.preu_venda_hora_aplicat),
+                    "km_imputats": int(o.km_imputats or 0),
                     "created_at": _iso(o.created_at),
                 },
             )
@@ -1359,7 +1365,7 @@ async def _count_categoria_bd(db: AsyncSession, emp_uuid: uuid.UUID, categoria: 
                     .select_from(OrdreTreball)
                     .where(
                         OrdreTreball.empresa_id == emp_uuid,
-                        OrdreTreball.estat.not_in(("TANCADA", "FINALITZADA")),
+                        OrdreTreball.estat.not_in(_CLOSED_OT_STATES),
                     )
                 )
                 return int(res.scalar() or 0)
@@ -1369,7 +1375,7 @@ async def _count_categoria_bd(db: AsyncSession, emp_uuid: uuid.UUID, categoria: 
                     .select_from(OrdreTreball)
                     .where(
                         OrdreTreball.empresa_id == emp_uuid,
-                        OrdreTreball.estat.in_(("TANCADA", "FINALITZADA")),
+                        OrdreTreball.estat.in_(_CLOSED_OT_STATES),
                     )
                 )
                 return int(res.scalar() or 0)

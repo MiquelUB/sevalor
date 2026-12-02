@@ -502,7 +502,42 @@ export function Fulla360OTModal({
     titol: string;
     resum_tecnic?: string | null;
     feines_historiques_similars?: number;
-    linies: { concepte: string; quantitat: number; preu_unitari?: number | null; total?: number | null }[];
+    hores_proposades?: number | null;
+    termini_execucio?: string | null;
+    notes_exclusions?: string | null;
+    operari_proposat?: {
+      id: string;
+      nom_complet: string;
+      especialitat?: string | null;
+      motiu?: string;
+    } | null;
+    vehicle_proposat?: {
+      id: string;
+      nom_complet: string;
+      motiu?: string;
+    } | null;
+    eines_proposades?: Array<{
+      id: string;
+      nom: string;
+      motiu?: string;
+    }>;
+    pressupostos_similars?: Array<{
+      numero?: string | null;
+      titol?: string | null;
+      similitud_pct?: number;
+      hores_ma_obra?: number | null;
+    }>;
+    linies: {
+      article_id?: string | null;
+      operari_id?: string | null;
+      seccio?: string | null;
+      tipus_linia?: string | null;
+      concepte: string;
+      detall?: string | null;
+      quantitat: number;
+      preu_unitari?: number | null;
+      total?: number | null;
+    }[];
     total_estimat?: number | null;
   } | null>(null);
 
@@ -1732,11 +1767,13 @@ export function Fulla360OTModal({
     }
   };
 
-  // Constitutional Triple Button: Copilot IA Budget Draft
+  // Constitutional Triple Button: Copilot IA Budget Draft (Autoaprenentatge + HITL)
   const handlePressupostCopilot = async () => {
     if (!copilotActiu) return;
     setModalFeedback(null);
-    const basePrompt = [formData.titol.trim(), formData.descripcio.trim()].filter(Boolean).join(" — ");
+    const titolClean = formData.titol.trim();
+    const descClean = formData.descripcio.trim();
+    const basePrompt = [titolClean, descClean].filter(Boolean).join(" — ");
     if (!basePrompt) {
       setModalFeedback({
         type: "err",
@@ -1748,17 +1785,56 @@ export function Fulla360OTModal({
     try {
       const res = await apiFetch<any>("/gestio/pressupostos/generar-ia", {
         method: "POST",
-        body: JSON.stringify({ prompt: basePrompt, client_id: formData.client_id || null }),
+        body: JSON.stringify({
+          titol: titolClean || null,
+          descripcio: descClean || null,
+          prompt: basePrompt,
+          client_id: formData.client_id || null,
+          finca_id: formData.finca_id || null,
+          adreca_obra: formData.adreca.trim() || null,
+          data_prevista: formData.data_planificacio || null,
+        }),
       });
       if (res?.draft) {
+        const d = res.draft;
         setIaDraft({
           id: res.id,
-          titol: res.draft.titol || "Esborrany Copilot",
-          resum_tecnic: res.draft.resum_tecnic,
-          feines_historiques_similars: res.draft.feines_historiques_similars,
-          linies: Array.isArray(res.draft.linies) ? res.draft.linies : [],
-          total_estimat: res.draft.total_estimat ?? null,
+          titol: d.titol || "Esborrany Copilot",
+          resum_tecnic: d.resum_tecnic,
+          feines_historiques_similars: d.feines_historiques_similars,
+          hores_proposades: d.hores_proposades ?? null,
+          termini_execucio: d.termini_execucio ?? null,
+          notes_exclusions: d.notes_exclusions ?? null,
+          operari_proposat: d.operari_proposat ?? null,
+          vehicle_proposat: d.vehicle_proposat ?? null,
+          eines_proposades: Array.isArray(d.eines_proposades) ? d.eines_proposades : [],
+          pressupostos_similars: Array.isArray(d.pressupostos_similars) ? d.pressupostos_similars : [],
+          linies: Array.isArray(d.linies) ? d.linies : [],
+          total_estimat: d.total_estimat ?? null,
         });
+
+        // Autocompletat HITL dels camps operatius encara buits a la Fulla 360° (revisable)
+        setFormData((prev) => ({
+          ...prev,
+          vehicle_id: prev.vehicle_id || d.vehicle_proposat?.id || "",
+          cap_de_colla_id: prev.cap_de_colla_id || d.operari_proposat?.id || "",
+        }));
+        if (!horesPrevistes.trim() && d.hores_proposades != null && Number(d.hores_proposades) > 0) {
+          setHoresPrevistes(String(d.hores_proposades));
+        }
+        if (
+          selectedEinaIds.length === 0 &&
+          Array.isArray(d.eines_proposades) &&
+          d.eines_proposades.length > 0
+        ) {
+          const ids = d.eines_proposades
+            .map((e: any) => String(e?.id || ""))
+            .filter(Boolean);
+          if (ids.length > 0) {
+            setSelectedEinaIds(ids);
+          }
+        }
+
         setModalFeedback({
           type: "ok",
           text: res.missatge || "Esborrany PENDENT_AUDITORIA generat al disc sobirà.",
@@ -1781,12 +1857,21 @@ export function Fulla360OTModal({
       const suffix = Date.now().toString().slice(-4);
       const numero = `IA-${formData.codi}-${suffix}`.slice(0, 30);
       const liniesIa = (iaDraft.linies || []).map((l) => ({
+        article_id: l.article_id || null,
+        operari_id: l.operari_id || null,
+        seccio: l.seccio || null,
+        tipus_linia: l.tipus_linia || "ALTRE",
         concepte: l.concepte,
+        detall: l.detall || null,
         quantitat: Number(l.quantitat || 1),
         preu_unitari: Number(l.preu_unitari ?? 0),
         descompte_pct: 0,
         tipus_iva: 21,
       }));
+      const einesFinals =
+        selectedEinaIds.length > 0
+          ? selectedEinaIds
+          : (iaDraft.eines_proposades || []).map((e) => e.id).filter(Boolean);
       const created = await apiFetch<any>("/gestio/pressupostos", {
         method: "POST",
         body: JSON.stringify({
@@ -1796,8 +1881,10 @@ export function Fulla360OTModal({
           descripcio: iaDraft.resum_tecnic || formData.descripcio.trim() || undefined,
           finca_id: formData.finca_id || undefined,
           adreca_obra: formData.adreca.trim() || undefined,
-          vehicle_id: formData.vehicle_id || undefined,
-          eines_ids: selectedEinaIds.length > 0 ? selectedEinaIds : undefined,
+          vehicle_id: formData.vehicle_id || iaDraft.vehicle_proposat?.id || undefined,
+          eines_ids: einesFinals.length > 0 ? einesFinals : undefined,
+          termini_execucio: iaDraft.termini_execucio || undefined,
+          notes_exclusions: iaDraft.notes_exclusions || undefined,
           total: Number(iaDraft.total_estimat ?? 0),
           linies: liniesIa.length > 0 ? liniesIa : undefined,
         }),
@@ -3921,6 +4008,36 @@ export function Fulla360OTModal({
                         {iaDraft.resum_tecnic && (
                           <p className="text-[11px] opacity-90">{iaDraft.resum_tecnic}</p>
                         )}
+                        <div className="space-y-1 text-[10px] opacity-90 border-t border-white/15 pt-1.5">
+                          <div>
+                            Autoaprenentatge:{" "}
+                            <strong>{iaDraft.pressupostos_similars?.length || 0}</strong> pressupost
+                            {(iaDraft.pressupostos_similars?.length || 0) === 1 ? "" : "os"} i{" "}
+                            <strong>{iaDraft.feines_historiques_similars || 0}</strong> OTs similars
+                            {iaDraft.hores_proposades != null ? ` · ${iaDraft.hores_proposades} h` : ""}
+                          </div>
+                          {iaDraft.operari_proposat && (
+                            <div>
+                              Tècnic: <strong>{iaDraft.operari_proposat.nom_complet}</strong>
+                              {iaDraft.operari_proposat.especialitat
+                                ? ` (${iaDraft.operari_proposat.especialitat})`
+                                : ""}
+                            </div>
+                          )}
+                          {iaDraft.vehicle_proposat && (
+                            <div>
+                              Vehicle lliure: <strong>{iaDraft.vehicle_proposat.nom_complet}</strong>
+                            </div>
+                          )}
+                          {iaDraft.eines_proposades && iaDraft.eines_proposades.length > 0 && (
+                            <div>
+                              Eines:{" "}
+                              <strong>
+                                {iaDraft.eines_proposades.map((e) => e.nom).join(", ")}
+                              </strong>
+                            </div>
+                          )}
+                        </div>
                         <button
                           type="button"
                           disabled={pressupostLoading}

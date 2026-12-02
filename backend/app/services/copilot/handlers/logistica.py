@@ -2,12 +2,33 @@
 
 import re
 import uuid
+from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.copilot.disk_cache import SovereignDomainHandler as BaseSubagent
 from app.services.copilot.handlers._openai_schemas import SCHEMAS_LOGISTICA_ESTOC
+
+_CLOSED_OT_ESTATS = frozenset({"TANCADA", "FINALITZADA", "FACTURADA", "CANCELADA", "ANULADA"})
+
+
+def _avui_local() -> date:
+    return datetime.now(ZoneInfo("Europe/Madrid")).date()
+
+
+def _parse_iso_date(val: Any) -> Optional[date]:
+    if isinstance(val, date) and not isinstance(val, datetime):
+        return val
+    if isinstance(val, datetime):
+        return val.date()
+    if not isinstance(val, str) or not val.strip():
+        return None
+    try:
+        return date.fromisoformat(val.strip()[:10])
+    except ValueError:
+        return None
 
 
 class SubagentLogisticaEstoc(BaseSubagent):
@@ -83,8 +104,6 @@ class SubagentLogisticaEstoc(BaseSubagent):
             "albarà de proveïdor",
             "albara proveidor",
             "comanda de compra",
-            "eina",
-            "eines",
             "trepant",
             "trepants",
             "radial",
@@ -100,6 +119,8 @@ class SubagentLogisticaEstoc(BaseSubagent):
             "calibració",
             "calibracio",
         ]
+        if re.search(r"\beines?\b", q):
+            return True
         return any(k in q for k in paraules_clau)
 
     @staticmethod
@@ -146,7 +167,12 @@ class SubagentLogisticaEstoc(BaseSubagent):
                 limit=int(args.get("limit", 15)),
             )
         if tool_name == "get_eines_stock":
-            return await self.tool_get_eines_stock(db, empresa_id, args.get("terme_cerca", ""))
+            return await self.tool_get_eines_stock(
+                db,
+                empresa_id,
+                args.get("terme_cerca", ""),
+                nomes_actives=bool(args.get("nomes_actives", False)),
+            )
         if tool_name == "replanificar_ot":
             return await self.tool_replanificar_ot(
                 db, empresa_id, args.get("codi_ot", ""), args.get("nova_data", "")
@@ -659,21 +685,48 @@ class SubagentLogisticaEstoc(BaseSubagent):
         }
 
     async def tool_get_eines_stock(
-        self, db: AsyncSession, empresa_id: uuid.UUID, terme_cerca: Optional[str] = None
+        self,
+        db: AsyncSession,
+        empresa_id: uuid.UUID,
+        terme_cerca: Optional[str] = None,
+        nomes_actives: bool = False,
     ) -> dict:
         eines_raw = await self.read_sovereign_category(db, empresa_id, "magatzem_eines")
         operaris_raw = await self.read_sovereign_category(db, empresa_id, "operaris")
+        ots_raw = await self.read_sovereign_category(db, empresa_id, "ots_actives")
+        avui = _avui_local()
+        avui_fmt = avui.strftime("%d/%m/%Y")
+
         op_map = {
             str(u.get("id")): f"{u.get('nom') or ''} {u.get('cognoms') or ''}".strip()
             for u in operaris_raw
             if u.get("id")
         }
+        ot_by_id: Dict[str, Dict[str, Any]] = {}
+        ots_actives_avui = 0
+        for o in ots_raw:
+            oid = str(o.get("id") or "")
+            o_estat = str(o.get("estat") or "").strip().upper()
+            if o_estat in _CLOSED_OT_ESTATS:
+                continue
+            d_plan = _parse_iso_date(o.get("data_planificacio"))
+            if oid:
+                ot_by_id[oid] = o
+            if d_plan == avui or o_estat == "EN_CURS":
+                ots_actives_avui += 1
 
-        filtre = (terme_cerca or "").strip().lower()
+        stopwords_actives = {"eina", "eines", "activa", "actives", "actiu", "actius", "en", "curs", "avui", "ara"}
+        raw_tokens = [
+            tok
+            for tok in re.split(r"[\s,;:.!?]+", (terme_cerca or "").strip().lower())
+            if tok and tok not in stopwords_actives
+        ]
+        filtre = " ".join(raw_tokens).strip()
+
         llista: List[Dict[str, Any]] = []
         for e in eines_raw:
             blob = f"{e.get('nom', '')} {e.get('model', '')} {e.get('numero_serie', '')}".lower()
-            if filtre and filtre not in blob:
+            if filtre and filtre not in blob and not all(t in blob for t in raw_tokens):
                 continue
             custodi = (
                 op_map.get(str(e.get("custodiat_per_operari_id")))
@@ -682,30 +735,68 @@ class SubagentLogisticaEstoc(BaseSubagent):
             )
             ubicacio = str(e.get("ubicacio") or e.get("magatzem_nom") or "Nau Central Base")
             es_furgoneta = bool(e.get("es_furgoneta") or e.get("magatzem_tipus") == "FURGONETA")
-            llista.append(
-                {
-                    "id": str(e.get("id")),
-                    "nom": e.get("nom"),
-                    "model": e.get("model"),
-                    "numero_serie": e.get("numero_serie"),
-                    "estat": e.get("estat"),
-                    "ubicacio": ubicacio,
-                    "es_furgoneta": es_furgoneta,
-                    "custodi": custodi,
-                    "propera_calibracio": e.get("data_propera_calibracio"),
-                }
+
+            ot_id = str(e.get("ordre_treball_id") or "")
+            ot_link = ot_by_id.get(ot_id) if ot_id else None
+            ot_data = _parse_iso_date(ot_link.get("data_planificacio")) if ot_link else None
+            ot_estat = str(ot_link.get("estat") or "").upper() if ot_link else None
+            e_estat = str(e.get("estat") or "DISPONIBLE").strip().upper()
+
+            # Una eina és activa en curs avui si està vinculada a una OT d'avui (o EN_CURS)
+            # o si el seu estat és EN_US/EN_CURS sense pertànyer a una OT d'un altre dia passat
+            activa_avui = bool(
+                (ot_link is not None and (ot_data == avui or ot_estat == "EN_CURS"))
+                or (ot_link is None and e_estat in ("EN_US", "EN_CURS"))
+            )
+            if nomes_actives and not activa_avui:
+                continue
+
+            item_eina: Dict[str, Any] = {
+                "id": str(e.get("id")),
+                "nom": e.get("nom"),
+                "model": e.get("model"),
+                "numero_serie": e.get("numero_serie"),
+                "estat": e.get("estat"),
+                "activa_avui": activa_avui,
+                "ubicacio": ubicacio,
+                "es_furgoneta": es_furgoneta,
+                "custodi": custodi,
+                "propera_calibracio": e.get("data_propera_calibracio"),
+            }
+            if ot_link is not None:
+                item_eina["ordre_treball_codi"] = ot_link.get("codi")
+                item_eina["ordre_treball_data"] = str(ot_data) if ot_data else None
+                item_eina["ordre_treball_estat"] = ot_estat
+            llista.append(item_eina)
+
+        if nomes_actives:
+            resum = (
+                f"Avui ({avui_fmt}) hi ha {len(llista)} eines actives en curs."
+                if llista
+                else (
+                    f"Avui ({avui_fmt}) no hi ha cap eina activa en curs "
+                    f"(ordres de treball actives avui: {ots_actives_avui}; "
+                    f"eines registrades a l'inventari: {len(eines_raw)})."
+                )
+            )
+        else:
+            resum = (
+                f"S'han trobat {len(llista)} eines/equips registrats."
+                if llista
+                else "No s'ha trobat cap eina o maquinària registrada amb aquest criteri."
             )
 
         return {
             "trobat": len(llista) > 0,
+            "data_avui": str(avui),
+            "filtre_nomes_actives_avui": nomes_actives,
+            "ordres_actives_avui": ots_actives_avui,
+            "total_inventari": len(eines_raw),
             "total": len(llista),
             "total_trobades": len(llista),
             "eines": llista,
-            "resum": (
-                f"S'han trobat {len(llista)} eines/equips registrats."
-                if llista
-                else "No s'ha trobat cap eina o maquinària registrada amb aquest criteri."
-            ),
+            "resum": resum,
+            "missatge": resum,
         }
 
     async def run_sovereign(
@@ -821,8 +912,6 @@ class SubagentLogisticaEstoc(BaseSubagent):
                 return t_res.get("missatge", ""), "replanificar_ot", t_args, t_res, enllacos
 
         paraules_eines = [
-            "eina",
-            "eines",
             "trepant",
             "trepants",
             "radial",
@@ -839,17 +928,24 @@ class SubagentLogisticaEstoc(BaseSubagent):
             "calibracio",
             "qui té",
         ]
-        if any(w in pregunta_lower for w in paraules_eines):
+        if re.search(r"\beines?\b", pregunta_lower) or any(w in pregunta_lower for w in paraules_eines):
             tool_name = "get_eines_stock"
             terme_eina = ""
             for pe in ["trepant", "radial", "escombra", "escala", "serra", "martell"]:
                 if pe in pregunta_lower:
                     terme_eina = pe
                     break
-            tool_args = {"terme_cerca": terme_eina or None}
-            tool_res = await self.tool_get_eines_stock(db, empresa_id, terme_eina or None)
+            nomes_act = any(
+                k in pregunta_lower for k in ["actives", "activa", "en curs", "en ús", "en us", "avui"]
+            )
+            tool_args = {"terme_cerca": terme_eina or None, "nomes_actives": nomes_act}
+            tool_res = await self.tool_get_eines_stock(
+                db, empresa_id, terme_eina or None, nomes_actives=nomes_act
+            )
             total = tool_res["total_trobades"]
-            if total > 0:
+            if nomes_act and total == 0:
+                resposta = str(tool_res.get("resum") or "Avui no hi ha cap eina activa en curs.")
+            elif total > 0:
                 detalls = "; ".join(
                     [
                         f"{e['nom']} ({e['estat']}, Ubicació: {e['ubicacio']}, Custodi: {e['custodi']})"

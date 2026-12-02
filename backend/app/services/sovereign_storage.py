@@ -805,7 +805,7 @@ class SovereignStorageGateway:
     @classmethod
     async def llegir_entitats_json(
         cls,
-        db: AsyncSession,
+        db: Optional[AsyncSession],
         empresa_id: str | uuid.UUID,
         categoria: str,
         timeout: float = 12.0,

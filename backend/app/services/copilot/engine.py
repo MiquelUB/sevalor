@@ -115,9 +115,11 @@ PARAULES_CLAU_FINANCERES_VETO: List[str] = [
 
 ROUTER_SYSTEM_PROMPT = (
     "Ets l'encaminador declaratiu del Copilot de Sevalor Suite. "
-    "Llegeix l'índex de skills disponibles (trigger/anti_trigger) i les eines autoritzades. "
+    "Llegeix l'índex de skills disponibles (trigger/anti_trigger) i l'esquema d'eines autoritzades. "
     "Selecciona entre 0 i 3 `skills` pertinents (pots combinar una operativa i una de context) "
     "i entre 0 i 3 `calls` d'eines per obtenir les dades reals necessàries. "
+    "Quan es pregunti per feines, OTs o eines «actives», «en curs», «actuals» o «ara» sense una altra data explícita, "
+    "filtra per avui (`data: \"avui\"`, `estat: \"EN_CURS\"` o `nomes_actives: true`). "
     "Si és una salutació pura sense consulta de dades, retorna {\"skills\": [], \"calls\": []}. "
     "Respon EXCLUSIVAMENT amb un objecte JSON vàlid."
 )
@@ -153,7 +155,15 @@ _AGGREGATE_LIST_KEYS: Tuple[str, ...] = (
     "eines",
     "garanties",
 )
-_AGGREGATE_GROUP_FIELDS: Tuple[str, ...] = ("estat", "prioritat", "tipus", "disponible")
+_AGGREGATE_GROUP_FIELDS: Tuple[str, ...] = (
+    "estat",
+    "prioritat",
+    "tipus",
+    "disponible",
+    "data_planificacio",
+    "coincideix_data_avui",
+    "activa_avui",
+)
 
 
 def strip_omplir_placeholders(text_val: str) -> str:
@@ -241,14 +251,38 @@ def build_static_synthesis_system_prompt(
     return "\n\n".join(p for p in parts if p).strip()
 
 
+_STRUCTURED_ROW_KEYS: Tuple[str, ...] = (
+    "ordres",
+    "articles",
+    "vehicles",
+    "eines",
+    "clients",
+    "incidencies",
+    "moviments",
+    "pressupostos",
+    "equip",
+    "garanties",
+)
+
+
 def _compactar_valor(val: Any, *, depth: int = 0, list_limit: int = 15) -> Any:
     if depth > 4:
         return str(val)[:160]
     if isinstance(val, dict):
+        has_nonempty_rows = depth == 0 and any(
+            isinstance(val.get(rk), list) and len(val[rk]) > 0 for rk in _STRUCTURED_ROW_KEYS
+        )
         out: Dict[str, Any] = {}
         for k, v in val.items():
             if k == "_sovereign_meta" or v is None or v == "":
                 continue
+            if depth == 0:
+                if k == "ordres_treball" and "ordres" in val:
+                    continue
+                if k == "total_trobades" and "total" in val:
+                    continue
+                if has_nonempty_rows and k in ("missatge", "resum"):
+                    continue
             out[k] = _compactar_valor(v, depth=depth + 1, list_limit=list_limit)
         return out
     if isinstance(val, list):
@@ -769,6 +803,7 @@ class CopilotEngine:
         active_specs: Sequence[ToolSpec],
         historial: Optional[List[dict]],
         context_extra_str: str,
+        ara_str: str = "",
         router_timeout_s: float,
         deadline: float,
     ) -> Tuple[Optional[List[str]], Optional[List[Dict[str, Any]]], List[Dict[str, str]], bool]:
@@ -782,14 +817,16 @@ class CopilotEngine:
             return None, None, [], True
 
         index_block = self._build_yaml_index_prompt_block(skills_index)
-        tools_brief = "\n".join(f"- {s.name}: {s.description}" for s in active_specs)
+        # Estalvi de ~600 tokens: en `json_schema` GBNF les descripcions de cada eina i argument
+        # ja viatgen dins `router_schema`; no cal duplicar les 38 descripcions en prosa al system prompt.
         router_sys = (
             f"{ROUTER_SYSTEM_PROMPT}\n\n"
-            f"Índex de Skills disponibles:\n{index_block}\n\n"
-            f"Eines autoritzades:\n{tools_brief or '(cap eina operativa)'}"
+            f"Índex de Skills disponibles:\n{index_block}"
         )
 
         user_parts: List[str] = []
+        if ara_str.strip():
+            user_parts.append(f"DATA ACTUAL: {ara_str[:10]}")
         if historial:
             recent_lines: List[str] = []
             for h in historial[-4:]:
@@ -871,7 +908,16 @@ class CopilotEngine:
             # Reintent amb `json_object` si el backend no suporta `json_schema` estricte
             rem_retry = min(5.0, deadline - loop.time())
             if rem_retry >= 2.0:
+                tools_brief = "\n".join(f"- {s.name}: {s.description}" for s in active_specs)
+                fallback_msgs = [
+                    {
+                        "role": "system",
+                        "content": f"{router_sys}\n\nEines autoritzades:\n{tools_brief or '(cap eina operativa)'}",
+                    },
+                    messages[1],
+                ]
                 fallback_payload = dict(payload)
+                fallback_payload["messages"] = apply_qwen3_no_think(model_name, fallback_msgs)
                 fallback_payload["response_format"] = {"type": "json_object"}
                 try:
                     res_json = await vault_tunnel_broker.call_llm_chat(
@@ -1307,6 +1353,7 @@ class CopilotEngine:
                 active_specs=active_specs,
                 historial=historial,
                 context_extra_str=context_extra_str,
+                ara_str=ara_str,
                 router_timeout_s=ctx.harness.router_timeout_s,
                 deadline=deadline,
             )
