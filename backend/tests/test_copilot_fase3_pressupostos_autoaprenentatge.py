@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict
 from zoneinfo import ZoneInfo
@@ -473,10 +474,13 @@ async def test_fase3_pressupost_copilot_autoaprenentatge_recursos_hitl_rbac_i_rl
             assert mo_lines[0]["preu_unitari"] == pytest.approx(48.0)
             assert draft["total_estimat"] is not None and draft["total_estimat"] > 0
 
-            # Verificar que la skill `pressupostos_ia` ha viatjat al prompt del LLM local
+            # Verificar que la skill `pressupostos_ia` ha viatjat al prompt del LLM local amb Qwen3 no-think
             post_calls = [c["body"] for c in wss_a["llm_calls"] if c.get("method") == "POST"]
             assert len(post_calls) == 1
             assert "<skill_pressupostos>" in post_calls[0]["messages"][0]["content"]
+            assert "### glossari_i_criteris" not in post_calls[0]["messages"][0]["content"]
+            assert post_calls[0].get("chat_template_kwargs") == {"enable_thinking": False}
+            assert int(post_calls[0].get("max_tokens") or 0) >= 500
 
             # HITL estricte: 0 pressupostos definitius creats a PostgreSQL sense validació humana
             pres_bd = (
@@ -523,3 +527,223 @@ async def test_fase3_pressupost_copilot_autoaprenentatge_recursos_hitl_rbac_i_rl
             assert d_b["vehicle_proposat"] is None
             assert d_b["eines_proposades"] == []
             assert d_b["operari_proposat"] is None or d_b["operari_proposat"]["id"] != str(op_frigo)
+
+
+@pytest.mark.asyncio
+async def test_fase3_qwen3_reasoning_truncat_cap_503_fals_avis_especialitat_i_filtre_outlier_hores(
+    admin_session: Any, tmp_path: Path
+) -> None:
+    """Reprodueix el log real de producció de LM Studio (`qwen3-4b`, `content: ""`, `reasoning_content`,
+    `finish_reason: "length"`, 358/360 tokens) i verifica:
+    1) Cap 503 fals 'LM Studio/Ollama local no respon a 127.0.0.1:1234' quan el servidor respon HTTP 200.
+    2) Recuperació neta en el reintent sense `json_schema` (Sub-escenari A -> `origen_resum == "llm_local"`).
+    3) Recuperació determinista HITL si el model persisteix truncat en `reasoning_content` (Sub-escenari B).
+    4) Avís HITL quan l'únic operari disponible té una especialitat d'un altre domini (`OBRA_CIVIL` vs elèctric).
+    5) Filtre d'outliers d'hores: un pressupost gran antic de 96 h a baixa similitud no infla les hores.
+    """
+    avui = datetime.now(ZoneInfo("Europe/Madrid")).date()
+    emp_id = uuid.uuid4()
+    tok = f"svlt_qwen3len_{uuid.uuid4().hex[:10]}"
+    disc = tmp_path / f"disc_qwen3_{emp_id.hex[:6]}"
+    inicialitzar_arbre_carpetes_disc(disc)
+
+    boss_id = uuid.uuid4()
+    op_civil = uuid.uuid4()
+    cli_id = uuid.uuid4()
+    mag_id = uuid.uuid4()
+    art_bat = uuid.uuid4()
+    veh_id = uuid.uuid4()
+
+    admin_session.add(
+        Empresa(
+            id=emp_id,
+            nom="SEVALORMANTE",
+            nif="B" + uuid.uuid4().hex[:8].upper(),
+            subdomini="sevm-q3-" + uuid.uuid4().hex[:5],
+            vertical="ELECTRICPRO",
+            pla_subscripcio="ENTERPRISE",
+            estat_pagament="ACTIU",
+            disc_dur_url=f"wss-tunnel://{emp_id}",
+            node_ia_url=f"wss-tunnel://{emp_id}",
+            vault_token=tok,
+            feature_copilot_ia=True,
+            node_ia_actiu=True,
+        )
+    )
+    await admin_session.flush()
+
+    admin_session.add_all(
+        [
+            Usuari(id=boss_id, empresa_id=emp_id, nif="10101010A", nom="Miquel", cognoms="Direcció", rol="BOSS", estat="ACTIU"),
+            Usuari(
+                id=op_civil,
+                empresa_id=emp_id,
+                nif="20202020B",
+                nom="Pau",
+                cognoms="Baixa",
+                rol="OPERARI",
+                estat="ACTIU",
+                especialitat="OBRA_CIVIL",
+                cost_hora_eur=Decimal("42.00"),
+            ),
+            Client(id=cli_id, empresa_id=emp_id, codi="CLI-BAT", rao_social="Client Bateria SL", nif="B99988877"),
+            Magatzem(id=mag_id, empresa_id=emp_id, nom="Magatzem Central", tipus="CENTRAL"),
+            Article(
+                id=art_bat,
+                empresa_id=emp_id,
+                referencia_inventari="BAT-MOD-48V",
+                nom="Mòdul Bateria LFP 48V 5kWh",
+                familia="ELECTRICITAT",
+                unitat_mesura="UNITAT",
+                preu_venda=Decimal("980.00"),
+                estoc_total_actual=Decimal("4.00"),
+                actiu=True,
+            ),
+            Vehicle(
+                id=veh_id,
+                empresa_id=emp_id,
+                matricula="5555-ELE",
+                marca="Iveco",
+                model="Daily",
+                estat="DISPONIBLE",
+                data_proxima_itv=avui + timedelta(days=180),
+            ),
+        ]
+    )
+    await admin_session.commit()
+
+    await save_test_copilot_v4(
+        db=admin_session,
+        empresa_id=emp_id,
+        system_prompt="Ets el Copilot de SEVALORMANTE.",
+        vertical="ELECTRICPRO",
+        disk_a=disc,
+    )
+
+    # Resposta exacta del log real de LM Studio (358 reasoning_tokens, content="", finish_reason="length")
+    truncated_qwen3_resp: Dict[str, Any] = {
+        "id": "chatcmpl-real-qwen3-truncated",
+        "object": "chat.completion",
+        "model": "qwen3-4b",
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "Okay, let's tackle this. The user wants me to prepare the technical justification...",
+                    "tool_calls": [],
+                },
+                "finish_reason": "length",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 900,
+            "completion_tokens": 360,
+            "total_tokens": 1260,
+            "completion_tokens_details": {"reasoning_tokens": 358},
+        },
+    }
+
+    mode_holder = {"mode": "recover_on_retry"}
+
+    def _qwen3_reply_builder(req_body: Dict[str, Any]) -> Dict[str, Any]:
+        # 1a crida amb json_schema -> sempre simula truncament reasoning_content real de Qwen3
+        if "response_format" in req_body:
+            return truncated_qwen3_resp
+        if mode_holder["mode"] == "recover_on_retry":
+            return {
+                "id": "chatcmpl-retry-ok",
+                "object": "chat.completion",
+                "model": req_body.get("model", "qwen3-4b"),
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": "Intervenció elèctrica per a reparació i verificació de bateria 48V amb substitució de mòdul i proves de seguretat.",
+                        },
+                    }
+                ],
+            }
+        # Mode persistentment truncat fins i tot en text pla
+        return truncated_qwen3_resp
+
+    headers_boss = {"Authorization": f"Bearer {_jwt(boss_id, emp_id, 'BOSS')}"}
+
+    async with live_empresa_wss_context(
+        emp_id, tok, disc, model_name="qwen3-4b", reply_builder=_qwen3_reply_builder
+    ) as wss_ctx:
+        await sincronitzar_entitats_empresa_al_disc(
+            admin_session,
+            emp_id,
+            categories=["clients", "operaris", "vehicles", "magatzem_articles", "magatzem_eines"],
+            only_missing=False,
+        )
+
+        # Pressupost gran antic de 96 h amb similitud moderada (outlier que NO ha d'inflar les hores)
+        await SovereignStorageGateway.desar_entitat_json(
+            admin_session,
+            emp_id,
+            "pressupostos",
+            str(uuid.uuid4()),
+            {
+                "id": str(uuid.uuid4()),
+                "numero": "P-2025/099",
+                "titol": "Instal·lació elèctrica nau industrial completa i bateria",
+                "descripcio": "Quadres generals, escomesa, cablejat complet de nau i sala de bateries",
+                "estat": "APROVAT",
+                "linies": [
+                    {"operari_id": str(op_civil), "tipus_linia": "MA_OBRA", "concepte": "Mà d'obra nau", "quantitat": 96.0, "preu_unitari": 42.0},
+                ],
+                "total": 4032.0,
+            },
+        )
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            # Sub-escenari A: 1a crida truncada en reasoning_content -> reintent text pla -> 200 OK!
+            r_a = await ac.post(
+                "/api/v1/gestio/pressupostos/generar-ia",
+                json={
+                    "titol": "Reparació Bateria",
+                    "descripcio": "Reparació de mòdul de bateria en instal·lació elèctrica 48V",
+                    "client_id": str(cli_id),
+                    "data_prevista": avui.isoformat(),
+                },
+                headers=headers_boss,
+            )
+            assert r_a.status_code == 200, r_a.text
+            d_a = r_a.json()["draft"]
+            assert d_a["aprenentatge_historic"]["origen_resum"] == "llm_local"
+            assert "bateria" in (d_a["resum_tecnic"] or "").lower()
+            # Avís HITL: l'únic operari és OBRA_CIVIL en una feina d'ELECTRICITAT_SOLAR
+            assert d_a["operari_proposat"]["id"] == str(op_civil)
+            assert d_a["operari_proposat"]["especialitat_coincident"] is False
+            assert "avís HITL" in d_a["operari_proposat"]["motiu"]
+            # Filtre d'outlier: les 96 h de la nau industrial NO s'han d'heretar com a 58 h ni 96 h
+            assert d_a["hores_proposades"] is not None and d_a["hores_proposades"] <= 10.0
+
+            # Sub-escenari B: fins i tot el reintent queda truncat en reasoning_content -> 200 OK determinista HITL (cap 503 fals!)
+            mode_holder["mode"] = "always_truncated"
+            r_b = await ac.post(
+                "/api/v1/gestio/pressupostos/generar-ia",
+                json={
+                    "titol": "Reparació Bateria",
+                    "descripcio": "Reparació de mòdul de bateria en instal·lació elèctrica 48V",
+                    "client_id": str(cli_id),
+                    "data_prevista": avui.isoformat(),
+                },
+                headers=headers_boss,
+            )
+            assert r_b.status_code == 200, r_b.text
+            d_b = r_b.json()["draft"]
+            assert d_b["aprenentatge_historic"]["origen_resum"] == "determinista_per_truncament_reasoning"
+            assert d_b["resum_tecnic"] and "Reparació Bateria" in d_b["resum_tecnic"]
+            assert d_b["vehicle_proposat"]["matricula"] == "5555-ELE"
+            assert any(lin.get("article_id") == str(art_bat) for lin in d_b["linies"])
+
+            # Confirmar que tots els POSTs cap a qwen3-4b portaven `chat_template_kwargs.enable_thinking = False`
+            post_bodies = [c["body"] for c in wss_ctx["llm_calls"] if c.get("method") == "POST"]
+            assert len(post_bodies) >= 4
+            assert all(b.get("chat_template_kwargs") == {"enable_thinking": False} for b in post_bodies)

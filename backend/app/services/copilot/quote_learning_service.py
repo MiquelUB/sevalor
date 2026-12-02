@@ -48,7 +48,12 @@ from app.services.copilot.sovereign_loader import (
     load_copilot_index,
     load_skills_bodies,
 )
-from app.services.llm_utils import apply_qwen3_no_think, sanitize_llm_text, strip_think
+from app.services.llm_utils import (
+    apply_qwen3_no_think,
+    apply_qwen3_no_think_payload,
+    extract_choice_content_and_meta,
+    sanitize_llm_text,
+)
 from app.services.sovereign_storage import SovereignStorageGateway
 from app.services.vault_tunnel import (
     VaultTunnelError,
@@ -211,7 +216,7 @@ def _extract_explicit_quantity(prompt_norm: str, item_tokens: Set[str]) -> Optio
 
 
 def _extract_quote_hours(quote: Dict[str, Any]) -> Optional[float]:
-    """Extreu les hores totals de mà d'obra d'un pressupost anterior real."""
+    """Extreu les hores totals de mà d'obra d'un pressupost anterior real (excloent sempre materials)."""
     linies = quote.get("linies")
     if not isinstance(linies, list):
         return None
@@ -220,6 +225,8 @@ def _extract_quote_hours(quote: Dict[str, Any]) -> Optional[float]:
         if not isinstance(lin, dict):
             continue
         tipus = str(lin.get("tipus_linia") or "").upper()
+        if tipus in ("MATERIAL", "DESPLACAMENT", "VEHICLE", "EINA") or lin.get("article_id"):
+            continue
         concepte_n = _norm(str(lin.get("concepte") or ""))
         if tipus == "MA_OBRA" or lin.get("operari_id") or "ma d obra" in concepte_n or "hores" in concepte_n:
             try:
@@ -296,8 +303,8 @@ async def _call_local_quote_llm(
     system_prompt: str,
     user_prompt: str,
     budget_s: float,
-) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """Executa 1 sola crida local via WSS (amb `json_schema` i degradació neta a text pla)."""
+) -> Tuple[Optional[Dict[str, Any]], Optional[str], Dict[str, Any]]:
+    """Executa inferència local via WSS amb `enable_thinking=False` i recuperació neta si Qwen3 trunca `reasoning_content`."""
     model_name = (configured_model or "").strip()
     if not model_name:
         try:
@@ -311,84 +318,124 @@ async def _call_local_quote_llm(
         except Exception:
             model_name = "qwen3-4b"
 
-    messages = apply_qwen3_no_think(
-        model_name,
-        [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-    )
-    payload: Dict[str, Any] = {
+    meta: Dict[str, Any] = {
+        "llm_responded": False,
+        "hit_length": False,
+        "reasoning_only": False,
         "model": model_name,
-        "messages": messages,
-        "temperature": 0.15,
-        "max_tokens": 360,
-        "response_format": {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "sevalor_quote_proposal",
-                "strict": True,
-                "schema": _build_quote_llm_schema(),
-            },
-        },
     }
 
-    async def _invoke(req_payload: Dict[str, Any], timeout_val: float) -> Optional[str]:
+    base_messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+    payload: Dict[str, Any] = apply_qwen3_no_think_payload(
+        model_name,
+        {
+            "model": model_name,
+            "messages": base_messages,
+            "temperature": 0.15,
+            "max_tokens": 520,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "sevalor_quote_proposal",
+                    "strict": True,
+                    "schema": _build_quote_llm_schema(),
+                },
+            },
+        },
+    )
+
+    async def _invoke(req_payload: Dict[str, Any], timeout_val: float) -> Tuple[Optional[str], bool, bool]:
         res = await vault_tunnel_broker.call_llm_chat(
             target_key, req_payload, timeout=timeout_val, priority="HIGH"
         )
-        choices = res.get("choices", [])
-        if not choices:
-            return None
-        raw_content = str(((choices[0] or {}).get("message") or {}).get("content") or "").strip()
-        return strip_think(raw_content) or raw_content or None
+        meta["llm_responded"] = True
+        return extract_choice_content_and_meta(res)
 
-    raw_text: Optional[str] = None
-    try:
-        raw_text = await _invoke(payload, budget_s)
-    except VaultTunnelTimeoutError:
-        raise
-    except VaultTunnelRemoteError as exc:
-        if exc.code == "LLM_OFFLINE":
-            return None, None
-        # Model no carregat o backend sense suport `json_schema`: reintent amb model viu / text net
-        live_model = model_name
+    async def _pick_live_models() -> List[str]:
         try:
             m_res = await vault_tunnel_broker.call_llm_models(target_key, timeout=4.0)
-            loaded = [
+            return [
                 str(m.get("id"))
                 for m in m_res.get("data", [])
                 if isinstance(m, dict) and m.get("id") and "embed" not in str(m.get("id")).lower()
             ]
-            text_only = [m for m in loaded if "-vl-" not in m.lower() and "vision" not in m.lower()]
-            if text_only:
-                live_model = text_only[0]
-            elif loaded:
-                live_model = loaded[0]
         except Exception:
-            pass
+            return []
 
-        retry_payload = dict(payload)
-        retry_payload["model"] = live_model
-        retry_payload.pop("response_format", None)
-        retry_payload["messages"] = apply_qwen3_no_think(
-            live_model,
-            [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-        )
+    raw_text: Optional[str] = None
+    try:
+        raw_text, hit_len, reasoning_only = await _invoke(payload, budget_s)
+        meta["hit_length"] = hit_len
+        meta["reasoning_only"] = reasoning_only
+
+        # Cas real Qwen3 + LM Studio: HTTP 200 OK però `content == ""` perquè ha cremat `max_tokens`
+        # dins `reasoning_content` (`finish_reason == "length"`). Reintentem en text pla curt (i si hi
+        # ha un model no-raonador carregat, el prioritzem per no perdre 30s més pensant).
+        if not raw_text and (reasoning_only or hit_len):
+            logger.warning(
+                "Quote LLM resposta buida per reasoning_content/length (model=%s, hit_length=%s, reasoning_only=%s). Reintentant sense json_schema.",
+                model_name,
+                hit_len,
+                reasoning_only,
+            )
+            loaded_models = await _pick_live_models()
+            non_thinking = [m for m in loaded_models if "qwen3" not in m.lower() and "r1" not in m.lower()]
+            retry_model = non_thinking[0] if non_thinking else model_name
+            meta["model"] = retry_model
+            retry_plain = apply_qwen3_no_think_payload(
+                retry_model,
+                {
+                    "model": retry_model,
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": "Ets l'assistent tècnic de pressupostos. Respon directament en català en 2-3 frases curtes amb la justificació tècnica dels treballs, sense raonament previ.",
+                        },
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "temperature": 0.15,
+                    "max_tokens": 640,
+                },
+            )
+            try:
+                raw_text, hit_len_r, reasoning_only_r = await _invoke(retry_plain, min(budget_s, 45.0))
+                meta["hit_length"] = meta["hit_length"] or hit_len_r
+                meta["reasoning_only"] = reasoning_only_r if not raw_text else False
+            except VaultTunnelError:
+                pass
+    except VaultTunnelTimeoutError:
+        raise
+    except VaultTunnelRemoteError as exc:
+        if exc.code == "LLM_OFFLINE":
+            return None, None, meta
+        # Model no carregat o backend sense suport `json_schema` / `chat_template_kwargs`: reintent net
+        loaded = await _pick_live_models()
+        text_only = [m for m in loaded if "-vl-" not in m.lower() and "vision" not in m.lower()]
+        live_model = text_only[0] if text_only else (loaded[0] if loaded else model_name)
+        meta["model"] = live_model
+
+        retry_payload: Dict[str, Any] = {
+            "model": live_model,
+            "messages": apply_qwen3_no_think(live_model, base_messages),
+            "temperature": 0.15,
+            "max_tokens": 520,
+        }
         try:
-            raw_text = await _invoke(retry_payload, min(budget_s, 55.0))
+            raw_text, hit_len_r, reasoning_only_r = await _invoke(retry_payload, min(budget_s, 55.0))
+            meta["hit_length"] = hit_len_r
+            meta["reasoning_only"] = reasoning_only_r
         except VaultTunnelTimeoutError:
             raise
         except VaultTunnelError:
-            return None, None
+            return None, None, meta
     except VaultTunnelError:
-        return None, None
+        return None, None, meta
 
     if not raw_text:
-        return None, None
+        return None, None, meta
 
     cleaned = raw_text.strip()
     if cleaned.startswith("```"):
@@ -398,18 +445,18 @@ async def _call_local_quote_llm(
     try:
         parsed = json.loads(cleaned)
         if isinstance(parsed, dict):
-            return parsed, str(parsed.get("resum_tecnic") or "").strip() or None
+            return parsed, str(parsed.get("resum_tecnic") or "").strip() or None, meta
     except json.JSONDecodeError:
         m_obj = re.search(r"\{[\s\S]*\}", cleaned)
         if m_obj:
             try:
                 parsed = json.loads(m_obj.group(0))
                 if isinstance(parsed, dict):
-                    return parsed, str(parsed.get("resum_tecnic") or "").strip() or None
+                    return parsed, str(parsed.get("resum_tecnic") or "").strip() or None, meta
             except json.JSONDecodeError:
                 pass
 
-    return None, cleaned
+    return None, cleaned, meta
 
 
 async def generar_proposta_pressupost_autoaprenentatge(
@@ -489,9 +536,8 @@ async def generar_proposta_pressupost_autoaprenentatge(
         )
 
     # 1. Lectures del disc sobirà en paral·lel pur WSS (`db=None` -> zero concurrència asyncpg)
-    wanted_skills = [
-        sid for sid in ("pressupostos_ia", "glossari_i_criteris") if sid in idx_ctx.skills_by_id
-    ]
+    # Carreguem només `pressupostos_ia` (evitant bolcar tot el glossari general, estalvi ~650 tokens d'entrada)
+    wanted_skills = ["pressupostos_ia"] if "pressupostos_ia" in idx_ctx.skills_by_id else []
     (
         articles_res,
         eines_res,
@@ -940,7 +986,7 @@ async def generar_proposta_pressupost_autoaprenentatge(
         if oid:
             hist_op_weights[oid] = hist_op_weights.get(oid, 0.0) + sc
 
-    op_candidates: List[Tuple[float, Dict[str, Any], str]] = []
+    op_candidates: List[Tuple[float, Dict[str, Any], str, bool]] = []
     field_roles = {"OPERARI", "CAP_DE_COLLA", "ENGINYER"}
     has_field_ops = any(str(u.get("rol") or "").upper() in field_roles for u in operaris_disc)
 
@@ -962,16 +1008,25 @@ async def generar_proposta_pressupost_autoaprenentatge(
         op_dom = _match_operari_domain(esp_raw)
         sc_op = 1.0
         reasons: List[str] = []
+        esp_match = False
 
         if query_domains and op_dom and op_dom in query_domains:
-            sc_op += 5.0 if op_dom == query_domains[0] else 3.0
+            sc_op += 6.0 if op_dom == query_domains[0] else 3.5
             reasons.append(f"especialitat {esp_raw}")
+            esp_match = True
         elif esp_raw and any(tok in _norm(esp_raw) for tok in all_query_tokens):
-            sc_op += 4.5
+            sc_op += 5.0
             reasons.append(f"especialitat {esp_raw}")
+            esp_match = True
+        elif query_domains and op_dom and op_dom not in query_domains:
+            # Penalitza especialitats explícitament d'un altre domini (ex: OBRA_CIVIL en feina d'ELECTRICITAT)
+            sc_op -= 2.0
+            reasons.append(
+                f"avís HITL: especialitat {esp_raw} diferent del domini {query_domains[0].lower().replace('_', '/')}"
+            )
 
         if uid in hist_op_weights:
-            sc_op += min(3.5, 1.5 + hist_op_weights[uid])
+            sc_op += min(3.0, 1.0 + hist_op_weights[uid])
             reasons.append("experiència en feines similars")
 
         load_day = operari_load_today.get(uid, 0)
@@ -981,12 +1036,14 @@ async def generar_proposta_pressupost_autoaprenentatge(
         else:
             sc_op -= min(1.5, load_day * 0.4)
 
-        op_candidates.append((round(sc_op, 3), u, ", ".join(reasons) or "tècnic actiu disponible"))
+        op_candidates.append(
+            (round(sc_op, 3), u, ", ".join(reasons) or "tècnic actiu disponible", esp_match)
+        )
     op_candidates.sort(key=lambda x: -x[0])
 
     operari_proposat: Optional[Dict[str, Any]] = None
     if op_candidates:
-        _, best_u, best_u_mot = op_candidates[0]
+        _, best_u, best_u_mot, best_u_match = op_candidates[0]
         nom_comp = f"{best_u.get('nom') or ''} {best_u.get('cognoms') or ''}".strip() or "Tècnic"
         raw_cost_h = best_u.get("cost_hora_eur")
         if raw_cost_h is None and barema_cfg.get("preu_hora_normal_eur"):
@@ -997,23 +1054,29 @@ async def generar_proposta_pressupost_autoaprenentatge(
             "nom_complet": nom_comp,
             "rol": best_u.get("rol") or "OPERARI",
             "especialitat": best_u.get("especialitat"),
+            "especialitat_coincident": best_u_match if query_domains else True,
             "cost_hora_eur": cost_h_vis,
             "carrega_dia_ots": operari_load_today.get(str(best_u.get("id")), 0),
             "motiu": best_u_mot,
         }
 
     # 8. Autoaprenentatge d'hores de treball proposades (pressupostos previs + OTs tancades reals)
+    # Descartem outliers extrems (> 40 h) quan la similitud és moderada/baixa (< 0.70) i ponderem amb sc^2
     quote_hours_samples: List[Tuple[float, float]] = []
     for sc, pq in top_similar_quotes:
+        if sc < 0.35:
+            continue
         qh = _extract_quote_hours(pq)
-        if qh is not None:
-            quote_hours_samples.append((sc, qh))
+        if qh is not None and not (qh > 40.0 and sc < 0.70):
+            quote_hours_samples.append((sc * sc, qh))
 
     ot_hours_samples: List[Tuple[float, float]] = []
     for sc, o in top_similar_ots:
+        if sc < 0.35:
+            continue
         oh = _extract_ot_real_hours(o, audit_by_ot)
-        if oh is not None:
-            ot_hours_samples.append((sc, oh))
+        if oh is not None and not (oh > 40.0 and sc < 0.70):
+            ot_hours_samples.append((sc * sc, oh))
 
     hores_proposades: Optional[float] = None
     origen_hores = "sense_historic"
@@ -1078,64 +1141,65 @@ async def generar_proposta_pressupost_autoaprenentatge(
         for sc, pq in top_similar_quotes[:3]
     ]
 
-    # 10. Única inferència LLM local (compacta, Zero Hallucination, budget 65-78s)
+    # 10. Única inferència LLM local (compacta < 850 prompt tokens, Zero Hallucination, budget 65-78s)
     budget_s = min(
         max(65.0, float(getattr(cfg_copilot, "timeout_budget_s", None) or 65.0)),
         78.0,
     )
-    first_para = (cfg_copilot.body or "").strip().split("\n\n")[0].strip()[:450]
+    first_para = (cfg_copilot.body or "").strip().split("\n\n")[0].strip()[:260]
     sys_llm = (
         f"{first_para}\n\n"
         "Ets l'assistent de pressupostos HITL de l'empresa. "
-        "Retorna JSON amb `resum_tecnic` (màxim 4 línies en català clar per al client), "
+        "Retorna JSON amb `resum_tecnic` (màxim 3 frases curtes en català clar per al client), "
         "`hores_proposades`, `termini_execucio`, `notes_exclusions` i només IDs exactes dels candidats proporcionats."
     )
     if skill_pressupostos_body:
-        sys_llm += f"\n\n<skill_pressupostos>\n{skill_pressupostos_body[:1600]}\n</skill_pressupostos>"
+        sys_llm += f"\n\n<skill_pressupostos>\n{skill_pressupostos_body[:900]}\n</skill_pressupostos>"
 
     compact_ctx = {
         "titol": titol_clean,
-        "descripcio": desc_clean,
-        "pressupostos_anteriors_similars": [
+        "descripcio": desc_clean[:600],
+        "pressupostos_similars": [
             {
-                "numero": p["numero"],
+                "num": p["numero"],
                 "titol": p["titol"],
-                "similitud_pct": p["similitud_pct"],
-                "hores": p["hores_ma_obra"],
+                "sim_pct": p["similitud_pct"],
+                "h": p["hores_ma_obra"],
             }
             for p in pressupostos_similars_resum
         ],
         "ots_tancades_similars": len(top_similar_ots),
-        "hores_apreses_calculades": hores_proposades,
-        "articles_candidats": [
+        "hores_apreses": hores_proposades,
+        "articles": [
             {"id": str(c["article"].get("id") or ""), "nom": c["article"].get("nom"), "qt": c["quantitat"]}
             for c in ordered_articles[:8]
         ],
-        "eines_disponibles": [
+        "eines": [
             {"id": e["id"], "nom": e["nom"]} for e in eines_proposades
         ],
-        "vehicle_lliure": (
+        "vehicle": (
             {"id": vehicle_proposat["id"], "nom": vehicle_proposat["nom_complet"]}
             if vehicle_proposat
             else None
         ),
-        "operari_especialista": (
+        "operari": (
             {
                 "id": operari_proposat["id"],
                 "nom": operari_proposat["nom_complet"],
-                "especialitat": operari_proposat["especialitat"],
+                "esp": operari_proposat["especialitat"],
+                "esp_ok": operari_proposat.get("especialitat_coincident", True),
             }
             if operari_proposat
             else None
         ),
     }
     user_llm = (
-        f"Prepara la justificació tècnica i valida els recursos per a aquest pressupost:\n"
+        f"Redacta la justificació tècnica en català i valida els recursos:\n"
         f"{json.dumps(compact_ctx, ensure_ascii=False)}"
     )
 
     try:
-        llm_json, llm_summary = await _call_local_quote_llm(
+        llm_json, llm_summary, llm_meta = await _call_local_quote_llm(
             target_key=target_key,
             configured_model=cfg_copilot.effective_chat_model,
             system_prompt=sys_llm,
@@ -1154,30 +1218,68 @@ async def generar_proposta_pressupost_autoaprenentatge(
             },
         ) from exc
 
+    origen_resum = "llm_local"
     if llm_summary is None:
-        models_vius: List[str] = []
-        llm_port_ok = False
-        try:
-            m_probe = await vault_tunnel_broker.call_llm_models(target_key, timeout=3.5)
-            llm_port_ok = True
-            models_vius = [
-                str(m.get("id"))
-                for m in m_probe.get("data", [])
-                if isinstance(m, dict) and m.get("id") and "embed" not in str(m.get("id")).lower()
+        if llm_meta.get("llm_responded"):
+            # LM Studio HA RESPOST HTTP 200 OK, però el model raonador (p.ex. Qwen3) ha consumit tots
+            # els tokens dins `reasoning_content` deixant `content` buit (`finish_reason == "length"`).
+            # Mai enganyem l'usuari amb un 503 fals "LM Studio no respon": construïm un resum tècnic
+            # determinista amb els recursos reals calculats perquè el flux HITL continuï operatiu!
+            origen_resum = "determinista_per_truncament_reasoning"
+            parts_det: List[str] = [
+                f"Proposta tècnica per a «{titol_clean or prompt_eff[:80]}» basada en dades reals del disc de l'empresa."
             ]
-        except Exception:
-            pass
+            if ordered_articles:
+                noms_m = ", ".join(str(c["article"].get("nom") or "material") for c in ordered_articles[:4])
+                parts_det.append(f"Materials seleccionats del catàleg: {noms_m}.")
+            recursos_bits: List[str] = []
+            if operari_proposat:
+                recursos_bits.append(
+                    f"tècnic {operari_proposat['nom_complet']}"
+                    + (f" ({operari_proposat['especialitat']})" if operari_proposat.get("especialitat") else "")
+                )
+            if hores_proposades is not None:
+                recursos_bits.append(f"{hores_proposades:g} h estimades")
+            if vehicle_proposat:
+                recursos_bits.append(f"vehicle lliure {vehicle_proposat['nom_complet']}")
+            if eines_proposades:
+                recursos_bits.append(f"{len(eines_proposades)} eines disponibles")
+            if recursos_bits:
+                parts_det.append("Recursos operatius proposats (revisables HITL): " + ", ".join(recursos_bits) + ".")
+            llm_summary = " ".join(parts_det)
+        else:
+            models_vius: List[str] = []
+            llm_port_ok = False
+            try:
+                m_probe = await vault_tunnel_broker.call_llm_models(target_key, timeout=3.5)
+                llm_port_ok = True
+                models_vius = [
+                    str(m.get("id"))
+                    for m in m_probe.get("data", [])
+                    if isinstance(m, dict) and m.get("id") and "embed" not in str(m.get("id")).lower()
+                ]
+            except Exception:
+                pass
 
-        msg_503 = (
-            "LM Studio al PC de l'empresa respon al port 1234, però no té cap model de xat carregat en memòria. "
-            "Carrega un model a LM Studio i torna-ho a provar."
-            if (llm_port_ok and not models_vius)
-            else "El PC de l'empresa està connectat, però LM Studio/Ollama local no respon a 127.0.0.1:1234 (comprova que 'Local Server' estigui iniciat). Zero fallback a Hetzner."
-        )
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={"code": "NODE_IA_OFFLINE", "message": msg_503},
-        )
+            if not llm_port_ok:
+                msg_503 = (
+                    "El PC de l'empresa està connectat, però LM Studio/Ollama local no respon a 127.0.0.1:1234 "
+                    "(comprova que 'Local Server' estigui iniciat). Zero fallback a Hetzner."
+                )
+            elif not models_vius:
+                msg_503 = (
+                    "LM Studio al PC de l'empresa respon al port 1234, però no té cap model de xat carregat en memòria. "
+                    "Carrega un model a LM Studio i torna-ho a provar."
+                )
+            else:
+                msg_503 = (
+                    f"LM Studio respon al port 1234 amb models carregats ({', '.join(models_vius[:3])}), "
+                    "però no ha retornat resposta vàlida en la inferència. Revisa els logs de LM Studio."
+                )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"code": "NODE_IA_OFFLINE", "message": msg_503},
+            )
 
     # 11. Refinament estricte (Grounding 100% contra UUIDs reals — cap al·lucinació possible)
     termini_suggerit: Optional[str] = None
@@ -1292,6 +1394,8 @@ async def generar_proposta_pressupost_autoaprenentatge(
         "domini_detectat": query_domains[0] if query_domains else None,
         "pressupostos_referencia": pressupostos_similars_resum,
         "skill_pressupostos_activa": bool(skill_pressupostos_body),
+        "origen_resum": origen_resum,
+        "llm_model": llm_meta.get("model"),
     }
 
     draft_payload: Dict[str, Any] = {

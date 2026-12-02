@@ -57,7 +57,9 @@ from app.services.copilot.tools_registry import (
 )
 from app.services.llm_utils import (
     apply_qwen3_no_think,
+    apply_qwen3_no_think_payload,
     escape_data_block,
+    extract_choice_content_and_meta,
     extract_whitelisted_numbers,
     sanitize_llm_text,
     strip_think,
@@ -858,20 +860,23 @@ class CopilotEngine:
             max_skills=3,
             max_calls=3,
         )
-        payload: Dict[str, Any] = {
-            "model": model_name,
-            "messages": apply_qwen3_no_think(model_name, messages),
-            "temperature": 0.0,
-            "max_tokens": 320,
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "sevalor_skill_router",
-                    "strict": True,
-                    "schema": router_schema,
+        payload: Dict[str, Any] = apply_qwen3_no_think_payload(
+            model_name,
+            {
+                "model": model_name,
+                "messages": messages,
+                "temperature": 0.0,
+                "max_tokens": 360,
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "sevalor_skill_router",
+                        "strict": True,
+                        "schema": router_schema,
+                    },
                 },
             },
-        }
+        )
 
         res_json: Optional[Dict[str, Any]] = None
         try:
@@ -917,6 +922,7 @@ class CopilotEngine:
                     messages[1],
                 ]
                 fallback_payload = dict(payload)
+                fallback_payload.pop("chat_template_kwargs", None)
                 fallback_payload["messages"] = apply_qwen3_no_think(model_name, fallback_msgs)
                 fallback_payload["response_format"] = {"type": "json_object"}
                 try:
@@ -932,16 +938,22 @@ class CopilotEngine:
         except VaultTunnelError:
             return None, None, [], False
 
-        choices = (res_json or {}).get("choices", [])
-        if not choices:
+        router_text, router_hit_len, router_reasoning_only = extract_choice_content_and_meta(res_json)
+        if not router_text:
+            logger.warning(
+                "Router v4 resposta buida (model=%s, hit_length=%s, reasoning_only=%s).",
+                model_name,
+                router_hit_len,
+                router_reasoning_only,
+            )
             return None, None, [], False
-        msg0 = (choices[0] or {}).get("message") or {}
-        parsed = _parse_skill_router_json(str(msg0.get("content") or ""))
+        parsed = _parse_skill_router_json(router_text)
         if parsed is None:
+            choices = (res_json or {}).get("choices", [])
             logger.warning(
                 "Router v4 JSON invàlid o truncat (model=%s, finish_reason=%s).",
                 model_name,
-                (choices[0] or {}).get("finish_reason"),
+                (choices[0] or {}).get("finish_reason") if choices else None,
             )
             return None, None, [], False
         skills_sel, calls_sel, assets_sel = parsed
@@ -975,29 +987,29 @@ class CopilotEngine:
             f"<skills_actives>\n{guidelines}\n</skills_actives>\n\n"
             f"Pregunta: {sanitize_llm_text(pregunta, max_length=600)}"
         )
-        payload: Dict[str, Any] = {
-            "model": model_name,
-            "messages": apply_qwen3_no_think(
-                model_name,
-                [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}],
-            ),
-            "temperature": 0.0,
-            "max_tokens": 280,
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "sevalor_skill_tool_calls",
-                    "strict": True,
-                    "schema": build_router_json_schema(specs, max_calls=3),
+        payload: Dict[str, Any] = apply_qwen3_no_think_payload(
+            model_name,
+            {
+                "model": model_name,
+                "messages": [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}],
+                "temperature": 0.0,
+                "max_tokens": 320,
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "sevalor_skill_tool_calls",
+                        "strict": True,
+                        "schema": build_router_json_schema(specs, max_calls=3),
+                    },
                 },
             },
-        }
+        )
         try:
             res_json = await vault_tunnel_broker.call_llm_chat(target_key, payload, timeout=rem)
-            choices = res_json.get("choices", [])
-            if not choices:
+            param_text, _, _ = extract_choice_content_and_meta(res_json)
+            if not param_text:
                 return None
-            parsed = _parse_skill_router_json(str(((choices[0] or {}).get("message") or {}).get("content") or ""))
+            parsed = _parse_skill_router_json(param_text)
             return parsed[1] if parsed is not None else None
         except VaultTunnelError:
             return None
@@ -1076,12 +1088,15 @@ class CopilotEngine:
 
         messages.append({"role": "user", "content": "\n\n".join(user_blocks)})
 
-        payload: Dict[str, Any] = {
-            "model": model_name,
-            "messages": apply_qwen3_no_think(model_name, messages),
-            "temperature": 0.2,
-            "max_tokens": max(250, min(int(max_tokens or 700), 1500)),
-        }
+        payload: Dict[str, Any] = apply_qwen3_no_think_payload(
+            model_name,
+            {
+                "model": model_name,
+                "messages": messages,
+                "temperature": 0.2,
+                "max_tokens": max(250, min(int(max_tokens or 700), 1500)),
+            },
+        )
 
         try:
             res_json = await vault_tunnel_broker.call_llm_chat(
@@ -1115,16 +1130,45 @@ class CopilotEngine:
                     ],
                     cause=exc,
                 )
-            return None, False
+            # Reintent net sense `chat_template_kwargs` si un servidor antic el rebutja amb 400
+            rem_retry = deadline - loop.time()
+            if "chat_template_kwargs" in payload and rem_retry >= 3.0:
+                retry_p = dict(payload)
+                retry_p.pop("chat_template_kwargs", None)
+                try:
+                    res_json = await vault_tunnel_broker.call_llm_chat(
+                        target_key, retry_p, timeout=rem_retry
+                    )
+                except VaultTunnelTimeoutError:
+                    return None, True
+                except VaultTunnelError:
+                    return None, False
+            else:
+                return None, False
         except VaultTunnelError:
             return None, False
 
-        choices = res_json.get("choices", [])
-        if not choices:
-            return None, False
-        msg = (choices[0] or {}).get("message") or {}
-        cleaned = strip_think(str(msg.get("content") or ""))
-        return (cleaned or None), False
+        cleaned, hit_len, reasoning_only = extract_choice_content_and_meta(res_json)
+        if not cleaned and reasoning_only:
+            logger.warning(
+                "Síntesi v4 truncada en reasoning_content (model=%s, hit_length=%s).",
+                model_name,
+                hit_len,
+            )
+            rem_retry = deadline - loop.time()
+            if rem_retry >= 5.0:
+                retry_p = dict(payload)
+                retry_p["max_tokens"] = max(int(payload.get("max_tokens", 700)), 1024)
+                try:
+                    res_retry = await vault_tunnel_broker.call_llm_chat(
+                        target_key, retry_p, timeout=rem_retry
+                    )
+                    cleaned, _, _ = extract_choice_content_and_meta(res_retry)
+                except VaultTunnelTimeoutError:
+                    return None, True
+                except VaultTunnelError:
+                    pass
+        return cleaned, False
 
     async def _registrar_auditoria_copilot(
         self,

@@ -353,3 +353,53 @@ def apply_qwen3_no_think(
                 msg["content"] = f"{content.rstrip()}\n/no_think"
             break
     return msg_list
+
+
+def apply_qwen3_no_think_payload(
+    model_name: Optional[str],
+    payload: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Desactiva el mode thinking de Qwen3 tant a nivell de plantilla (`chat_template_kwargs`) com de prompt (`/no_think`).
+
+    En LM Studio / llama.cpp amb Qwen3 + `response_format: json_schema`, només afegir `/no_think`
+    al text pot ser ignorat i consumir el 100% de `max_tokens` dins `reasoning_content` deixant
+    `content: ""` (`finish_reason: "length"`). Enviar `chat_template_kwargs.enable_thinking = False`
+    inhibeix el canal de raonament a nivell de motor Jinja preservant intacte `messages[0]` (KV-Cache).
+    """
+    out: Dict[str, Any] = dict(payload)
+    if "messages" in out and isinstance(out["messages"], list):
+        out["messages"] = apply_qwen3_no_think(model_name, out["messages"])
+    if "qwen3" in (model_name or "").lower():
+        existing_kwargs = out.get("chat_template_kwargs")
+        merged_kwargs: Dict[str, Any] = dict(existing_kwargs) if isinstance(existing_kwargs, dict) else {}
+        merged_kwargs.setdefault("enable_thinking", False)
+        out["chat_template_kwargs"] = merged_kwargs
+    return out
+
+
+def extract_choice_content_and_meta(
+    res: Optional[Dict[str, Any]],
+) -> Tuple[Optional[str], bool, bool]:
+    """Extreu `(content_net, hit_length_limit, had_reasoning_only)` d'una resposta OpenAI-compatible.
+
+    Distingeix una resposta buida perquè el model ha consumit tots els tokens pensant
+    (`reasoning_content` no buit o `<think>` sense tancar + `finish_reason == "length"`)
+    d'un servidor LLM apagat.
+    """
+    if not isinstance(res, dict):
+        return None, False, False
+    choices = res.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return None, False, False
+    choice0: Dict[str, Any] = choices[0] if isinstance(choices[0], dict) else {}
+    msg_raw = choice0.get("message")
+    msg: Dict[str, Any] = msg_raw if isinstance(msg_raw, dict) else {}
+    raw_content = str(msg.get("content") or "").strip()
+    reasoning_txt = str(msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
+    finish_reason = str(choice0.get("finish_reason") or "").strip().lower()
+    cleaned = strip_think(raw_content)
+    hit_length = finish_reason == "length"
+    had_reasoning_only = (not cleaned) and (
+        bool(reasoning_txt) or "<think>" in raw_content.lower()
+    )
+    return (cleaned or None), hit_length, had_reasoning_only
