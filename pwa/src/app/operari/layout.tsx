@@ -16,11 +16,21 @@ import {
   Volume2,
   QrCode,
   Camera,
+  Navigation,
 } from "lucide-react";
 import CopilotWidget from "@/components/CopilotWidget";
 import NotificationCenter from "@/components/operari/NotificationCenter";
 import ControlHorariBar from "@/components/operari/ControlHorariBar";
-import { apiFetch, setAuthToken } from "@/lib/api";
+import { setAuthToken } from "@/lib/api";
+import { calcularDistanciaMetres } from "@/lib/geo";
+import {
+  EstatTrackingGPS,
+  PosicioGPSCapturada,
+  drenarPosicioPendentOffline,
+  enviarPosicioGpsAlServidor,
+  esCoordenadaGPSValida,
+  obtenirPosicioGPSResilient,
+} from "@/lib/gps-tracking";
 
 export default function OperariLayout({
   children,
@@ -39,6 +49,9 @@ export default function OperariLayout({
   // Gestió de Dark / Light Mode (Mandat de la Constitució i el disseny de la PWA)
   const [isDark, setIsDark] = useState<boolean>(false);
   const [campanaActiva, setCampanaActiva] = useState<boolean>(false);
+  const [estatGps, setEstatGps] = useState<EstatTrackingGPS>("CERCAR");
+  const [ultimGps, setUltimGps] = useState<PosicioGPSCapturada | null>(null);
+  const [forcantGps, setForcantGps] = useState<boolean>(false);
 
   useEffect(() => {
     const savedTheme = localStorage.getItem("sevalor_theme");
@@ -101,40 +114,153 @@ export default function OperariLayout({
     };
   }, [isLoginPage, router]);
 
-  // Telemetria GPS real en temps real de l'operari cap al Mapa de Gestió (Zero Mock Data)
+  // Telemetria GPS real contínua de l'operari (watchPosition + fallback + buffer offline)
   useEffect(() => {
-    if (isLoginPage || typeof window === "undefined" || !navigator.geolocation) return;
+    if (isLoginPage || typeof window === "undefined") return;
+    if (!navigator.geolocation) {
+      setEstatGps("NO_SUPORTAT");
+      return;
+    }
 
-    const enviarPosicioReal = () => {
-      if (document.visibilityState !== "visible" || !navigator.onLine) return;
-      navigator.geolocation.getCurrentPosition(
-        (pos) => {
-          const lat = pos.coords.latitude;
-          const lng = pos.coords.longitude;
-          if (
-            Number.isFinite(lat) &&
-            Number.isFinite(lng) &&
-            !(Math.abs(lat) < 1e-6 && Math.abs(lng) < 1e-6)
-          ) {
-            apiFetch("/operari/posicio", {
-              method: "POST",
-              body: JSON.stringify({ latitud: lat, longitud: lng }),
-            }).catch(() => {
-              // Ignorar errors puntuals de xarxa
-            });
+    let cancelled = false;
+    let watchId: number | null = null;
+    let lastSentPos: PosicioGPSCapturada | null = null;
+    let lastSentAt = 0;
+
+    const MIN_INTERVAL_MS = 25000;
+    const MIN_DISTANCE_M = 20;
+
+    const processarPosicio = async (pos: PosicioGPSCapturada, force = false) => {
+      if (cancelled) return;
+      if (!esCoordenadaGPSValida(pos.latitud, pos.longitud)) return;
+
+      const now = Date.now();
+      const elapsed = now - lastSentAt;
+      const dist = lastSentPos
+        ? calcularDistanciaMetres(
+            lastSentPos.latitud,
+            lastSentPos.longitud,
+            pos.latitud,
+            pos.longitud
+          )
+        : Infinity;
+
+      setUltimGps(pos);
+
+      if (!force && lastSentPos && elapsed < MIN_INTERVAL_MS && dist < MIN_DISTANCE_M) {
+        return;
+      }
+
+      lastSentPos = pos;
+      lastSentAt = now;
+      const ok = await enviarPosicioGpsAlServidor(pos);
+      if (!cancelled) {
+        setEstatGps(ok ? "ACTIU" : navigator.onLine ? "SENSE_SENYAL" : "OFFLINE_DESAT");
+      }
+    };
+
+    const capturarIEnviarResilient = async (force = false) => {
+      if (cancelled || document.visibilityState !== "visible") return;
+      try {
+        const pos = await obtenirPosicioGPSResilient({ maximumAgeMs: force ? 0 : 15000 });
+        await processarPosicio(pos, force);
+      } catch (err: unknown) {
+        if (cancelled) return;
+        const msg = err instanceof Error ? err.message : "";
+        setEstatGps(msg.toLowerCase().includes("denegat") ? "DENEGAT" : "SENSE_SENYAL");
+      }
+    };
+
+    const iniciarWatch = (highAccuracy: boolean) => {
+      if (watchId !== null) {
+        navigator.geolocation.clearWatch(watchId);
+        watchId = null;
+      }
+      watchId = navigator.geolocation.watchPosition(
+        (geo) => {
+          const lat = geo.coords.latitude;
+          const lng = geo.coords.longitude;
+          if (!esCoordenadaGPSValida(lat, lng)) return;
+          const acc =
+            typeof geo.coords.accuracy === "number" && Number.isFinite(geo.coords.accuracy)
+              ? Math.round(geo.coords.accuracy * 100) / 100
+              : undefined;
+          void processarPosicio({
+            latitud: Math.round(lat * 1e6) / 1e6,
+            longitud: Math.round(lng * 1e6) / 1e6,
+            precisio_m: acc,
+            timestamp: geo.timestamp || Date.now(),
+          });
+        },
+        (err) => {
+          if (cancelled) return;
+          if (err.code === 1) {
+            setEstatGps("DENEGAT");
+            return;
+          }
+          if (highAccuracy) {
+            iniciarWatch(false);
+          } else {
+            setEstatGps("SENSE_SENYAL");
           }
         },
-        () => {
-          // Sense permís o senyal GPS: no inventar mai coordenades
-        },
-        { enableHighAccuracy: true, timeout: 10000, maximumAge: 30000 }
+        {
+          enableHighAccuracy: highAccuracy,
+          timeout: highAccuracy ? 12000 : 15000,
+          maximumAge: highAccuracy ? 10000 : 30000,
+        }
       );
     };
 
-    enviarPosicioReal();
-    const gpsInterval = window.setInterval(enviarPosicioReal, 45000);
-    return () => window.clearInterval(gpsInterval);
+    void drenarPosicioPendentOffline();
+    void capturarIEnviarResilient(true);
+    iniciarWatch(true);
+
+    const heartbeat = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void capturarIEnviarResilient(false);
+      }
+    }, 30000);
+
+    const handleOnline = () => {
+      void drenarPosicioPendentOffline().then(() => capturarIEnviarResilient(true));
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void capturarIEnviarResilient(true);
+      }
+    };
+
+    window.addEventListener("online", handleOnline);
+    document.addEventListener("visibilitychange", handleVisibility);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(heartbeat);
+      if (watchId !== null) {
+        navigator.geolocation.clearWatch(watchId);
+      }
+      window.removeEventListener("online", handleOnline);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
   }, [isLoginPage]);
+
+  const handleForcarGps = async () => {
+    if (forcantGps) return;
+    setForcantGps(true);
+    setEstatGps("CERCAR");
+    try {
+      const pos = await obtenirPosicioGPSResilient({ maximumAgeMs: 0 });
+      setUltimGps(pos);
+      const ok = await enviarPosicioGpsAlServidor(pos);
+      setEstatGps(ok ? "ACTIU" : navigator.onLine ? "SENSE_SENYAL" : "OFFLINE_DESAT");
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "";
+      setEstatGps(msg.toLowerCase().includes("denegat") ? "DENEGAT" : "SENSE_SENYAL");
+    } finally {
+      setForcantGps(false);
+    }
+  };
 
   // Evitar que arrossegar fitxers al navegador provoqui navegació a file:/// (Error de seguretat navegador)
   useEffect(() => {
@@ -221,6 +347,46 @@ export default function OperariLayout({
             </div>
 
             <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleForcarGps}
+                disabled={forcantGps}
+                className={`px-2 py-1 rounded-lg flex items-center gap-1 text-[10px] font-bold transition-colors border ${
+                  estatGps === "ACTIU"
+                    ? "bg-emerald-500/20 border-emerald-300/40 text-emerald-100 hover:bg-emerald-500/30"
+                    : estatGps === "OFFLINE_DESAT" || estatGps === "CERCAR"
+                    ? "bg-amber-500/25 border-amber-300/40 text-amber-100 hover:bg-amber-500/35"
+                    : "bg-red-500/25 border-red-300/50 text-red-100 hover:bg-red-500/35"
+                }`}
+                title={
+                  ultimGps
+                    ? `Tracking GPS actiu (${ultimGps.latitud.toFixed(4)}, ${ultimGps.longitud.toFixed(4)}${ultimGps.precisio_m ? ` ±${Math.round(ultimGps.precisio_m)}m` : ""}) · Prem per actualitzar`
+                    : estatGps === "DENEGAT"
+                    ? "Permís GPS denegat al navegador · Prem per reintentar"
+                    : "Cercant posició GPS real · Prem per actualitzar"
+                }
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    estatGps === "ACTIU"
+                      ? "bg-emerald-300 animate-pulse"
+                      : estatGps === "CERCAR" || estatGps === "OFFLINE_DESAT"
+                      ? "bg-amber-300 animate-pulse"
+                      : "bg-red-300"
+                  }`}
+                />
+                <Navigation className="w-3 h-3" />
+                <span>
+                  {estatGps === "ACTIU"
+                    ? "GPS"
+                    : estatGps === "OFFLINE_DESAT"
+                    ? "GPS Off"
+                    : estatGps === "CERCAR"
+                    ? "GPS..."
+                    : "Sense GPS"}
+                </span>
+              </button>
+
               <button
                 onClick={handleCampanaClick}
                 className={`p-1.5 rounded-lg flex items-center gap-1 transition-colors ${

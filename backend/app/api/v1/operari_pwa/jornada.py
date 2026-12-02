@@ -38,6 +38,18 @@ def es_coord_gps_valida(lat: Optional[float], lng: Optional[float]) -> bool:
     return True
 
 
+def _normalitzar_precisio_m(precisio_m: Optional[float]) -> Optional[float]:
+    if precisio_m is None:
+        return None
+    try:
+        val = float(precisio_m)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val < 0.0 or val > 50000.0:
+        return None
+    return round(val, 2)
+
+
 async def actualitzar_posicio_usuari(
     db: AsyncSession,
     emp_uuid: uuid.UUID,
@@ -45,6 +57,7 @@ async def actualitzar_posicio_usuari(
     lat: Optional[float],
     lng: Optional[float],
     when: Optional[datetime] = None,
+    precisio_m: Optional[float] = None,
 ) -> Optional[datetime]:
     """Persisteix l'última posició GPS real d'un operari a `usuaris` si les coordenades són vàlides."""
     if not es_coord_gps_valida(lat, lng):
@@ -59,7 +72,49 @@ async def actualitzar_posicio_usuari(
     usuari.ultima_latitud = round(float(lat), 6)  # type: ignore[arg-type]
     usuari.ultima_longitud = round(float(lng), 6)  # type: ignore[arg-type]
     usuari.ultima_posicio_at = ts
+    prec_norm = _normalitzar_precisio_m(precisio_m)
+    if prec_norm is not None:
+        usuari.ultima_posicio_precisio_m = prec_norm
     return ts
+
+
+async def broadcast_operari_gps(
+    empresa_id: str | uuid.UUID,
+    operari_id: str | uuid.UUID,
+    lat: Optional[float],
+    lng: Optional[float],
+    ts: Optional[datetime] = None,
+    origen: str = "GPS_TEMPS_REAL",
+    precisio_m: Optional[float] = None,
+    posicio_sortida: Optional[dict[str, Any]] = None,
+    posicio_arribada: Optional[dict[str, Any]] = None,
+) -> None:
+    """Difon una actualització GPS real d'un operari al mapa de Gestió via WebSocket."""
+    if not es_coord_gps_valida(lat, lng):
+        return
+    try:
+        from app.api.v1.gestio.ws import manager as ws_manager
+
+        ts_eff = ts or datetime.now(timezone.utc)
+        msg: dict[str, Any] = {
+            "type": "OPERARI_GPS",
+            "operari_id": str(operari_id),
+            "latitud": round(float(lat), 6),  # type: ignore[arg-type]
+            "longitud": round(float(lng), 6),  # type: ignore[arg-type]
+            "posicio_actualitzada_at": ts_eff.isoformat(),
+            "posicio_origen": origen,
+        }
+        prec_norm = _normalitzar_precisio_m(precisio_m)
+        if prec_norm is not None:
+            msg["posicio_precisio_m"] = prec_norm
+        if posicio_sortida is not None:
+            msg["posicio_sortida"] = posicio_sortida
+        if posicio_arribada is not None:
+            msg["posicio_arribada"] = posicio_arribada
+
+        await ws_manager.broadcast(str(empresa_id), msg)
+    except Exception:
+        pass
 
 
 class PosicioOperariRequest(BaseModel):
@@ -68,6 +123,8 @@ class PosicioOperariRequest(BaseModel):
     lat: Optional[float] = None
     lng: Optional[float] = None
     lon: Optional[float] = None
+    precisio_m: Optional[float] = None
+    accuracy: Optional[float] = None
 
     def model_post_init(self, __context: Any) -> None:
         if self.latitud is None and self.lat is not None:
@@ -76,6 +133,8 @@ class PosicioOperariRequest(BaseModel):
             self.longitud = self.lng
         if self.longitud is None and self.lon is not None:
             self.longitud = self.lon
+        if self.precisio_m is None and self.accuracy is not None:
+            self.precisio_m = self.accuracy
 
 
 @router.post("/posicio")
@@ -97,8 +156,9 @@ async def actualitzar_posicio_gps(
 
     emp_uuid = uuid.UUID(str(empresa_id))
     usuari_uuid = uuid.UUID(str(get_current_user_id(request)))
+    prec_norm = _normalitzar_precisio_m(payload.precisio_m)
     ts = await actualitzar_posicio_usuari(
-        db, emp_uuid, usuari_uuid, payload.latitud, payload.longitud
+        db, emp_uuid, usuari_uuid, payload.latitud, payload.longitud, precisio_m=prec_norm
     )
     if ts is None:
         raise HTTPException(status_code=404, detail="Operari no trobat")
@@ -107,28 +167,22 @@ async def actualitzar_posicio_gps(
 
     lat_r = round(float(payload.latitud), 6)  # type: ignore[arg-type]
     lng_r = round(float(payload.longitud), 6)  # type: ignore[arg-type]
-    try:
-        from app.api.v1.gestio.ws import manager as ws_manager
-
-        await ws_manager.broadcast(
-            str(emp_uuid),
-            {
-                "type": "OPERARI_GPS",
-                "operari_id": str(usuari_uuid),
-                "latitud": lat_r,
-                "longitud": lng_r,
-                "posicio_actualitzada_at": ts.isoformat(),
-                "posicio_origen": "GPS_TEMPS_REAL",
-            },
-        )
-    except Exception:
-        pass
+    await broadcast_operari_gps(
+        empresa_id=emp_uuid,
+        operari_id=usuari_uuid,
+        lat=lat_r,
+        lng=lng_r,
+        ts=ts,
+        origen="GPS_TEMPS_REAL",
+        precisio_m=prec_norm,
+    )
 
     return {
         "status": "OK",
         "operari_id": str(usuari_uuid),
         "latitud": lat_r,
         "longitud": lng_r,
+        "precisio_m": prec_norm,
         "posicio_actualitzada_at": ts.isoformat(),
     }
 
@@ -185,11 +239,12 @@ async def iniciar_jornada(
     )
 
     db.add(jornada)
-    await actualitzar_posicio_usuari(
+    ts_pos = await actualitzar_posicio_usuari(
         db, uuid.UUID(empresa_id), uuid.UUID(usuari_id), payload.latitud, payload.longitud
     )
     await db.flush()
 
+    hora_inici_val = jornada.hora_inici or datetime.now(timezone.utc)
     from app.services.sovereign_storage import SovereignStorageGateway
 
     await SovereignStorageGateway.desar_entitat_json(
@@ -206,6 +261,25 @@ async def iniciar_jornada(
         },
     )
     await db.commit()
+
+    if es_coord_gps_valida(payload.latitud, payload.longitud):
+        lat_r = round(float(payload.latitud), 6)  # type: ignore[arg-type]
+        lng_r = round(float(payload.longitud), 6)  # type: ignore[arg-type]
+        await broadcast_operari_gps(
+            empresa_id=empresa_id,
+            operari_id=usuari_id,
+            lat=lat_r,
+            lng=lng_r,
+            ts=ts_pos or hora_inici_val,
+            origen="FITXATGE_JORNADA",
+            posicio_sortida={
+                "latitud": lat_r,
+                "longitud": lng_r,
+                "timestamp": hora_inici_val.isoformat(),
+                "origen": "FITXATGE_ENTRADA",
+                "etiqueta": "Inici de jornada",
+            },
+        )
 
     return jornada
 
@@ -263,8 +337,10 @@ async def finalitzar_jornada(
     jornada.hora_fi = datetime.now(timezone.utc)
     jornada.geolocalitzacio_fi = f"{payload.latitud},{payload.longitud}"
     jornada.estat = "COMPLERT"
+    usuari_id_jornada = jornada.usuari_id
+    hora_fi_val = jornada.hora_fi
     await actualitzar_posicio_usuari(
-        db, uuid.UUID(empresa_id), jornada.usuari_id, payload.latitud, payload.longitud, jornada.hora_fi
+        db, uuid.UUID(empresa_id), usuari_id_jornada, payload.latitud, payload.longitud, hora_fi_val
     )
     await db.flush()
 
@@ -286,6 +362,25 @@ async def finalitzar_jornada(
         },
     )
     await db.commit()
+
+    if es_coord_gps_valida(payload.latitud, payload.longitud):
+        lat_r = round(float(payload.latitud), 6)  # type: ignore[arg-type]
+        lng_r = round(float(payload.longitud), 6)  # type: ignore[arg-type]
+        await broadcast_operari_gps(
+            empresa_id=empresa_id,
+            operari_id=usuari_id_jornada,
+            lat=lat_r,
+            lng=lng_r,
+            ts=hora_fi_val,
+            origen="FITXATGE_JORNADA",
+            posicio_arribada={
+                "latitud": lat_r,
+                "longitud": lng_r,
+                "timestamp": hora_fi_val.isoformat(),
+                "origen": "FITXATGE_SORTIDA",
+                "etiqueta": "Retorn / Fi de jornada",
+            },
+        )
 
     return jornada
 

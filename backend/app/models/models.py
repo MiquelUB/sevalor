@@ -273,6 +273,9 @@ class Usuari(Base):
     ultima_posicio_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    ultima_posicio_precisio_m: Mapped[Optional[float]] = mapped_column(
+        Numeric(8, 2), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),
@@ -1134,6 +1137,11 @@ class OrdreTreball(Base):
     versio: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
     latitud: Mapped[Optional[float]] = mapped_column(Numeric(9, 6))
     longitud: Mapped[Optional[float]] = mapped_column(Numeric(9, 6))
+    gps_sortida_lat: Mapped[Optional[float]] = mapped_column(Numeric(9, 6), nullable=True)
+    gps_sortida_lng: Mapped[Optional[float]] = mapped_column(Numeric(9, 6), nullable=True)
+    hora_sortida_trajecte: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     gps_inici_lat: Mapped[Optional[float]] = mapped_column(Numeric(9, 6))
     gps_inici_lng: Mapped[Optional[float]] = mapped_column(Numeric(9, 6))
     gps_fi_lat: Mapped[Optional[float]] = mapped_column(Numeric(9, 6))

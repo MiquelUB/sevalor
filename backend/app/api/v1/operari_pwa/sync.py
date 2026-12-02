@@ -7,6 +7,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.operari_pwa.jornada import (
+    actualitzar_posicio_usuari,
+    es_coord_gps_valida,
+)
 from app.core.db import get_db_with_tenant_context
 from app.core.security import get_current_user_claims
 from app.models.models import (
@@ -74,6 +78,14 @@ async def bulk_sync_push(
                         jornada.hora_fi = datetime.now(timezone.utc)
                         jornada.geolocalitzacio_fi = f"{lat},{lng}"
                         jornada.estat = "COMPLERT"
+                        await actualitzar_posicio_usuari(
+                            db,
+                            uuid.UUID(claims["empresa_id"]),
+                            jornada.usuari_id,
+                            lat,
+                            lng,
+                            jornada.hora_fi,
+                        )
                         await db.flush()
                         await SovereignStorageGateway.desar_entitat_json(
                             db=db,
@@ -96,6 +108,13 @@ async def bulk_sync_push(
                         estat="EN_CURS",
                     )
                     db.add(nova_jornada)
+                    await actualitzar_posicio_usuari(
+                        db,
+                        uuid.UUID(claims["empresa_id"]),
+                        uuid.UUID(claims["sub"]),
+                        lat,
+                        lng,
+                    )
                     await db.flush()
                     await SovereignStorageGateway.desar_entitat_json(
                         db=db,
@@ -109,6 +128,49 @@ async def bulk_sync_push(
                             "geolocalitzacio_inici": nova_jornada.geolocalitzacio_inici,
                         },
                     )
+
+            elif accio.accio == "ACTUALITZAR_POSICIO":
+                lat = accio.payload.get("latitud", accio.payload.get("lat"))
+                lng = accio.payload.get("longitud", accio.payload.get("lng", accio.payload.get("lon")))
+                prec = accio.payload.get("precisio_m", accio.payload.get("accuracy"))
+                if es_coord_gps_valida(lat, lng):
+                    await actualitzar_posicio_usuari(
+                        db,
+                        uuid.UUID(claims["empresa_id"]),
+                        uuid.UUID(claims["sub"]),
+                        float(lat),
+                        float(lng),
+                        precisio_m=float(prec) if prec is not None else None,
+                    )
+                    await db.flush()
+
+            elif accio.accio == "INICIAR_TRAJECTE":
+                ordre_id = accio.payload.get("ordre_id") or accio.payload.get("feina_id")
+                lat = accio.payload.get("latitud", accio.payload.get("lat"))
+                lng = accio.payload.get("longitud", accio.payload.get("lng", accio.payload.get("lon")))
+                if ordre_id:
+                    from datetime import datetime, timezone
+
+                    emp_uuid_tr = uuid.UUID(claims["empresa_id"])
+                    ot_res = await db.execute(
+                        select(OrdreTreball).where(
+                            OrdreTreball.id == uuid.UUID(str(ordre_id)),
+                            OrdreTreball.empresa_id == emp_uuid_tr,
+                        )
+                    )
+                    ot_obj = ot_res.scalars().first()
+                    if ot_obj:
+                        now_tr = datetime.now(timezone.utc)
+                        if ot_obj.estat in ("PENDENT", "ASSIGNADA", "PROGRAMADA"):
+                            ot_obj.estat = "EN_RUTA"
+                        ot_obj.hora_sortida_trajecte = now_tr
+                        if es_coord_gps_valida(lat, lng):
+                            ot_obj.gps_sortida_lat = round(float(lat), 6)
+                            ot_obj.gps_sortida_lng = round(float(lng), 6)
+                            await actualitzar_posicio_usuari(
+                                db, emp_uuid_tr, uuid.UUID(claims["sub"]), float(lat), float(lng), now_tr
+                            )
+                        await db.flush()
 
             elif accio.accio == "CREAR_TIQUET":
                 logger.info(f"Processant CREAR_TIQUET per {accio.id}")

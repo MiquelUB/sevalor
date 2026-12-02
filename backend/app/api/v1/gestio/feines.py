@@ -155,6 +155,13 @@ class FeinaResponse(FeinaCreate):
     versio: int = 1
     latitud: Optional[float] = None
     longitud: Optional[float] = None
+    gps_sortida_lat: Optional[float] = None
+    gps_sortida_lng: Optional[float] = None
+    hora_sortida_trajecte: Optional[datetime] = None
+    gps_inici_lat: Optional[float] = None
+    gps_inici_lng: Optional[float] = None
+    gps_fi_lat: Optional[float] = None
+    gps_fi_lng: Optional[float] = None
     client_nom: Optional[str] = None
     cap_de_colla_nom: Optional[str] = None
     vehicle_matricula: Optional[str] = None

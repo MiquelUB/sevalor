@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import {
   MapPin,
   Clock,
@@ -29,8 +29,22 @@ import {
   Navigation,
   Package,
   Wrench,
+  Flag,
+  Play,
+  Maximize2,
+  Radio,
 } from "lucide-react";
 import { geocodificarAdreca } from "@/lib/geocoding";
+import { calcularDistanciaMetres } from "@/lib/geo";
+import {
+  LatLng,
+  TILE_SIZE,
+  computeFitBounds,
+  computeVisibleTiles,
+  latLngToWorldPx,
+  projectLatLngToViewport,
+  worldPxToLatLng,
+} from "@/lib/map-projection";
 
 export interface LiniaPickingItem {
   id?: string;
@@ -103,6 +117,13 @@ export interface Feina {
   versio: number;
   latitud?: number | null;
   longitud?: number | null;
+  gps_sortida_lat?: number | null;
+  gps_sortida_lng?: number | null;
+  hora_sortida_trajecte?: string | null;
+  gps_inici_lat?: number | null;
+  gps_inici_lng?: number | null;
+  gps_fi_lat?: number | null;
+  gps_fi_lng?: number | null;
   cap_de_colla_id?: string | null;
   cap_de_colla_nom?: string | null;
   vehicle_id?: string | null;
@@ -145,6 +166,15 @@ export interface Feina {
   eines?: EinaItem[];
 }
 
+export interface PosicioGpsPunt {
+  latitud: number;
+  longitud: number;
+  timestamp?: string | null;
+  origen: string;
+  etiqueta: string;
+  feina_codi?: string | null;
+}
+
 export interface Operari {
   id: string;
   nom: string;
@@ -158,10 +188,15 @@ export interface Operari {
   longitud?: number | null;
   posicio_actualitzada_at?: string | null;
   posicio_origen?: string | null;
+  posicio_precisio_m?: number | null;
+  posicio_sortida?: PosicioGpsPunt | null;
+  posicio_arribada?: PosicioGpsPunt | null;
+  jornada_activa?: boolean;
+  jornada_inici_at?: string | null;
   vehicle_nom?: string | null;
 }
 
-function hasValidGps(lat?: number | null, lng?: number | null): boolean {
+export function hasValidGps(lat?: number | null, lng?: number | null): boolean {
   if (lat === null || lat === undefined || lng === null || lng === undefined) return false;
   const latN = Number(lat);
   const lngN = Number(lng);
@@ -171,16 +206,58 @@ function hasValidGps(lat?: number | null, lng?: number | null): boolean {
   return true;
 }
 
-function formatOrigenGps(origen?: string | null): string {
+export function isGpsLive(tsIso?: string | null, windowMinutes = 5): boolean {
+  if (!tsIso) return false;
+  const ms = new Date(tsIso).getTime();
+  if (!Number.isFinite(ms)) return false;
+  return Date.now() - ms <= windowMinutes * 60 * 1000;
+}
+
+export function formatOrigenGps(origen?: string | null): string {
   switch ((origen || "").toUpperCase()) {
     case "GPS_TEMPS_REAL":
-      return "GPS en directe";
+      return "Tracking PWA en directe";
+    case "SORTIDA_TRAJECTE":
+      return "Sortida trajecte cap a obra";
     case "TRAM_FEINA":
-      return "GPS activitat obra";
+    case "ARRIBADA_OBRA":
+      return "Arribada / activitat obra";
+    case "FI_FEINA":
+      return "Finalització d'obra";
+    case "FITXATGE_ENTRADA":
+      return "Fitxatge entrada jornada";
+    case "FITXATGE_SORTIDA":
+      return "Retorn / Fi de jornada";
     case "FITXATGE_JORNADA":
-      return "GPS fitxatge jornada";
+      return "Fitxatge de jornada";
     default:
       return "GPS real";
+  }
+}
+
+function formatHoraCurta(tsIso?: string | null): string {
+  if (!tsIso) return "";
+  try {
+    return new Date(tsIso).toLocaleTimeString("ca-ES", {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return "";
+  }
+}
+
+function formatDataHoraCurta(tsIso?: string | null): string {
+  if (!tsIso) return "";
+  try {
+    return new Date(tsIso).toLocaleString("ca-ES", {
+      day: "2-digit",
+      month: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return "";
   }
 }
 
@@ -199,17 +276,6 @@ interface MapProps {
   showSidebar?: boolean;
   onOpenFulla360?: (feina: Feina) => void;
   onEditFeina?: (feinaId: string) => void;
-}
-
-// Funció matemàtica de conversió lat/lng a rajoles Web Mercator (EPSG:3857)
-function latLngToTile(lat: number, lng: number, zoom: number) {
-  const n = Math.pow(2, zoom);
-  const tileX = Math.floor(((lng + 180) / 360) * n);
-  const latRad = (lat * Math.PI) / 180;
-  const tileY = Math.floor(
-    ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n
-  );
-  return { x: tileX, y: tileY };
 }
 
 export default function GestioMap({
@@ -240,68 +306,99 @@ export default function GestioMap({
   const [selectedFeinaId, setSelectedFeinaId] = useState<string | null>(null);
   const [selectedOperariId, setSelectedOperariId] = useState<string | null>(null);
 
-  // Centre del visor dinàmic (s'auto-centra dinàmicament en la feina o territori actiu)
-  const [centerCoord, setCenterCoord] = useState<{ lat: number; lng: number }>({
+  // Dimensions reals del viewport cartogràfic (ResizeObserver — zero retall 768x768)
+  const mapViewportRef = useRef<HTMLDivElement | null>(null);
+  const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>({
+    width: 920,
+    height: 640,
+  });
+
+  useEffect(() => {
+    const el = mapViewportRef.current;
+    if (!el) return;
+    const updateSize = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 50 && rect.height > 50) {
+        setViewportSize({
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+        });
+      }
+    };
+    updateSize();
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(() => updateSize());
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener("resize", updateSize);
+    return () => window.removeEventListener("resize", updateSize);
+  }, []);
+
+  // Centre continu exacte (WGS84) i zoom real (6..18)
+  const [centerCoord, setCenterCoord] = useState<LatLng>({
     lat: 41.3879,
     lng: 2.1699,
   });
-  const [hasAutoCentered, setHasAutoCentered] = useState<boolean>(false);
-
-  // Zoom & Pan
   const [zoom, setZoom] = useState<number>(13);
-  const [panX, setPanX] = useState<number>(0);
-  const [panY, setPanY] = useState<number>(0);
+  const [autoCenterSource, setAutoCenterSource] = useState<"NONE" | "FALLBACK" | "GPS">("NONE");
+
+  // Arrossegament interactiu (Pan natiu amb ratolí / tàctil)
+  const [isPanning, setIsPanning] = useState<boolean>(false);
+  const panStartRef = useRef<{
+    pointerX: number;
+    pointerY: number;
+    originWorldX: number;
+    originWorldY: number;
+    moved: boolean;
+  } | null>(null);
 
   // Capes GIS del mapa
   const [showMenuCapes, setShowMenuCapes] = useState<boolean>(false);
   const [capes, setCapes] = useState({
     feines: true,
     operaris: true,
+    trajectes: true,
     rutes: true,
     cobertura: false,
   });
 
-  // Càlcul de rajola central a partir de les coordenades reals
-  const baseTile = latLngToTile(centerCoord.lat, centerCoord.lng, zoom);
-  const centerTileX = baseTile.x + panX;
-  const centerTileY = baseTile.y + panY;
+  const currentCenterLat = centerCoord.lat;
+  const currentCenterLng = centerCoord.lng;
 
-  // Càlcul de coordenades del centre actual del visor (HUD)
-  const n = Math.pow(2, zoom);
-  const currentCenterLng = ((centerTileX + 0.5) / n) * 360 - 180;
-  const currentCenterLatRad = Math.atan(Math.sinh(Math.PI * (1 - 2 * ((centerTileY + 0.5) / n))));
-  const currentCenterLat = (currentCenterLatRad * 180) / Math.PI;
+  // Projecció exacta sub-píxel de (lat, lng) sobre el viewport complet
+  const projectCoords = useCallback(
+    (lat: number, lng: number) => {
+      const pt = projectLatLngToViewport(
+        { lat, lng },
+        centerCoord,
+        zoom,
+        viewportSize.width,
+        viewportSize.height
+      );
+      return {
+        top: `${pt.y.toFixed(1)}px`,
+        left: `${pt.x.toFixed(1)}px`,
+        xPx: pt.x,
+        yPx: pt.y,
+        visible: pt.visible,
+      };
+    },
+    [centerCoord, zoom, viewportSize.width, viewportSize.height]
+  );
 
-  // Projecció de coordenades (lat, lng) al grid 3x3 (viewBox 768x768)
-  const projectCoords = (lat: number, lng: number) => {
-    const tileX = ((lng + 180) / 360) * n;
-    const latRad = (lat * Math.PI) / 180;
-    const tileY =
-      ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n;
+  // Rajoles visibles que cobreixen el 100% del viewport actual
+  const visibleTiles = useMemo(
+    () => computeVisibleTiles(centerCoord, zoom, viewportSize.width, viewportSize.height),
+    [centerCoord, zoom, viewportSize.width, viewportSize.height]
+  );
 
-    // Viewport comença a centerTileX - 1 i centerTileY - 1, cobrint 3 rajoles (768px)
-    const leftPercent = ((tileX - (centerTileX - 1)) / 3) * 100;
-    const topPercent = ((tileY - (centerTileY - 1)) / 3) * 100;
-
-    const xPx = (leftPercent / 100) * 768;
-    const yPx = (topPercent / 100) * 768;
-
-    return {
-      top: `${topPercent.toFixed(2)}%`,
-      left: `${leftPercent.toFixed(2)}%`,
-      topPercent,
-      leftPercent,
-      xPx,
-      yPx,
-    };
-  };
-
-  const getFeinaCoords = (f: Feina, idx: number) => {
+  const getFeinaCoords = useCallback((f: Feina, idx: number) => {
     let lat = f.latitud ?? null;
     let lng = f.longitud ?? null;
 
     if (lat !== null && lng !== null && !isNaN(lat) && !isNaN(lng)) {
-      return { lat, lng };
+      return { lat: Number(lat), lng: Number(lng) };
     }
 
     // Geocodificació territorial intel·ligent (Barcelona, carrer industria, Lleida, etc.)
@@ -317,37 +414,83 @@ export default function GestioMap({
     lng = geo.lng + (charCode2 - 7) * 0.004;
 
     return { lat, lng };
-  };
+  }, []);
 
-  // Auto-centrat inicial automàtic en les posicions GPS reals dels operaris o la primera feina activa
+  const fitViewportToPoints = useCallback(
+    (points: LatLng[], maxZoomOverride = 16) => {
+      const fitted = computeFitBounds(
+        points,
+        viewportSize.width,
+        viewportSize.height,
+        84,
+        6,
+        maxZoomOverride
+      );
+      if (fitted) {
+        setCenterCoord(fitted.center);
+        setZoom(fitted.zoom);
+      }
+    },
+    [viewportSize.width, viewportSize.height]
+  );
+
+  const panByScreenPixels = useCallback(
+    (dxPx: number, dyPx: number) => {
+      const cWorld = latLngToWorldPx(centerCoord.lat, centerCoord.lng, zoom);
+      const next = worldPxToLatLng(cWorld.x + dxPx, cWorld.y + dyPx, zoom);
+      setCenterCoord(next);
+    },
+    [centerCoord.lat, centerCoord.lng, zoom]
+  );
+
+  // Auto-enquadrament inicial intel·ligent sobre posicions GPS reals dels operaris (i sortida/arribada)
   useEffect(() => {
-    if (hasAutoCentered) return;
     if (initialOperariId || externalSelectedOperariId || externalSelectedFeinaId) {
-      setHasAutoCentered(true);
+      if (autoCenterSource === "NONE") setAutoCenterSource("GPS");
       return;
     }
-    const opsAmbGps = operaris.filter(
-      (o) => o.estat === "ACTIU" && hasValidGps(o.latitud, o.longitud)
-    );
-    if (opsAmbGps.length > 0) {
-      const avgLat =
-        opsAmbGps.reduce((sum, o) => sum + Number(o.latitud), 0) / opsAmbGps.length;
-      const avgLng =
-        opsAmbGps.reduce((sum, o) => sum + Number(o.longitud), 0) / opsAmbGps.length;
-      setCenterCoord({ lat: avgLat, lng: avgLng });
-      setPanX(0);
-      setPanY(0);
-      setHasAutoCentered(true);
+
+    const gpsPoints: LatLng[] = [];
+    for (const o of operaris) {
+      if (o.estat !== "ACTIU") continue;
+      if (hasValidGps(o.latitud, o.longitud)) {
+        gpsPoints.push({ lat: Number(o.latitud), lng: Number(o.longitud) });
+      }
+      if (o.posicio_sortida && hasValidGps(o.posicio_sortida.latitud, o.posicio_sortida.longitud)) {
+        gpsPoints.push({
+          lat: Number(o.posicio_sortida.latitud),
+          lng: Number(o.posicio_sortida.longitud),
+        });
+      }
+      if (o.posicio_arribada && hasValidGps(o.posicio_arribada.latitud, o.posicio_arribada.longitud)) {
+        gpsPoints.push({
+          lat: Number(o.posicio_arribada.latitud),
+          lng: Number(o.posicio_arribada.longitud),
+        });
+      }
+    }
+
+    if (gpsPoints.length > 0 && autoCenterSource !== "GPS") {
+      fitViewportToPoints(gpsPoints, 15);
+      setAutoCenterSource("GPS");
       return;
     }
-    if (feines && feines.length > 0) {
-      const coords = getFeinaCoords(feines[0], 0);
-      setCenterCoord({ lat: coords.lat, lng: coords.lng });
-      setPanX(0);
-      setPanY(0);
-      setHasAutoCentered(true);
+
+    if (autoCenterSource === "NONE" && feines && feines.length > 0) {
+      const feinaPts = feines.slice(0, 15).map((f, idx) => getFeinaCoords(f, idx));
+      fitViewportToPoints(feinaPts, 14);
+      setAutoCenterSource("FALLBACK");
     }
-  }, [operaris, feines, initialOperariId, externalSelectedOperariId, externalSelectedFeinaId, hasAutoCentered]);
+  }, [
+    operaris,
+    feines,
+    initialOperariId,
+    externalSelectedOperariId,
+    externalSelectedFeinaId,
+    autoCenterSource,
+    fitViewportToPoints,
+    getFeinaCoords,
+  ]);
 
   const getStatusColor = (estat: string) => {
     switch (estat) {
@@ -408,6 +551,30 @@ export default function GestioMap({
       const lng = Number(op.longitud);
       const pos = projectCoords(lat, lng);
       const isSelected = selectedOperariId === op.id;
+      const live = isGpsLive(op.posicio_actualitzada_at, 5);
+
+      const sortida =
+        op.posicio_sortida && hasValidGps(op.posicio_sortida.latitud, op.posicio_sortida.longitud)
+          ? {
+              ...op.posicio_sortida,
+              lat: Number(op.posicio_sortida.latitud),
+              lng: Number(op.posicio_sortida.longitud),
+              pos: projectCoords(Number(op.posicio_sortida.latitud), Number(op.posicio_sortida.longitud)),
+            }
+          : null;
+
+      const arribada =
+        op.posicio_arribada && hasValidGps(op.posicio_arribada.latitud, op.posicio_arribada.longitud)
+          ? {
+              ...op.posicio_arribada,
+              lat: Number(op.posicio_arribada.latitud),
+              lng: Number(op.posicio_arribada.longitud),
+              pos: projectCoords(
+                Number(op.posicio_arribada.latitud),
+                Number(op.posicio_arribada.longitud)
+              ),
+            }
+          : null;
 
       return {
         operari: op,
@@ -417,24 +584,101 @@ export default function GestioMap({
         assignedJobs,
         lat,
         lng,
+        live,
+        precisioM: op.posicio_precisio_m ?? null,
         posicioActualitzadaAt: op.posicio_actualitzada_at || null,
         posicioOrigen: op.posicio_origen || null,
+        sortida,
+        arribada,
         pos,
         isSelected,
       };
     });
 
-  // Centrar el mapa i enfocar un operari
+  // Marcadors independents de Sortida i Arribada (fins i tot per operaris que només tenen sortida o arribada)
+  const trajectesOperaris = operaris
+    .filter((o) => o.estat === "ACTIU")
+    .map((op) => {
+      const actual = hasValidGps(op.latitud, op.longitud)
+        ? {
+            lat: Number(op.latitud),
+            lng: Number(op.longitud),
+            pos: projectCoords(Number(op.latitud), Number(op.longitud)),
+          }
+        : null;
+      const sortida =
+        op.posicio_sortida && hasValidGps(op.posicio_sortida.latitud, op.posicio_sortida.longitud)
+          ? {
+              ...op.posicio_sortida,
+              lat: Number(op.posicio_sortida.latitud),
+              lng: Number(op.posicio_sortida.longitud),
+              pos: projectCoords(
+                Number(op.posicio_sortida.latitud),
+                Number(op.posicio_sortida.longitud)
+              ),
+            }
+          : null;
+      const arribada =
+        op.posicio_arribada && hasValidGps(op.posicio_arribada.latitud, op.posicio_arribada.longitud)
+          ? {
+              ...op.posicio_arribada,
+              lat: Number(op.posicio_arribada.latitud),
+              lng: Number(op.posicio_arribada.longitud),
+              pos: projectCoords(
+                Number(op.posicio_arribada.latitud),
+                Number(op.posicio_arribada.longitud)
+              ),
+            }
+          : null;
+
+      return {
+        operariId: op.id,
+        nom: `${op.nom} ${op.cognoms || ""}`.trim(),
+        isSelected: selectedOperariId === op.id || filtreOperariId === op.id,
+        actual,
+        sortida,
+        arribada,
+      };
+    })
+    .filter((t) => t.sortida || t.arribada);
+
+  // Centrar el mapa en un punt concret (ex: posició sortida o arribada)
+  const focusPoint = (lat: number, lng: number, targetZoom = 15) => {
+    setCenterCoord({ lat, lng });
+    setZoom((z) => Math.max(z, targetZoom));
+  };
+
+  // Centrar el mapa i enfocar un operari (enquadrant sortida + actual + arribada si n'hi ha)
   const focusOperari = (operariId: string) => {
     setSelectedOperariId(operariId);
     setSelectedFeinaId(null);
     if (onSelectOperari) onSelectOperari(operariId);
     if (onSelectFeina) onSelectFeina(null);
-    const opPin = pinsQuadrilles.find((p) => p.id === operariId);
-    if (opPin) {
-      setCenterCoord({ lat: opPin.lat, lng: opPin.lng });
-      setPanX(0);
-      setPanY(0);
+
+    const op = operaris.find((o) => o.id === operariId);
+    if (!op) return;
+    const pts: LatLng[] = [];
+    if (hasValidGps(op.latitud, op.longitud)) {
+      pts.push({ lat: Number(op.latitud), lng: Number(op.longitud) });
+    }
+    if (op.posicio_sortida && hasValidGps(op.posicio_sortida.latitud, op.posicio_sortida.longitud)) {
+      pts.push({
+        lat: Number(op.posicio_sortida.latitud),
+        lng: Number(op.posicio_sortida.longitud),
+      });
+    }
+    if (op.posicio_arribada && hasValidGps(op.posicio_arribada.latitud, op.posicio_arribada.longitud)) {
+      pts.push({
+        lat: Number(op.posicio_arribada.latitud),
+        lng: Number(op.posicio_arribada.longitud),
+      });
+    }
+
+    if (pts.length === 1) {
+      setCenterCoord(pts[0]);
+      setZoom((z) => Math.max(z, 15));
+    } else if (pts.length > 1) {
+      fitViewportToPoints(pts, 16);
     }
   };
 
@@ -445,8 +689,7 @@ export default function GestioMap({
     const fPin = pinsFeines.find((p) => p.id === feinaId);
     if (fPin) {
       setCenterCoord({ lat: fPin.lat, lng: fPin.lng });
-      setPanX(0);
-      setPanY(0);
+      setZoom((z) => Math.max(z, 14));
       if (fPin.cap_de_colla_id) {
         setSelectedOperariId(fPin.cap_de_colla_id);
         if (onSelectOperari) onSelectOperari(fPin.cap_de_colla_id);
@@ -454,15 +697,21 @@ export default function GestioMap({
     }
   };
 
-  // Resposta a canvis en les props externes de selecció
+  // Resposta a canvis en les props externes de selecció (inclosa deselecció)
   useEffect(() => {
-    if (externalSelectedOperariId && externalSelectedOperariId !== selectedOperariId) {
+    if (externalSelectedOperariId === undefined) return;
+    if (externalSelectedOperariId === null) {
+      setSelectedOperariId(null);
+    } else if (externalSelectedOperariId !== selectedOperariId) {
       focusOperari(externalSelectedOperariId);
     }
   }, [externalSelectedOperariId]);
 
   useEffect(() => {
-    if (externalSelectedFeinaId && externalSelectedFeinaId !== selectedFeinaId) {
+    if (externalSelectedFeinaId === undefined) return;
+    if (externalSelectedFeinaId === null) {
+      setSelectedFeinaId(null);
+    } else if (externalSelectedFeinaId !== selectedFeinaId) {
       focusFeina(externalSelectedFeinaId);
     }
   }, [externalSelectedFeinaId]);
@@ -498,31 +747,82 @@ export default function GestioMap({
   };
 
   const handleZoomIn = () => {
-    if (zoom < 17) setZoom((z) => z + 1);
+    setZoom((z) => Math.min(18, z + 1));
   };
 
   const handleZoomOut = () => {
-    if (zoom > 7) setZoom((z) => z - 1);
+    setZoom((z) => Math.max(6, z - 1));
+  };
+
+  const handlePointerDownMap = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("[data-map-pin='true']")) return;
+    const cWorld = latLngToWorldPx(centerCoord.lat, centerCoord.lng, zoom);
+    panStartRef.current = {
+      pointerX: e.clientX,
+      pointerY: e.clientY,
+      originWorldX: cWorld.x,
+      originWorldY: cWorld.y,
+      moved: false,
+    };
+    setIsPanning(true);
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const handlePointerMoveMap = (e: React.PointerEvent<HTMLDivElement>) => {
+    const start = panStartRef.current;
+    if (!start) return;
+    const dx = e.clientX - start.pointerX;
+    const dy = e.clientY - start.pointerY;
+    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+      start.moved = true;
+    }
+    const next = worldPxToLatLng(start.originWorldX - dx, start.originWorldY - dy, zoom);
+    setCenterCoord(next);
+  };
+
+  const handlePointerUpMap = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (panStartRef.current) {
+      panStartRef.current = null;
+      setIsPanning(false);
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    }
+  };
+
+  const handleWheelMap = (e: React.WheelEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    if (e.deltaY < 0) {
+      setZoom((z) => Math.min(18, z + 1));
+    } else if (e.deltaY > 0) {
+      setZoom((z) => Math.max(6, z - 1));
+    }
   };
 
   const handleRecenter = () => {
-    if (pinsQuadrilles.length > 0) {
-      const avgLat =
-        pinsQuadrilles.reduce((sum, p) => sum + p.lat, 0) / pinsQuadrilles.length;
-      const avgLng =
-        pinsQuadrilles.reduce((sum, p) => sum + p.lng, 0) / pinsQuadrilles.length;
-      setCenterCoord({ lat: avgLat, lng: avgLng });
-    } else if (feines && feines.length > 0) {
-      const coords = getFeinaCoords(feines[0], 0);
-      setCenterCoord({ lat: coords.lat, lng: coords.lng });
+    const allPoints: LatLng[] = [];
+    for (const p of pinsQuadrilles) {
+      allPoints.push({ lat: p.lat, lng: p.lng });
+      if (p.sortida) allPoints.push({ lat: p.sortida.lat, lng: p.sortida.lng });
+      if (p.arribada) allPoints.push({ lat: p.arribada.lat, lng: p.arribada.lng });
+    }
+    if (allPoints.length === 0) {
+      for (const f of pinsFeines) {
+        allPoints.push({ lat: f.lat, lng: f.lng });
+      }
+    }
+    if (allPoints.length > 0) {
+      fitViewportToPoints(allPoints, 15);
     } else {
       setCenterCoord({ lat: 41.3879, lng: 2.1699 });
+      setZoom(12);
     }
-    setPanX(0);
-    setPanY(0);
-    setZoom(13);
     setSelectedFeinaId(null);
     setSelectedOperariId(null);
+    if (onSelectOperari) onSelectOperari(null);
+    if (onSelectFeina) onSelectFeina(null);
   };
 
   // Llistat filtrat de feines
@@ -907,7 +1207,17 @@ export default function GestioMap({
                     onChange={(e) => setCapes({ ...capes, operaris: e.target.checked })}
                     className="rounded border-slate-700 text-emerald-500 focus:ring-emerald-500"
                   />
-                  <span>👷 Operaris / Colles ({pinsQuadrilles.length})</span>
+                  <span>👷 Operaris / Tracking PWA ({pinsQuadrilles.length})</span>
+                </label>
+
+                <label className="flex items-center gap-2 text-slate-200 cursor-pointer hover:text-white">
+                  <input
+                    type="checkbox"
+                    checked={capes.trajectes}
+                    onChange={(e) => setCapes({ ...capes, trajectes: e.target.checked })}
+                    className="rounded border-slate-700 text-emerald-500 focus:ring-emerald-500"
+                  />
+                  <span>🚩 Sortida i Arribada ({trajectesOperaris.length})</span>
                 </label>
 
                 <label className="flex items-center gap-2 text-slate-200 cursor-pointer hover:text-white">
@@ -917,7 +1227,7 @@ export default function GestioMap({
                     onChange={(e) => setCapes({ ...capes, rutes: e.target.checked })}
                     className="rounded border-slate-700 text-emerald-500 focus:ring-emerald-500"
                   />
-                  <span>↔️ Rutes d'Assignació</span>
+                  <span>↔️ Rutes d&apos;Assignació</span>
                 </label>
 
                 <label className="flex items-center gap-2 text-slate-200 cursor-pointer hover:text-white">
@@ -934,7 +1244,7 @@ export default function GestioMap({
           </div>
         </div>
 
-        {/* Barra superior dreta: HUD Coordenades, Recentrar i Zoom */}
+        {/* Barra superior dreta: HUD Coordenades, Enquadrar tot i Zoom */}
         <div className="absolute top-3 right-3 z-30 flex items-center gap-2">
           {/* Indicador de Coordenades Reals i Operaris GPS */}
           <div className="bg-slate-900/90 text-white px-2.5 py-1.5 rounded-lg border border-slate-700 text-[11px] font-mono shadow-md backdrop-blur flex items-center gap-2">
@@ -947,16 +1257,18 @@ export default function GestioMap({
               <Crosshair className="w-3.5 h-3.5 text-emerald-400" />
               <span>{currentCenterLat.toFixed(4)}°N, {currentCenterLng.toFixed(4)}°E</span>
             </span>
+            <span className="text-slate-600 hidden sm:inline">|</span>
+            <span className="text-slate-400 hidden sm:inline">z{zoom}</span>
           </div>
 
-          {/* Botó de Recentrar a la Seu Central */}
+          {/* Botó Enquadrar tots els operaris i punts reals */}
           <button
             type="button"
             onClick={handleRecenter}
             className="p-1.5 bg-white/95 dark:bg-slate-900/95 rounded-lg border border-slate-200 dark:border-slate-800 shadow-md backdrop-blur text-slate-700 dark:text-slate-300 hover:text-emerald-500 transition-colors"
-            title="Recentrar mapa"
+            title="Enquadrar tots els operaris i feines al mapa"
           >
-            <RotateCcw className="w-4 h-4" />
+            <Maximize2 className="w-4 h-4" />
           </button>
 
           {/* Controls de Zoom */}
@@ -964,7 +1276,7 @@ export default function GestioMap({
             <button
               type="button"
               onClick={handleZoomIn}
-              disabled={zoom >= 17}
+              disabled={zoom >= 18}
               className="p-1.5 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 disabled:opacity-30 border-b border-slate-200 dark:border-slate-800"
               title="Apropar mapa"
             >
@@ -973,7 +1285,7 @@ export default function GestioMap({
             <button
               type="button"
               onClick={handleZoomOut}
-              disabled={zoom <= 7}
+              disabled={zoom <= 6}
               className="p-1.5 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 disabled:opacity-30"
               title="Allunyar mapa"
             >
@@ -983,10 +1295,10 @@ export default function GestioMap({
         </div>
 
         {/* Controls de Desplaçament (Pan N, S, E, O) */}
-        <div className="absolute bottom-28 right-3 z-30 flex flex-col items-center bg-slate-900/90 border border-slate-700 rounded-xl p-1 shadow-xl backdrop-blur">
+        <div className="absolute bottom-14 right-3 z-30 flex flex-col items-center bg-slate-900/90 border border-slate-700 rounded-xl p-1 shadow-xl backdrop-blur">
           <button
             type="button"
-            onClick={() => setPanY((y) => y - 1)}
+            onClick={() => panByScreenPixels(0, -180)}
             className="p-1 text-slate-300 hover:text-emerald-400 hover:bg-slate-800 rounded transition-colors"
             title="Desplaçar al Nord"
           >
@@ -995,7 +1307,7 @@ export default function GestioMap({
           <div className="flex items-center gap-1">
             <button
               type="button"
-              onClick={() => setPanX((x) => x - 1)}
+              onClick={() => panByScreenPixels(-180, 0)}
               className="p-1 text-slate-300 hover:text-emerald-400 hover:bg-slate-800 rounded transition-colors"
               title="Desplaçar a l'Oest"
             >
@@ -1005,13 +1317,13 @@ export default function GestioMap({
               type="button"
               onClick={handleRecenter}
               className="w-4 h-4 rounded-full bg-emerald-500/20 text-emerald-400 flex items-center justify-center text-[9px] font-bold hover:bg-emerald-500/40"
-              title="Centre"
+              title="Enquadrar tots"
             >
               •
             </button>
             <button
               type="button"
-              onClick={() => setPanX((x) => x + 1)}
+              onClick={() => panByScreenPixels(180, 0)}
               className="p-1 text-slate-300 hover:text-emerald-400 hover:bg-slate-800 rounded transition-colors"
               title="Desplaçar a l'Est"
             >
@@ -1020,7 +1332,7 @@ export default function GestioMap({
           </div>
           <button
             type="button"
-            onClick={() => setPanY((y) => y + 1)}
+            onClick={() => panByScreenPixels(0, 180)}
             className="p-1 text-slate-300 hover:text-emerald-400 hover:bg-slate-800 rounded transition-colors"
             title="Desplaçar al Sud"
           >
@@ -1028,99 +1340,253 @@ export default function GestioMap({
           </button>
         </div>
 
-        {/* CONTENIDOR DEL MAPA (GRID 3x3 DE RAJOLES REALS + CAPA SVG + PINS) */}
-        <div className="absolute inset-0 overflow-hidden flex items-center justify-center bg-slate-950">
-          <div className="relative w-[768px] h-[768px] shrink-0 select-none">
-            {/* 1. Rajoles Cartogràfiques Reals */}
-            <div className="grid grid-cols-3 grid-rows-3 w-[768px] h-[768px] absolute inset-0">
-              {[-1, 0, 1].map((dy) =>
-                [-1, 0, 1].map((dx) => {
-                  const tx = centerTileX + dx;
-                  const ty = centerTileY + dy;
-                  const tileUrl =
-                    modeVisor === "SAT"
-                      ? `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${zoom}/${ty}/${tx}`
-                      : `https://tile.openstreetmap.org/${zoom}/${tx}/${ty}.png`;
+        {/* Llegenda compacta (Sortida, Arribada, Tracking PWA, Feina) */}
+        <div className="absolute bottom-2 left-3 z-30 flex items-center gap-2.5 bg-slate-900/90 backdrop-blur border border-slate-700/80 rounded-lg px-2.5 py-1 text-[10px] text-slate-200 shadow-lg">
+          <span className="flex items-center gap-1">
+            <span className="w-2.5 h-2.5 rounded-full bg-blue-500 border border-white inline-block" />
+            <span>PWA Live</span>
+          </span>
+          <span className="flex items-center gap-1">
+            <span className="w-3.5 h-3.5 rounded-full bg-teal-500 text-slate-950 font-black text-[8px] inline-flex items-center justify-center">
+              S
+            </span>
+            <span>Sortida</span>
+          </span>
+          <span className="flex items-center gap-1">
+            <span className="w-3.5 h-3.5 rounded-full bg-amber-500 text-slate-950 font-black text-[8px] inline-flex items-center justify-center">
+              A
+            </span>
+            <span>Arribada</span>
+          </span>
+          <span className="flex items-center gap-1">
+            <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 border border-white inline-block" />
+            <span>Obra</span>
+          </span>
+        </div>
+
+        {/* CONTENIDOR DEL MAPA FULL-VIEWPORT WEB MERCATOR (EXACTE SUB-PÍXEL + DRAG PAN + WHEEL ZOOM) */}
+        <div
+          ref={mapViewportRef}
+          onPointerDown={handlePointerDownMap}
+          onPointerMove={handlePointerMoveMap}
+          onPointerUp={handlePointerUpMap}
+          onPointerCancel={handlePointerUpMap}
+          onWheel={handleWheelMap}
+          className={`absolute inset-0 overflow-hidden bg-slate-950 touch-none ${
+            isPanning ? "cursor-grabbing" : "cursor-grab"
+          }`}
+        >
+          {/* 1. Rajoles Cartogràfiques Reals cobrint el 100% del viewport */}
+          <div className="absolute inset-0 pointer-events-none select-none">
+            {visibleTiles.map((tile) => {
+              const tileUrl =
+                modeVisor === "SAT"
+                  ? `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${zoom}/${tile.ty}/${tile.wrappedTx}`
+                  : `https://tile.openstreetmap.org/${zoom}/${tile.wrappedTx}/${tile.ty}.png`;
+
+              return (
+                <img
+                  key={`${tile.key}-${modeVisor}`}
+                  src={tileUrl}
+                  alt=""
+                  draggable={false}
+                  style={{
+                    position: "absolute",
+                    width: `${TILE_SIZE}px`,
+                    height: `${TILE_SIZE}px`,
+                    left: `${tile.left.toFixed(1)}px`,
+                    top: `${tile.top.toFixed(1)}px`,
+                  }}
+                  className="block max-w-none select-none"
+                  loading="lazy"
+                />
+              );
+            })}
+          </div>
+
+          {/* 2. Capa Vectorial SVG (Trajectes Sortida→Actual→Arribada, Rutes OT i Radi Cobertura) */}
+          <svg
+            width={viewportSize.width}
+            height={viewportSize.height}
+            viewBox={`0 0 ${viewportSize.width} ${viewportSize.height}`}
+            className="absolute inset-0 w-full h-full pointer-events-none z-10"
+          >
+            {/* Radi de Cobertura */}
+            {capes.cobertura &&
+              pinsQuadrilles.map((op) => (
+                <circle
+                  key={`cobertura-${op.id}`}
+                  cx={op.pos.xPx}
+                  cy={op.pos.yPx}
+                  r={90}
+                  fill="rgba(16, 185, 129, 0.08)"
+                  stroke="rgba(16, 185, 129, 0.35)"
+                  strokeWidth="1.5"
+                  strokeDasharray="4 4"
+                />
+              ))}
+
+            {/* Trajectes GPS reals de cada operari: Sortida -> Posició Actual PWA -> Arribada */}
+            {capes.trajectes &&
+              trajectesOperaris.map((tr) => {
+                const segs: Array<{
+                  key: string;
+                  x1: number;
+                  y1: number;
+                  x2: number;
+                  y2: number;
+                  color: string;
+                  dashed: boolean;
+                  distM: number;
+                }> = [];
+
+                if (tr.sortida && tr.actual) {
+                  const d = calcularDistanciaMetres(
+                    tr.sortida.lat,
+                    tr.sortida.lng,
+                    tr.actual.lat,
+                    tr.actual.lng
+                  );
+                  if (d > 15) {
+                    segs.push({
+                      key: `tr-sa-${tr.operariId}`,
+                      x1: tr.sortida.pos.xPx,
+                      y1: tr.sortida.pos.yPx,
+                      x2: tr.actual.pos.xPx,
+                      y2: tr.actual.pos.yPx,
+                      color: "#14b8a6",
+                      dashed: false,
+                      distM: d,
+                    });
+                  }
+                }
+                if (tr.arribada) {
+                  const origin = tr.actual || tr.sortida;
+                  if (origin) {
+                    const d = calcularDistanciaMetres(
+                      origin.lat,
+                      origin.lng,
+                      tr.arribada.lat,
+                      tr.arribada.lng
+                    );
+                    if (d > 15) {
+                      segs.push({
+                        key: `tr-arr-${tr.operariId}`,
+                        x1: origin.pos.xPx,
+                        y1: origin.pos.yPx,
+                        x2: tr.arribada.pos.xPx,
+                        y2: tr.arribada.pos.yPx,
+                        color: "#f59e0b",
+                        dashed: true,
+                        distM: d,
+                      });
+                    }
+                  }
+                }
+
+                return (
+                  <g key={`trajecte-${tr.operariId}`}>
+                    {segs.map((s) => {
+                      const midX = (s.x1 + s.x2) / 2;
+                      const midY = (s.y1 + s.y2) / 2;
+                      const distLabel =
+                        s.distM >= 1000
+                          ? `${(s.distM / 1000).toFixed(1)} km`
+                          : `${Math.round(s.distM)} m`;
+                      return (
+                        <g key={s.key}>
+                          <line
+                            x1={s.x1}
+                            y1={s.y1}
+                            x2={s.x2}
+                            y2={s.y2}
+                            stroke={s.color}
+                            strokeWidth={tr.isSelected ? 4 : 2.5}
+                            strokeDasharray={s.dashed ? "6 4" : undefined}
+                            strokeLinecap="round"
+                            opacity={tr.isSelected ? 0.95 : 0.72}
+                          />
+                          {tr.isSelected && s.distM > 50 && (
+                            <g transform={`translate(${midX}, ${midY})`}>
+                              <rect
+                                x={-26}
+                                y={-9}
+                                width={52}
+                                height={18}
+                                rx={6}
+                                fill="rgba(15, 23, 42, 0.9)"
+                                stroke={s.color}
+                                strokeWidth="1"
+                              />
+                              <text
+                                x={0}
+                                y={3.5}
+                                textAnchor="middle"
+                                fill="#f8fafc"
+                                fontSize="9.5"
+                                fontFamily="monospace"
+                                fontWeight="700"
+                              >
+                                {distLabel}
+                              </text>
+                            </g>
+                          )}
+                        </g>
+                      );
+                    })}
+                  </g>
+                );
+              })}
+
+            {/* Línies de Ruta Connectant Operari -> Feina Assignada */}
+            {capes.rutes &&
+              pinsQuadrilles.map((op) =>
+                op.assignedJobs.map((f) => {
+                  const fPin = pinsFeines.find((p) => p.id === f.id);
+                  if (!fPin) return null;
+
+                  const isHighlight =
+                    op.isSelected ||
+                    selectedFeinaId === f.id ||
+                    filtreOperariId === op.id;
+
+                  const midX = (op.pos.xPx + fPin.pos.xPx) / 2;
+                  const midY = (op.pos.yPx + fPin.pos.yPx) / 2 - 20;
 
                   return (
-                    <img
-                      key={`${zoom}-${tx}-${ty}-${modeVisor}`}
-                      src={tileUrl}
-                      alt="Cartografia"
-                      className="w-[256px] h-[256px] block border border-slate-800/10 object-cover"
-                      loading="lazy"
-                    />
+                    <g key={`route-${op.id}-${f.id}`}>
+                      <path
+                        d={`M ${op.pos.xPx} ${op.pos.yPx} Q ${midX} ${midY} ${fPin.pos.xPx} ${fPin.pos.yPx}`}
+                        stroke={isHighlight ? "#10b981" : "#38bdf8"}
+                        strokeWidth={isHighlight ? "3" : "1.8"}
+                        strokeDasharray={isHighlight ? "6 3" : "4 4"}
+                        fill="none"
+                        opacity={isHighlight ? "0.9" : "0.45"}
+                      />
+                      <circle
+                        cx={midX}
+                        cy={midY}
+                        r={isHighlight ? "3.5" : "2"}
+                        fill={isHighlight ? "#10b981" : "#38bdf8"}
+                      />
+                    </g>
                   );
                 })
               )}
-            </div>
+          </svg>
 
-            {/* 2. Capa Vectorial SVG (Rutes d'assignació i Radi de Cobertura) */}
-            <svg
-              viewBox="0 0 768 768"
-              className="absolute inset-0 w-full h-full pointer-events-none z-10"
-            >
-              {/* Radi de Cobertura */}
-              {capes.cobertura &&
-                pinsQuadrilles.map((op) => (
-                  <circle
-                    key={`cobertura-${op.id}`}
-                    cx={op.pos.xPx}
-                    cy={op.pos.yPx}
-                    r={90}
-                    fill="rgba(16, 185, 129, 0.08)"
-                    stroke="rgba(16, 185, 129, 0.35)"
-                    strokeWidth="1.5"
-                    strokeDasharray="4 4"
-                  />
-                ))}
-
-              {/* Línies de Ruta Connectant Operari -> Feina */}
-              {capes.rutes &&
-                pinsQuadrilles.map((op) =>
-                  op.assignedJobs.map((f) => {
-                    const fPin = pinsFeines.find((p) => p.id === f.id);
-                    if (!fPin) return null;
-
-                    const isHighlight =
-                      op.isSelected ||
-                      selectedFeinaId === f.id ||
-                      filtreOperariId === op.id;
-
-                    const midX = (op.pos.xPx + fPin.pos.xPx) / 2;
-                    const midY = (op.pos.yPx + fPin.pos.yPx) / 2 - 20;
-
-                    return (
-                      <g key={`route-${op.id}-${f.id}`}>
-                        <path
-                          d={`M ${op.pos.xPx} ${op.pos.yPx} Q ${midX} ${midY} ${fPin.pos.xPx} ${fPin.pos.yPx}`}
-                          stroke={isHighlight ? "#10b981" : "#38bdf8"}
-                          strokeWidth={isHighlight ? "3.5" : "2"}
-                          strokeDasharray={isHighlight ? "6 3" : "4 4"}
-                          fill="none"
-                          opacity={isHighlight ? "0.95" : "0.55"}
-                        />
-                        <circle
-                          cx={midX}
-                          cy={midY}
-                          r={isHighlight ? "3.5" : "2"}
-                          fill={isHighlight ? "#10b981" : "#38bdf8"}
-                        />
-                      </g>
-                    );
-                  })
-                )}
-            </svg>
-
-            {/* 3. Pins de Feines Georeferenciades */}
-            {capes.feines &&
-              pinsFeines.map((pin) => {
+          {/* 3. Pins de Feines Georeferenciades */}
+          {capes.feines &&
+            pinsFeines
+              .filter((pin) => pin.pos.visible)
+              .map((pin) => {
                 const isSelected = pin.isSelected;
                 const isLinked = pin.isLinkedToSelectedOperari;
 
                 return (
                   <div
                     key={pin.id}
+                    data-map-pin="true"
                     style={{ top: pin.pos.top, left: pin.pos.left }}
                     onClick={(e) => {
                       e.stopPropagation();
@@ -1166,37 +1632,102 @@ export default function GestioMap({
                 );
               })}
 
-            {/* 4. Pins de Vehicles / Operaris de Camp */}
-            {capes.operaris &&
-              pinsQuadrilles.map((v) => {
+          {/* 4. Pins de Posició Sortida (S) i Posició Arribada (A) */}
+          {capes.trajectes &&
+            trajectesOperaris.map((tr) => (
+              <React.Fragment key={`pins-tr-${tr.operariId}`}>
+                {tr.sortida && tr.sortida.pos.visible && (
+                  <div
+                    data-map-pin="true"
+                    style={{ top: tr.sortida.pos.top, left: tr.sortida.pos.left }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      focusOperari(tr.operariId);
+                    }}
+                    title={`${tr.nom} · ${tr.sortida.etiqueta}${tr.sortida.timestamp ? ` (${formatDataHoraCurta(tr.sortida.timestamp)})` : ""}`}
+                    className={`absolute z-25 -translate-x-1/2 -translate-y-1/2 pointer-events-auto cursor-pointer transition-transform ${
+                      tr.isSelected ? "scale-115 z-35" : "hover:scale-110"
+                    }`}
+                  >
+                    <div className="flex flex-col items-center">
+                      <div className="w-6 h-6 rounded-full bg-teal-500 text-slate-950 font-black text-[10px] flex items-center justify-center border-2 border-white shadow-lg">
+                        S
+                      </div>
+                      <div className="mt-0.5 px-1.5 py-0.2 rounded bg-teal-950/95 border border-teal-400/60 text-teal-200 text-[9px] font-mono whitespace-nowrap shadow">
+                        Sortida{tr.sortida.timestamp ? ` ${formatHoraCurta(tr.sortida.timestamp)}` : ""}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {tr.arribada && tr.arribada.pos.visible && (
+                  <div
+                    data-map-pin="true"
+                    style={{ top: tr.arribada.pos.top, left: tr.arribada.pos.left }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      focusOperari(tr.operariId);
+                    }}
+                    title={`${tr.nom} · ${tr.arribada.etiqueta}${tr.arribada.timestamp ? ` (${formatDataHoraCurta(tr.arribada.timestamp)})` : ""}`}
+                    className={`absolute z-25 -translate-x-1/2 -translate-y-1/2 pointer-events-auto cursor-pointer transition-transform ${
+                      tr.isSelected ? "scale-115 z-35" : "hover:scale-110"
+                    }`}
+                  >
+                    <div className="flex flex-col items-center">
+                      <div className="w-6 h-6 rounded-full bg-amber-500 text-slate-950 font-black text-[10px] flex items-center justify-center border-2 border-white shadow-lg">
+                        A
+                      </div>
+                      <div className="mt-0.5 px-1.5 py-0.2 rounded bg-amber-950/95 border border-amber-400/60 text-amber-200 text-[9px] font-mono whitespace-nowrap shadow">
+                        Arribada{tr.arribada.timestamp ? ` ${formatHoraCurta(tr.arribada.timestamp)}` : ""}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </React.Fragment>
+            ))}
+
+          {/* 5. Pins de Vehicles / Operaris de Camp (Posició Real PWA) */}
+          {capes.operaris &&
+            pinsQuadrilles
+              .filter((v) => v.pos.visible)
+              .map((v) => {
                 const isSelected = v.isSelected || filtreOperariId === v.id;
 
                 return (
                   <div
                     key={v.id}
+                    data-map-pin="true"
                     style={{ top: v.pos.top, left: v.pos.left }}
                     onClick={(e) => {
                       e.stopPropagation();
                       focusOperari(v.id);
                     }}
                     className={`absolute z-30 -translate-x-1/2 -translate-y-1/2 pointer-events-auto cursor-pointer transition-transform ${
-                      isSelected ? "scale-125 z-40" : "hover:scale-110"
+                      isSelected ? "scale-115 z-40" : "hover:scale-105"
                     }`}
                   >
-                    <div className="relative flex items-center justify-center">
-                      {isSelected && (
-                        <span className="animate-ping absolute inline-flex h-12 w-12 rounded-full bg-blue-400 opacity-60" />
+                    <div className="relative flex flex-col items-center">
+                      {(isSelected || v.live) && (
+                        <span
+                          className={`animate-ping absolute inline-flex h-10 w-10 rounded-full opacity-45 ${
+                            v.live ? "bg-emerald-400" : "bg-blue-400"
+                          }`}
+                        />
                       )}
                       <div
-                        className={`flex items-center gap-1.5 backdrop-blur border text-white rounded-full px-2.5 py-1 text-[11px] shadow-2xl transition-all ${
+                        className={`relative flex items-center gap-1.5 backdrop-blur border text-white rounded-full px-2.5 py-1 text-[11px] shadow-2xl transition-all ${
                           isSelected
                             ? "bg-blue-600 border-white ring-4 ring-blue-500/50 font-bold shadow-blue-500/30"
-                            : "bg-slate-900/95 border-blue-500/50 hover:border-blue-400"
+                            : v.live
+                            ? "bg-slate-900/95 border-emerald-400 hover:border-emerald-300"
+                            : "bg-slate-900/95 border-blue-500/60 hover:border-blue-400"
                         }`}
                       >
-                        <div className="w-5 h-5 rounded-full bg-blue-400 text-slate-900 font-bold text-[10px] flex items-center justify-center">
-                          {v.nom[0]}
-                        </div>
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            v.live ? "bg-emerald-400 animate-pulse" : "bg-blue-400"
+                          }`}
+                        />
                         <Truck className="w-3.5 h-3.5 text-blue-300 shrink-0" />
                         <span className="truncate max-w-[120px] font-medium">{v.nom}</span>
                         {v.assignedJobs.length > 0 && (
@@ -1205,11 +1736,11 @@ export default function GestioMap({
                           </span>
                         )}
                       </div>
+                      <div className="w-2.5 h-2.5 rotate-45 -mt-1.5 bg-slate-900 border-r border-b border-blue-400/70" />
                     </div>
                   </div>
                 );
               })}
-          </div>
         </div>
 
         {/* 3. Popover Flotant de Detall de Feina Seleccionada */}
@@ -1424,10 +1955,10 @@ export default function GestioMap({
           </div>
         )}
 
-        {/* 4. Popover Flotant d'Operari Seleccionat */}
+        {/* 4. Popover Flotant d'Operari Seleccionat (Actual PWA + Sortida + Arribada) */}
         {selectedOperari && !selectedFeina && (
-          <div className="absolute top-16 right-3 z-40 w-72 max-h-[calc(100%-80px)] overflow-y-auto bg-slate-900/95 backdrop-blur border border-slate-700 rounded-xl p-4 shadow-2xl text-white">
-            <div className="flex items-start justify-between pb-2 mb-2 border-b border-slate-800">
+          <div className="absolute top-16 right-3 z-40 w-80 max-h-[calc(100%-80px)] overflow-y-auto bg-slate-900/95 backdrop-blur border border-slate-700 rounded-xl p-4 shadow-2xl text-white">
+            <div className="flex items-start justify-between pb-2 mb-2.5 border-b border-slate-800">
               <div className="flex items-center gap-2">
                 <div className="w-8 h-8 rounded-full bg-blue-500/20 text-blue-400 font-bold text-sm flex items-center justify-center border border-blue-500/30">
                   {selectedOperari.nom[0]}
@@ -1438,13 +1969,16 @@ export default function GestioMap({
                     {selectedOperari.nom} {selectedOperari.cognoms}
                   </h3>
                   <span className="text-[10px] text-blue-400 font-mono">
-                    {selectedOperari.rol} • {selectedOperari.estat}
+                    {selectedOperari.rol} • {selectedOperari.jornada_activa ? "Torn Actiu" : selectedOperari.estat}
                   </span>
                 </div>
               </div>
               <button
                 type="button"
-                onClick={() => setSelectedOperariId(null)}
+                onClick={() => {
+                  setSelectedOperariId(null);
+                  if (onSelectOperari) onSelectOperari(null);
+                }}
                 className="p-1 text-slate-400 hover:text-white rounded"
               >
                 <X className="w-4 h-4" />
@@ -1452,37 +1986,155 @@ export default function GestioMap({
             </div>
 
             <div className="space-y-2 text-xs">
-              <div className="p-2 rounded-lg bg-slate-800/80 border border-slate-700">
-                <div className="text-[10px] text-slate-400 uppercase font-bold mb-0.5">
-                  Posició GPS Real
+              {/* 1. Posició Actual (Tracking PWA) */}
+              <div className="p-2.5 rounded-lg bg-slate-800/85 border border-slate-700">
+                <div className="flex items-center justify-between mb-1">
+                  <span className="text-[10px] text-slate-300 uppercase font-bold flex items-center gap-1">
+                    <Radio
+                      className={`w-3 h-3 ${
+                        isGpsLive(selectedOperari.posicio_actualitzada_at, 5)
+                          ? "text-emerald-400 animate-pulse"
+                          : "text-blue-400"
+                      }`}
+                    />
+                    <span>Posició Actual (PWA)</span>
+                  </span>
+                  {isGpsLive(selectedOperari.posicio_actualitzada_at, 5) && (
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[9px] font-bold">
+                      EN DIRECTE
+                    </span>
+                  )}
                 </div>
                 {hasValidGps(selectedOperari.latitud, selectedOperari.longitud) ? (
-                  <div className="space-y-0.5">
-                    <div className="font-mono text-[11px] text-emerald-400 font-bold">
-                      {Number(selectedOperari.latitud).toFixed(5)}°N,{" "}
-                      {Number(selectedOperari.longitud).toFixed(5)}°E
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          focusPoint(Number(selectedOperari.latitud), Number(selectedOperari.longitud), 16)
+                        }
+                        className="font-mono text-[11px] text-emerald-400 font-bold hover:underline"
+                      >
+                        {Number(selectedOperari.latitud).toFixed(5)}°N,{" "}
+                        {Number(selectedOperari.longitud).toFixed(5)}°E
+                      </button>
+                      <a
+                        href={`https://www.openstreetmap.org/?mlat=${Number(selectedOperari.latitud)}&mlon=${Number(selectedOperari.longitud)}#map=16/${Number(selectedOperari.latitud)}/${Number(selectedOperari.longitud)}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-slate-400 hover:text-white"
+                        title="Obrir a OpenStreetMap"
+                      >
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
                     </div>
                     <div className="text-[10px] text-slate-400">
                       {formatOrigenGps(selectedOperari.posicio_origen)}
+                      {selectedOperari.posicio_precisio_m != null
+                        ? ` · ±${Math.round(Number(selectedOperari.posicio_precisio_m))}m`
+                        : ""}
                       {selectedOperari.posicio_actualitzada_at
-                        ? ` · ${new Date(selectedOperari.posicio_actualitzada_at).toLocaleString("ca-ES", {
-                            day: "2-digit",
-                            month: "2-digit",
-                            hour: "2-digit",
-                            minute: "2-digit",
-                          })}`
+                        ? ` · ${formatDataHoraCurta(selectedOperari.posicio_actualitzada_at)}`
                         : ""}
                     </div>
                   </div>
                 ) : (
                   <div className="text-[11px] text-amber-400">
-                    Sense ubicació GPS registrada encara (pendent de fitxatge o connexió PWA).
+                    Sense senyal GPS encara (pendent de connexió PWA o fitxatge).
+                  </div>
+                )}
+              </div>
+
+              {/* 2. Posició Sortida */}
+              <div className="p-2.5 rounded-lg bg-teal-950/40 border border-teal-700/50">
+                <div className="flex items-center justify-between mb-1">
+                  <span className="text-[10px] text-teal-300 uppercase font-bold flex items-center gap-1">
+                    <Play className="w-3 h-3" />
+                    <span>Posició Sortida</span>
+                  </span>
+                  {selectedOperari.posicio_sortida?.timestamp && (
+                    <span className="text-[10px] font-mono text-teal-200/80">
+                      {formatHoraCurta(selectedOperari.posicio_sortida.timestamp)}
+                    </span>
+                  )}
+                </div>
+                {selectedOperari.posicio_sortida &&
+                hasValidGps(
+                  selectedOperari.posicio_sortida.latitud,
+                  selectedOperari.posicio_sortida.longitud
+                ) ? (
+                  <div className="space-y-0.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        focusPoint(
+                          Number(selectedOperari.posicio_sortida!.latitud),
+                          Number(selectedOperari.posicio_sortida!.longitud),
+                          16
+                        )
+                      }
+                      className="font-mono text-[11px] text-teal-300 font-bold hover:underline"
+                    >
+                      {Number(selectedOperari.posicio_sortida.latitud).toFixed(5)}°N,{" "}
+                      {Number(selectedOperari.posicio_sortida.longitud).toFixed(5)}°E
+                    </button>
+                    <div className="text-[10px] text-slate-300">
+                      {selectedOperari.posicio_sortida.etiqueta}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-slate-400">
+                    Sense registre de sortida (pendent de fitxatge d&apos;entrada o iniciar trajecte).
+                  </div>
+                )}
+              </div>
+
+              {/* 3. Posició Arribada */}
+              <div className="p-2.5 rounded-lg bg-amber-950/35 border border-amber-700/50">
+                <div className="flex items-center justify-between mb-1">
+                  <span className="text-[10px] text-amber-300 uppercase font-bold flex items-center gap-1">
+                    <Flag className="w-3 h-3" />
+                    <span>Posició Arribada</span>
+                  </span>
+                  {selectedOperari.posicio_arribada?.timestamp && (
+                    <span className="text-[10px] font-mono text-amber-200/80">
+                      {formatHoraCurta(selectedOperari.posicio_arribada.timestamp)}
+                    </span>
+                  )}
+                </div>
+                {selectedOperari.posicio_arribada &&
+                hasValidGps(
+                  selectedOperari.posicio_arribada.latitud,
+                  selectedOperari.posicio_arribada.longitud
+                ) ? (
+                  <div className="space-y-0.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        focusPoint(
+                          Number(selectedOperari.posicio_arribada!.latitud),
+                          Number(selectedOperari.posicio_arribada!.longitud),
+                          16
+                        )
+                      }
+                      className="font-mono text-[11px] text-amber-300 font-bold hover:underline"
+                    >
+                      {Number(selectedOperari.posicio_arribada.latitud).toFixed(5)}°N,{" "}
+                      {Number(selectedOperari.posicio_arribada.longitud).toFixed(5)}°E
+                    </button>
+                    <div className="text-[10px] text-slate-300">
+                      {selectedOperari.posicio_arribada.etiqueta}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-slate-400">
+                    Sense registre d&apos;arribada (pendent d&apos;arribar a obra o tancar torn).
                   </div>
                 )}
               </div>
 
               {selectedOperari.telefon && (
-                <div className="flex items-center gap-2 text-slate-300">
+                <div className="flex items-center gap-2 text-slate-300 pt-1">
                   <Phone className="w-3.5 h-3.5 text-emerald-400" />
                   <a href={`tel:${selectedOperari.telefon}`} className="hover:underline">
                     {selectedOperari.telefon}

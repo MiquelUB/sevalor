@@ -3,7 +3,7 @@
 import React, { useEffect, useState, useCallback } from "react";
 import { Play, Square, MapPin, Clock, Truck, AlertCircle, ChevronDown, ChevronUp } from "lucide-react";
 import { localDB } from "@/lib/db";
-import { getAuthToken } from "@/lib/api";
+import { apiFetch } from "@/lib/api";
 import MorningBriefing from "./MorningBriefing";
 import EveningCheckoutModal from "./EveningCheckoutModal";
 
@@ -38,34 +38,24 @@ export default function ControlHorariBar() {
       }
       // Si no hi ha a localStorage, comprovar al servidor si hi ha torn obert
       if (navigator.onLine) {
-        const token = getAuthToken();
-        const headers: Record<string, string> = {};
-        if (token) headers["Authorization"] = `Bearer ${token}`;
-
-        const res = await fetch("/api/v1/operari/jornada/activa", {
-          headers,
-          credentials: "include",
-        });
-        if (res.ok) {
-          const act = await res.json();
-          if (act?.id && act.estat === "EN_CURS") {
-            let lat = 0.0;
-            let lon = 0.0;
-            if (act.geolocalitzacio_inici && act.geolocalitzacio_inici.includes(",")) {
-              const parts = act.geolocalitzacio_inici.split(",");
-              lat = parseFloat(parts[0]) || 0.0;
-              lon = parseFloat(parts[1]) || 0.0;
-            }
-            const jState: JornadaActivaState = {
-              id: act.id,
-              data_inici: act.hora_inici || new Date().toISOString(),
-              lat_inici: lat,
-              lon_inici: lon,
-            };
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(jState));
-            setJornada(jState);
-            return;
+        const act = await apiFetch<any>("/operari/jornada/activa").catch(() => null);
+        if (act?.id && act.estat === "EN_CURS") {
+          let lat = 0.0;
+          let lon = 0.0;
+          if (act.geolocalitzacio_inici && act.geolocalitzacio_inici.includes(",")) {
+            const parts = act.geolocalitzacio_inici.split(",");
+            lat = parseFloat(parts[0]) || 0.0;
+            lon = parseFloat(parts[1]) || 0.0;
           }
+          const jState: JornadaActivaState = {
+            id: act.id,
+            data_inici: act.hora_inici || new Date().toISOString(),
+            lat_inici: lat,
+            lon_inici: lon,
+          };
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(jState));
+          setJornada(jState);
+          return;
         }
       }
       setJornada(null);

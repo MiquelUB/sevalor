@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.operari_pwa.jornada import (
     JornadaInici,
     actualitzar_posicio_usuari,
+    broadcast_operari_gps,
     es_coord_gps_valida,
 )
 from app.core.db import get_db_with_tenant_context
@@ -146,6 +147,15 @@ class OperariUpdate(BaseModel):
     telegram_chat_id: Optional[int] = None
 
 
+class PosicioGpsPunt(BaseModel):
+    latitud: float
+    longitud: float
+    timestamp: Optional[datetime] = None
+    origen: str
+    etiqueta: str
+    feina_codi: Optional[str] = None
+
+
 class OperariResponse(BaseModel):
     id: uuid.UUID
     nif: str
@@ -177,6 +187,11 @@ class OperariResponse(BaseModel):
     longitud: Optional[float] = None
     posicio_actualitzada_at: Optional[datetime] = None
     posicio_origen: Optional[str] = None
+    posicio_precisio_m: Optional[float] = None
+    posicio_sortida: Optional[PosicioGpsPunt] = None
+    posicio_arribada: Optional[PosicioGpsPunt] = None
+    jornada_activa: bool = False
+    jornada_inici_at: Optional[datetime] = None
     pin_generat: Optional[str] = None
     login_url: Optional[str] = None
     telegram_chat_id: Optional[int] = None
@@ -451,11 +466,11 @@ async def _build_operari_response(
         if not op_resp.vehicle_assignat_id:
             op_resp.vehicle_assignat_id = veh.id
 
-    # 3. Posició GPS REAL de l'operari (Zero Mock Data — mai coordenades inventades)
-    # Prioritza el registre GPS vàlid més recent entre:
-    #   a) Telemetria en directe / última ubicació real a `usuaris` (ultima_latitud/longitud)
-    #   b) Últim tram de feina amb coordenades GPS reals (`ordres_treball_trams_temps`)
-    #   c) Últim fitxatge de control horari amb GPS real (`registres_jornada_laboral`)
+    # 3. Posició GPS REAL de l'operari (actual, sortida i arribada — Zero Mock Data)
+    # Prioritza els registres GPS vàlids més recents entre:
+    #   a) Telemetria en directe / última ubicació real a `usuaris` (tracking PWA)
+    #   b) Sortides de trajecte i arribades/finalitzacions d'obra (`ordres_treball` + `ordres_treball_trams_temps`)
+    #   c) Fitxatges de control horari amb GPS real (`registres_jornada_laboral`: entrada = sortida, sortida = retorn/arribada)
     def _parse_geo_str(raw: Optional[str]) -> Optional[tuple[float, float]]:
         if not raw or "," not in raw:
             return None
@@ -467,16 +482,23 @@ async def _build_operari_response(
             return None
         return None
 
+    def _norm_ts(dt: Optional[datetime]) -> datetime:
+        if dt is None:
+            return epoch_min
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
     candidats_gps: List[tuple[datetime, float, float, str]] = []
+    candidats_sortida: List[tuple[datetime, PosicioGpsPunt]] = []
+    candidats_arribada: List[tuple[datetime, PosicioGpsPunt]] = []
     epoch_min = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
-    # 3a) Última posició GPS en directe desada a `usuaris`
+    # 3a) Última posició GPS en directe desada a `usuaris` (tracking PWA)
+    prec_raw = getattr(op, "ultima_posicio_precisio_m", None)
+    op_resp.posicio_precisio_m = round(float(prec_raw), 2) if prec_raw is not None else None
     if es_coord_gps_valida(
         getattr(op, "ultima_latitud", None), getattr(op, "ultima_longitud", None)
     ):
-        ts_usr = getattr(op, "ultima_posicio_at", None) or op.updated_at or epoch_min
-        if ts_usr.tzinfo is None:
-            ts_usr = ts_usr.replace(tzinfo=timezone.utc)
+        ts_usr = _norm_ts(getattr(op, "ultima_posicio_at", None) or op.updated_at)
         candidats_gps.append(
             (
                 ts_usr,
@@ -486,7 +508,86 @@ async def _build_operari_response(
             )
         )
 
-    # 3b) Últim tram de feina amb coordenades GPS reals
+    # 3b) Ordres de treball de l'operari amb GPS de sortida de trajecte o arribada/fi d'obra
+    stmt_ots_gps = (
+        select(OrdreTreball)
+        .where(
+            OrdreTreball.empresa_id == emp_uuid,
+            or_(
+                OrdreTreball.cap_de_colla_id == op.id,
+                OrdreTreball.id.in_(
+                    select(OrdreTreballOperari.ordre_treball_id).where(
+                        OrdreTreballOperari.empresa_id == emp_uuid,
+                        OrdreTreballOperari.operari_id == op.id,
+                    )
+                ),
+            ),
+            or_(
+                OrdreTreball.gps_sortida_lat.is_not(None),
+                OrdreTreball.gps_inici_lat.is_not(None),
+                OrdreTreball.gps_fi_lat.is_not(None),
+            ),
+        )
+        .order_by(OrdreTreball.updated_at.desc())
+        .limit(5)
+    )
+    ots_gps = list((await db.execute(stmt_ots_gps)).scalars().all())
+    ot_codi_map: Dict[uuid.UUID, str] = {ot.id: ot.codi for ot in ots_gps}
+    for ot in ots_gps:
+        if es_coord_gps_valida(getattr(ot, "gps_sortida_lat", None), getattr(ot, "gps_sortida_lng", None)):
+            ts_sort = _norm_ts(getattr(ot, "hora_sortida_trajecte", None) or ot.updated_at)
+            lat_s = round(float(ot.gps_sortida_lat), 6)  # type: ignore[arg-type]
+            lng_s = round(float(ot.gps_sortida_lng), 6)  # type: ignore[arg-type]
+            candidats_gps.append((ts_sort, lat_s, lng_s, "SORTIDA_TRAJECTE"))
+            candidats_sortida.append(
+                (
+                    ts_sort,
+                    PosicioGpsPunt(
+                        latitud=lat_s,
+                        longitud=lng_s,
+                        timestamp=ts_sort if ts_sort != epoch_min else None,
+                        origen="SORTIDA_TRAJECTE",
+                        etiqueta=f"Sortida cap a {ot.codi}",
+                        feina_codi=ot.codi,
+                    ),
+                )
+            )
+        if es_coord_gps_valida(ot.gps_fi_lat, ot.gps_fi_lng):
+            ts_fi = _norm_ts(ot.hora_fi_real or ot.updated_at)
+            lat_f = round(float(ot.gps_fi_lat), 6)  # type: ignore[arg-type]
+            lng_f = round(float(ot.gps_fi_lng), 6)  # type: ignore[arg-type]
+            candidats_arribada.append(
+                (
+                    ts_fi,
+                    PosicioGpsPunt(
+                        latitud=lat_f,
+                        longitud=lng_f,
+                        timestamp=ts_fi if ts_fi != epoch_min else None,
+                        origen="FI_FEINA",
+                        etiqueta=f"Finalització obra {ot.codi}",
+                        feina_codi=ot.codi,
+                    ),
+                )
+            )
+        elif es_coord_gps_valida(ot.gps_inici_lat, ot.gps_inici_lng):
+            ts_ini = _norm_ts(ot.hora_inici_real or ot.updated_at)
+            lat_i = round(float(ot.gps_inici_lat), 6)  # type: ignore[arg-type]
+            lng_i = round(float(ot.gps_inici_lng), 6)  # type: ignore[arg-type]
+            candidats_arribada.append(
+                (
+                    ts_ini,
+                    PosicioGpsPunt(
+                        latitud=lat_i,
+                        longitud=lng_i,
+                        timestamp=ts_ini if ts_ini != epoch_min else None,
+                        origen="ARRIBADA_OBRA",
+                        etiqueta=f"Arribada a obra {ot.codi}",
+                        feina_codi=ot.codi,
+                    ),
+                )
+            )
+
+    # 3c) Últim tram de feina amb coordenades GPS reals
     stmt_tram = (
         select(OrdreTreballTramTemps)
         .where(
@@ -497,34 +598,47 @@ async def _build_operari_response(
         .limit(5)
     )
     for tr in (await db.execute(stmt_tram)).scalars().all():
+        codi_tr = ot_codi_map.get(tr.ordre_treball_id)
         if es_coord_gps_valida(tr.gps_fi_lat, tr.gps_fi_lng):
-            ts_tr = tr.hora_fi or tr.hora_inici or epoch_min
-            if ts_tr.tzinfo is None:
-                ts_tr = ts_tr.replace(tzinfo=timezone.utc)
-            candidats_gps.append(
+            ts_tr = _norm_ts(tr.hora_fi or tr.hora_inici)
+            lat_f = round(float(tr.gps_fi_lat), 6)  # type: ignore[arg-type]
+            lng_f = round(float(tr.gps_fi_lng), 6)  # type: ignore[arg-type]
+            candidats_gps.append((ts_tr, lat_f, lng_f, "TRAM_FEINA"))
+            candidats_arribada.append(
                 (
                     ts_tr,
-                    round(float(tr.gps_fi_lat), 6),  # type: ignore[arg-type]
-                    round(float(tr.gps_fi_lng), 6),  # type: ignore[arg-type]
-                    "TRAM_FEINA",
+                    PosicioGpsPunt(
+                        latitud=lat_f,
+                        longitud=lng_f,
+                        timestamp=ts_tr if ts_tr != epoch_min else None,
+                        origen="FI_FEINA",
+                        etiqueta=f"Finalització obra {codi_tr}" if codi_tr else "Finalització d'obra",
+                        feina_codi=codi_tr,
+                    ),
                 )
             )
             break
         if es_coord_gps_valida(tr.gps_inici_lat, tr.gps_inici_lng):
-            ts_tr = tr.hora_inici or epoch_min
-            if ts_tr.tzinfo is None:
-                ts_tr = ts_tr.replace(tzinfo=timezone.utc)
-            candidats_gps.append(
+            ts_tr = _norm_ts(tr.hora_inici)
+            lat_i = round(float(tr.gps_inici_lat), 6)  # type: ignore[arg-type]
+            lng_i = round(float(tr.gps_inici_lng), 6)  # type: ignore[arg-type]
+            candidats_gps.append((ts_tr, lat_i, lng_i, "TRAM_FEINA"))
+            candidats_arribada.append(
                 (
                     ts_tr,
-                    round(float(tr.gps_inici_lat), 6),  # type: ignore[arg-type]
-                    round(float(tr.gps_inici_lng), 6),  # type: ignore[arg-type]
-                    "TRAM_FEINA",
+                    PosicioGpsPunt(
+                        latitud=lat_i,
+                        longitud=lng_i,
+                        timestamp=ts_tr if ts_tr != epoch_min else None,
+                        origen="ARRIBADA_OBRA",
+                        etiqueta=f"Arribada a obra {codi_tr}" if codi_tr else "Arribada a obra",
+                        feina_codi=codi_tr,
+                    ),
                 )
             )
             break
 
-    # 3c) Últim fitxatge de jornada laboral amb coordenades GPS reals
+    # 3d) Últim fitxatge de jornada laboral amb coordenades GPS reals (sortida = entrada torn, arribada = fi torn)
     stmt_jor = (
         select(RegistreJornadaLaboral)
         .where(
@@ -534,20 +648,45 @@ async def _build_operari_response(
         .order_by(RegistreJornadaLaboral.hora_inici.desc())
         .limit(5)
     )
-    for jor in (await db.execute(stmt_jor)).scalars().all():
+    jornades_recents = list((await db.execute(stmt_jor)).scalars().all())
+    jornada_oberta = next((j for j in jornades_recents if j.estat == "EN_CURS"), None)
+    op_resp.jornada_activa = jornada_oberta is not None
+    op_resp.jornada_inici_at = jornada_oberta.hora_inici if jornada_oberta else None
+
+    for jor in jornades_recents:
         coords_fi = _parse_geo_str(jor.geolocalitzacio_fi)
-        if coords_fi is not None:
-            ts_j = jor.hora_fi or jor.hora_inici or epoch_min
-            if ts_j.tzinfo is None:
-                ts_j = ts_j.replace(tzinfo=timezone.utc)
-            candidats_gps.append((ts_j, coords_fi[0], coords_fi[1], "FITXATGE_JORNADA"))
-            break
         coords_ini = _parse_geo_str(jor.geolocalitzacio_inici)
+        if coords_fi is not None:
+            ts_j_fi = _norm_ts(jor.hora_fi or jor.hora_inici)
+            candidats_gps.append((ts_j_fi, coords_fi[0], coords_fi[1], "FITXATGE_JORNADA"))
+            candidats_arribada.append(
+                (
+                    ts_j_fi,
+                    PosicioGpsPunt(
+                        latitud=coords_fi[0],
+                        longitud=coords_fi[1],
+                        timestamp=ts_j_fi if ts_j_fi != epoch_min else None,
+                        origen="FITXATGE_SORTIDA",
+                        etiqueta="Retorn / Fi de jornada",
+                    ),
+                )
+            )
         if coords_ini is not None:
-            ts_j = jor.hora_inici or epoch_min
-            if ts_j.tzinfo is None:
-                ts_j = ts_j.replace(tzinfo=timezone.utc)
-            candidats_gps.append((ts_j, coords_ini[0], coords_ini[1], "FITXATGE_JORNADA"))
+            ts_j_ini = _norm_ts(jor.hora_inici)
+            candidats_gps.append((ts_j_ini, coords_ini[0], coords_ini[1], "FITXATGE_JORNADA"))
+            candidats_sortida.append(
+                (
+                    ts_j_ini,
+                    PosicioGpsPunt(
+                        latitud=coords_ini[0],
+                        longitud=coords_ini[1],
+                        timestamp=ts_j_ini if ts_j_ini != epoch_min else None,
+                        origen="FITXATGE_ENTRADA",
+                        etiqueta="Inici de jornada",
+                    ),
+                )
+            )
+        if coords_fi is not None or coords_ini is not None:
             break
 
     if candidats_gps:
@@ -562,6 +701,18 @@ async def _build_operari_response(
         op_resp.longitud = None
         op_resp.posicio_actualitzada_at = None
         op_resp.posicio_origen = None
+
+    if candidats_sortida:
+        candidats_sortida.sort(key=lambda item: item[0], reverse=True)
+        op_resp.posicio_sortida = candidats_sortida[0][1]
+    else:
+        op_resp.posicio_sortida = None
+
+    if candidats_arribada:
+        candidats_arribada.sort(key=lambda item: item[0], reverse=True)
+        op_resp.posicio_arribada = candidats_arribada[0][1]
+    else:
+        op_resp.posicio_arribada = None
 
     return op_resp
 
@@ -1375,8 +1526,28 @@ async def fitxar_operari_gestio(
                 "geolocalitzacio_fi": jornada.geolocalitzacio_fi,
             },
         )
+        jornada_id_val = jornada.id
+        hora_fi_val = jornada.hora_fi
         await db.commit()
-        return {"estat": "COMPLERT", "jornada_id": jornada.id}
+        if es_coord_gps_valida(payload.latitud, payload.longitud):
+            lat_r = round(float(payload.latitud), 6)  # type: ignore[arg-type]
+            lng_r = round(float(payload.longitud), 6)  # type: ignore[arg-type]
+            await broadcast_operari_gps(
+                empresa_id=empresa_id,
+                operari_id=operari_id,
+                lat=lat_r,
+                lng=lng_r,
+                ts=hora_fi_val,
+                origen="FITXATGE_JORNADA",
+                posicio_arribada={
+                    "latitud": lat_r,
+                    "longitud": lng_r,
+                    "timestamp": hora_fi_val.isoformat(),
+                    "origen": "FITXATGE_SORTIDA",
+                    "etiqueta": "Retorn / Fi de jornada",
+                },
+            )
+        return {"estat": "COMPLERT", "jornada_id": jornada_id_val}
     else:
         nova_jornada = RegistreJornadaLaboral(
             empresa_id=uuid.UUID(empresa_id),
@@ -1389,6 +1560,8 @@ async def fitxar_operari_gestio(
             db, uuid.UUID(empresa_id), operari_id, payload.latitud, payload.longitud
         )
         await db.flush()
+        nova_jornada_id = nova_jornada.id
+        hora_inici_val = nova_jornada.hora_inici or datetime.now(timezone.utc)
         await SovereignStorageGateway.desar_entitat_json(
             db=db,
             empresa_id=empresa_id,
@@ -1403,7 +1576,25 @@ async def fitxar_operari_gestio(
             },
         )
         await db.commit()
-        return {"estat": "EN_CURS", "jornada_id": nova_jornada.id}
+        if es_coord_gps_valida(payload.latitud, payload.longitud):
+            lat_r = round(float(payload.latitud), 6)  # type: ignore[arg-type]
+            lng_r = round(float(payload.longitud), 6)  # type: ignore[arg-type]
+            await broadcast_operari_gps(
+                empresa_id=empresa_id,
+                operari_id=operari_id,
+                lat=lat_r,
+                lng=lng_r,
+                ts=hora_inici_val,
+                origen="FITXATGE_JORNADA",
+                posicio_sortida={
+                    "latitud": lat_r,
+                    "longitud": lng_r,
+                    "timestamp": hora_inici_val.isoformat(),
+                    "origen": "FITXATGE_ENTRADA",
+                    "etiqueta": "Inici de jornada",
+                },
+            )
+        return {"estat": "EN_CURS", "jornada_id": nova_jornada_id}
 
 
 @router.get("/{operari_id}/control-horari", response_model=None)

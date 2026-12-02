@@ -329,3 +329,167 @@ async def test_creacio_ot_completa_preserva_rls_post_commit(
         # Verificar aïllament RLS: Empresa B no pot llegir aquesta OT
         res_b = await ac.get(f"/api/v1/gestio/feines/{created['id']}", headers=boss_b_headers)
         assert res_b.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_operari_tracking_pwa_sortida_i_arribada_i_rls(
+    admin_session, headers, boss_token
+):
+    """Verifica el cicle complet de tracking PWA, posició de sortida (trajecte/jornada), posició d'arribada (obra/fi jornada) i RLS."""
+    _, emp_a_id = boss_token
+    emp_a_uuid = uuid.UUID(emp_a_id)
+    emp_b_uuid = uuid.uuid4()
+
+    admin_session.add(
+        Empresa(
+            id=emp_a_uuid,
+            nom="Empresa Tracking Sortida Arribada A",
+            nif="B" + uuid.uuid4().hex[:8].upper(),
+            subdomini="gps-sa-a-" + uuid.uuid4().hex[:6],
+            pla_subscripcio="PRO",
+            estat_pagament="ACTIU",
+        )
+    )
+    admin_session.add(
+        Empresa(
+            id=emp_b_uuid,
+            nom="Empresa Tracking Sortida Arribada B",
+            nif="B" + uuid.uuid4().hex[:8].upper(),
+            subdomini="gps-sa-b-" + uuid.uuid4().hex[:6],
+            pla_subscripcio="PRO",
+            estat_pagament="ACTIU",
+        )
+    )
+    await admin_session.flush()
+
+    client_id = uuid.uuid4()
+    op_id = uuid.uuid4()
+    ot_id = uuid.uuid4()
+    codi_ot = f"OT-{uuid.uuid4().hex[:6].upper()}"
+
+    admin_session.add(
+        Client(
+            id=client_id,
+            empresa_id=emp_a_uuid,
+            codi="CLI-TRACK-1",
+            rao_social="Finca Regs Ponent S.L.",
+            nif="B99887766",
+        )
+    )
+    admin_session.add(
+        Usuari(
+            id=op_id,
+            empresa_id=emp_a_uuid,
+            nif="77889900T",
+            nom="Laia",
+            cognoms="TrackGPS",
+            rol="CAP_DE_COLLA",
+            estat="ACTIU",
+        )
+    )
+    await admin_session.flush()
+
+    admin_session.add(
+        OrdreTreball(
+            id=ot_id,
+            empresa_id=emp_a_uuid,
+            codi=codi_ot,
+            client_id=client_id,
+            titol="Manteniment bombament sector 3",
+            adreca="Balaguer, Lleida",
+            estat="ASSIGNADA",
+            cap_de_colla_id=op_id,
+            latitud=41.7912,
+            longitud=0.8055,
+        )
+    )
+    await admin_session.flush()
+
+    op_headers = {
+        "Authorization": f"Bearer {_make_token(emp_a_id, str(op_id), 'CAP_DE_COLLA')}",
+        "X-Empresa-ID": emp_a_id,
+    }
+    boss_b_headers = {
+        "Authorization": f"Bearer {_make_token(str(emp_b_uuid), str(uuid.uuid4()), 'BOSS')}",
+        "X-Empresa-ID": str(emp_b_uuid),
+    }
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+        # 1. Fitxatge entrada jornada a la nau (Lleida)
+        res_j_inici = await ac.post(
+            "/api/v1/operari/jornada/inici",
+            json={"latitud": 41.6176, "longitud": 0.6200},
+            headers=op_headers,
+        )
+        assert res_j_inici.status_code == 201, res_j_inici.text
+        jornada_id = res_j_inici.json()["id"]
+
+        # 2. Iniciar trajecte cap a Balaguer -> registra posició sortida de trajecte
+        res_traj = await ac.put(
+            f"/api/v1/operari/feines/{ot_id}/iniciar-trajecte",
+            json={"latitud": 41.6215, "longitud": 0.6251, "precisio_m": 11.5},
+            headers=op_headers,
+        )
+        assert res_traj.status_code == 200, res_traj.text
+        traj_data = res_traj.json()
+        assert traj_data["gps_sortida_lat"] == pytest.approx(41.6215, abs=1e-4)
+        assert traj_data["gps_sortida_lng"] == pytest.approx(0.6251, abs=1e-4)
+
+        # 3. Tracking PWA en ruta (punt intermedi) amb precisió
+        res_pos = await ac.post(
+            "/api/v1/operari/posicio",
+            json={"latitud": 41.701234, "longitud": 0.712345, "precisio_m": 9.2},
+            headers=op_headers,
+        )
+        assert res_pos.status_code == 200, res_pos.text
+        assert res_pos.json()["precisio_m"] == pytest.approx(9.2, abs=0.1)
+
+        # 4. Arribada a obra (inici feina a Balaguer dins geovalla)
+        res_com = await ac.put(
+            f"/api/v1/operari/feines/{ot_id}/comencar",
+            json={"lat": 41.7912, "lng": 0.8055},
+            headers=op_headers,
+        )
+        assert res_com.status_code == 200, res_com.text
+
+        # 5. Consultar GET /gestio/operaris i verificar actual + sortida + arribada + jornada_activa
+        res_ops = await ac.get("/api/v1/gestio/operaris", headers=headers)
+        assert res_ops.status_code == 200, res_ops.text
+        laia = next((o for o in res_ops.json() if o["id"] == str(op_id)), None)
+        assert laia is not None
+        assert laia["jornada_activa"] is True
+        assert laia["latitud"] == pytest.approx(41.7912, abs=1e-4)
+        assert laia["longitud"] == pytest.approx(0.8055, abs=1e-4)
+        assert laia["posicio_precisio_m"] == pytest.approx(9.2, abs=0.2)
+
+        assert laia["posicio_sortida"] is not None
+        assert laia["posicio_sortida"]["latitud"] == pytest.approx(41.6215, abs=1e-4)
+        assert laia["posicio_sortida"]["longitud"] == pytest.approx(0.6251, abs=1e-4)
+        assert laia["posicio_sortida"]["origen"] == "SORTIDA_TRAJECTE"
+
+        assert laia["posicio_arribada"] is not None
+        assert laia["posicio_arribada"]["latitud"] == pytest.approx(41.7912, abs=1e-4)
+        assert laia["posicio_arribada"]["longitud"] == pytest.approx(0.8055, abs=1e-4)
+        assert laia["posicio_arribada"]["origen"] == "ARRIBADA_OBRA"
+
+        # 6. Tancar jornada (retorn a nau Lleida) -> actualitza posició arribada a FITXATGE_SORTIDA
+        res_j_fi = await ac.post(
+            f"/api/v1/operari/jornada/{jornada_id}/fi",
+            json={"latitud": 41.6180, "longitud": 0.6210},
+            headers=op_headers,
+        )
+        assert res_j_fi.status_code == 200, res_j_fi.text
+
+        res_ops_fi = await ac.get("/api/v1/gestio/operaris", headers=headers)
+        assert res_ops_fi.status_code == 200, res_ops_fi.text
+        laia_fi = next((o for o in res_ops_fi.json() if o["id"] == str(op_id)), None)
+        assert laia_fi is not None
+        assert laia_fi["jornada_activa"] is False
+        assert laia_fi["posicio_arribada"] is not None
+        assert laia_fi["posicio_arribada"]["latitud"] == pytest.approx(41.6180, abs=1e-4)
+        assert laia_fi["posicio_arribada"]["origen"] == "FITXATGE_SORTIDA"
+
+        # 7. RLS: Empresa B no pot veure la posició ni dades de Laia
+        res_b = await ac.get("/api/v1/gestio/operaris", headers=boss_b_headers)
+        assert res_b.status_code == 200
+        assert all(o["id"] != str(op_id) for o in res_b.json())

@@ -4,7 +4,8 @@ import React, { useState, useEffect } from "react";
 import Link from "next/link";
 import { FileCheck2, Gauge, Square, X, AlertCircle, ShieldAlert, Camera, CheckCircle2 } from "lucide-react";
 import { localDB } from "@/lib/db";
-import { getAuthToken } from "@/lib/api";
+import { apiFetch } from "@/lib/api";
+import { obtenirPosicioGPSResilient } from "@/lib/gps-tracking";
 import { CAMERA_LIVE_INPUT_PROPS, compressImageToWebP } from "@/lib/media";
 import { JornadaActivaState } from "./ControlHorariBar";
 
@@ -57,19 +58,7 @@ export default function EveningCheckoutModal({
 
   if (!isOpen || !jornada) return null;
 
-  const obtenirGPS = (): Promise<{ latitud: number; longitud: number }> => {
-    return new Promise((resolve, reject) => {
-      if (!navigator.geolocation) {
-        reject(new Error("El dispositiu no disposa de geolocalització GPS."));
-        return;
-      }
-      navigator.geolocation.getCurrentPosition(
-        (p) => resolve({ latitud: p.coords.latitude, longitud: p.coords.longitude }),
-        () => reject(new Error("Cal senyal GPS vàlid per finalitzar el torn.")),
-        { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
-      );
-    });
-  };
+  const obtenirGPS = () => obtenirPosicioGPSResilient({ maximumAgeMs: 0 });
 
   const handleConfirmarTancament = async () => {
     const orphans = await localDB.camera_captures.filter((c) => !c.assignada).count();
@@ -106,40 +95,21 @@ export default function EveningCheckoutModal({
       const nowIso = new Date().toISOString();
 
       if (navigator.onLine) {
-        const token = getAuthToken();
-        const authHeaders: Record<string, string> = {};
-        if (token) authHeaders["Authorization"] = `Bearer ${token}`;
-
         const formOdo = new FormData();
         formOdo.append("foto_odometre", fotoOdometreFinal, `odometre_fi_${Date.now()}.webp`);
         formOdo.append("moment", "FI");
-        const odoRes = await fetch(`/api/v1/operari/jornada/${jornada.id}/odometre-foto`, {
+        await apiFetch(`/operari/jornada/${jornada.id}/odometre-foto`, {
           method: "POST",
-          headers: authHeaders,
-          credentials: "include",
           body: formOdo,
         });
-        if (!odoRes.ok) {
-          const errOdo = await odoRes.json().catch(() => ({}));
-          throw new Error(errOdo.detail || "Error pujant la fotografia de l'odòmetre final.");
-        }
 
-        const headers: Record<string, string> = {
-          "Content-Type": "application/json",
-          ...authHeaders,
-        };
-
-        await fetch("/api/v1/operari/tiquets/checkout-custodia", {
+        await apiFetch("/operari/tiquets/checkout-custodia", {
           method: "POST",
-          headers,
-          credentials: "include",
           body: JSON.stringify({}),
-        });
+        }).catch(() => {});
 
-        const res = await fetch(`/api/v1/operari/jornada/${jornada.id}/fi`, {
+        await apiFetch(`/operari/jornada/${jornada.id}/fi`, {
           method: "POST",
-          headers,
-          credentials: "include",
           body: JSON.stringify({
             latitud: coords.latitud,
             longitud: coords.longitud,
@@ -147,11 +117,6 @@ export default function EveningCheckoutModal({
             lon: coords.longitud,
           }),
         });
-
-        if (!res.ok) {
-          const errData = await res.json().catch(() => ({}));
-          throw new Error(errData.detail || "Error en tancar la jornada al servidor.");
-        }
       } else {
         await localDB.sync_queue.add({
           id: crypto.randomUUID(),

@@ -568,8 +568,21 @@ export default function LlistaMaquinesPage() {
     setTrajecteFeedback(null);
     setTrajecteError(null);
     try {
-      const res = await apiFetch<{ missatge?: string }>(`/operari/feines/${id}/iniciar-trajecte`, {
+      const coords = await obtenirGPS();
+      const bodyPayload: Record<string, unknown> = {};
+      if (coords.latitud != null && coords.longitud != null) {
+        bodyPayload.latitud = coords.latitud;
+        bodyPayload.longitud = coords.longitud;
+        bodyPayload.lat = coords.latitud;
+        bodyPayload.lng = coords.longitud;
+      }
+      const res = await apiFetch<{
+        missatge?: string;
+        gps_sortida_lat?: number | null;
+        gps_sortida_lng?: number | null;
+      }>(`/operari/feines/${id}/iniciar-trajecte`, {
         method: "PUT",
+        body: JSON.stringify(bodyPayload),
       });
       setOrdre((prev) =>
         prev
@@ -581,7 +594,15 @@ export default function LlistaMaquinesPage() {
             }
           : null
       );
-      setTrajecteFeedback(res?.missatge || "Trajecte iniciat! Vehicle en ruta (ETA 25 min).");
+      const gpsSuffix =
+        coords.latitud != null && coords.longitud != null
+          ? ` · Sortida GPS: ${coords.latitud.toFixed(4)}, ${coords.longitud.toFixed(4)}`
+          : coords.gpsAvis
+          ? ` (${coords.gpsAvis})`
+          : "";
+      setTrajecteFeedback(
+        `${res?.missatge || "Trajecte iniciat! Vehicle en ruta (ETA 25 min)."}${gpsSuffix}`
+      );
     } catch (e: unknown) {
       setTrajecteError(
         e instanceof Error ? e.message : "No s'ha pogut iniciar el trajecte."

@@ -85,6 +85,7 @@ export interface SyncQueueItem {
   bloc_uuid: string;
   acció:
     | "FITXAR_JORNADA"
+    | "ACTUALITZAR_POSICIO"
     | "ACTUALITZAR_PICKING"
     | "CREAR_TIQUET"
     | "REPORTAR_INCIDENCIA"

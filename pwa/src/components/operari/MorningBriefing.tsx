@@ -14,7 +14,8 @@ import {
   Camera,
 } from "lucide-react";
 import { localDB } from "@/lib/db";
-import { getAuthToken } from "@/lib/api";
+import { apiFetch } from "@/lib/api";
+import { obtenirPosicioGPSResilient } from "@/lib/gps-tracking";
 import { CAMERA_LIVE_INPUT_PROPS, compressImageToWebP } from "@/lib/media";
 
 interface VehicleItem {
@@ -69,12 +70,8 @@ export default function MorningBriefing({
     async function carregarVehicles() {
       if (navigator.onLine) {
         try {
-          const token = getAuthToken();
-          const headers: Record<string, string> = {};
-          if (token) headers["Authorization"] = `Bearer ${token}`;
-          const res = await fetch("/api/v1/operari/vehicles", { headers, credentials: "include" });
-          if (res.ok) {
-            const data: VehicleItem[] = await res.json();
+          const data = await apiFetch<VehicleItem[]>("/operari/vehicles");
+          if (Array.isArray(data)) {
             setVehicles(data);
           }
         } catch {
@@ -87,19 +84,7 @@ export default function MorningBriefing({
 
   if (!isOpen) return null;
 
-  const obtenirGPS = (): Promise<{ latitud: number; longitud: number }> => {
-    return new Promise((resolve, reject) => {
-      if (!navigator.geolocation) {
-        reject(new Error("El dispositiu no disposa de geolocalització GPS."));
-        return;
-      }
-      navigator.geolocation.getCurrentPosition(
-        (p) => resolve({ latitud: p.coords.latitude, longitud: p.coords.longitude }),
-        () => reject(new Error("Permís de GPS denegat o senyal GPS insuficient.")),
-        { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
-      );
-    });
-  };
+  const obtenirGPS = () => obtenirPosicioGPSResilient({ maximumAgeMs: 0 });
 
   const handleStep1Fitxar = async () => {
     setLoading(true);
@@ -110,14 +95,8 @@ export default function MorningBriefing({
       let novaJornadaId = crypto.randomUUID();
 
       if (navigator.onLine) {
-        const token = getAuthToken();
-        const headers: Record<string, string> = { "Content-Type": "application/json" };
-        if (token) headers["Authorization"] = `Bearer ${token}`;
-
-        const res = await fetch("/api/v1/operari/jornada/inici", {
+        const data = await apiFetch<{ id: string }>("/operari/jornada/inici", {
           method: "POST",
-          headers,
-          credentials: "include",
           body: JSON.stringify({
             latitud: coords.latitud,
             longitud: coords.longitud,
@@ -125,12 +104,6 @@ export default function MorningBriefing({
             lon: coords.longitud,
           }),
         });
-
-        if (!res.ok) {
-          const errData = await res.json().catch(() => ({}));
-          throw new Error(errData.detail || "Error en registrar l'inici de jornada al servidor.");
-        }
-        const data = await res.json();
         novaJornadaId = data.id;
       } else {
         await localDB.sync_queue.add({
@@ -188,42 +161,28 @@ export default function MorningBriefing({
       if (selectedVehicleId.trim()) {
         let odometreFotoPath = "offline_odometre_inici.webp";
         if (navigator.onLine && jornadaId && fotoOdometreInici) {
-          const token = getAuthToken();
-          const authHeaders: Record<string, string> = {};
-          if (token) authHeaders["Authorization"] = `Bearer ${token}`;
-
           const formData = new FormData();
           formData.append("foto_odometre", fotoOdometreInici, `odometre_inici_${Date.now()}.webp`);
           formData.append("vehicle_id", selectedVehicleId.trim());
           formData.append("moment", "INICI");
 
-          const fotoRes = await fetch(`/api/v1/operari/jornada/${jornadaId}/odometre-foto`, {
-            method: "POST",
-            headers: authHeaders,
-            credentials: "include",
-            body: formData,
-          });
-          if (!fotoRes.ok) {
-            const errFoto = await fotoRes.json().catch(() => ({}));
-            throw new Error(errFoto.detail || "Error pujant la foto de l'odòmetre.");
-          }
-          const fotoData = await fotoRes.json();
+          const fotoData = await apiFetch<{ foto_odometre_path?: string }>(
+            `/operari/jornada/${jornadaId}/odometre-foto`,
+            {
+              method: "POST",
+              body: formData,
+            }
+          );
           odometreFotoPath = fotoData.foto_odometre_path || odometreFotoPath;
 
-          const res = await fetch(`/api/v1/operari/jornada/${jornadaId}/vehicle`, {
+          await apiFetch(`/operari/jornada/${jornadaId}/vehicle`, {
             method: "POST",
-            headers: { "Content-Type": "application/json", ...authHeaders },
-            credentials: "include",
             body: JSON.stringify({
               vehicle_id: selectedVehicleId.trim(),
               odometre_foto_path: odometreFotoPath,
               fotos_check_in: [odometreFotoPath],
             }),
           });
-          if (!res.ok) {
-            const errData = await res.json().catch(() => ({}));
-            throw new Error(errData.detail || "Error assignant el vehicle a la jornada.");
-          }
         }
 
         // Actualitzar estat de la jornada al localStorage
@@ -243,14 +202,8 @@ export default function MorningBriefing({
 
       // Carregar feines del dia per al Pas 3
       if (navigator.onLine) {
-        const token = getAuthToken();
-        const headers: Record<string, string> = {};
-        if (token) headers["Authorization"] = `Bearer ${token}`;
-        const resFeines = await fetch("/api/v1/operari/feines", { headers, credentials: "include" });
-        if (resFeines.ok) {
-          const dadesFeines = await resFeines.json();
-          setFeinesDia(dadesFeines || []);
-        }
+        const dadesFeines = await apiFetch<any[]>("/operari/feines").catch(() => []);
+        setFeinesDia(Array.isArray(dadesFeines) ? dadesFeines : []);
       } else {
         const offlineFeines = await localDB.ordres.toArray();
         setFeinesDia(offlineFeines || []);
@@ -269,17 +222,8 @@ export default function MorningBriefing({
     setError(null);
     try {
       if (navigator.onLine) {
-        const token = getAuthToken();
-        const headers: Record<string, string> = {};
-        if (token) headers["Authorization"] = `Bearer ${token}`;
-        const resMat = await fetch("/api/v1/operari/picking/materials", {
-          headers,
-          credentials: "include",
-        });
-        if (resMat.ok) {
-          const dadesMat = await resMat.json();
-          setMaterialsPicking(dadesMat || []);
-        }
+        const dadesMat = await apiFetch<any[]>("/operari/picking/materials").catch(() => []);
+        setMaterialsPicking(Array.isArray(dadesMat) ? dadesMat : []);
       } else {
         const offlinePicking = await localDB.picking.toArray();
         setMaterialsPicking(offlinePicking || []);

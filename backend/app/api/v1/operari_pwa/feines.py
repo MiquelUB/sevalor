@@ -10,7 +10,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.operari_pwa.jornada import actualitzar_posicio_usuari
+from app.api.v1.operari_pwa.jornada import (
+    actualitzar_posicio_usuari,
+    broadcast_operari_gps,
+    es_coord_gps_valida,
+)
 from app.core.db import get_db_with_tenant_context
 from app.core.security import get_current_user_id, require_roles
 from app.models.models import (
@@ -335,52 +339,121 @@ def calcular_distancia_metres(lat1: float, lon1: float, lat2: float, lon2: float
     return R * c
 
 
+class IniciarTrajecteRequest(BaseModel):
+    latitud: Optional[float] = None
+    longitud: Optional[float] = None
+    lat: Optional[float] = None
+    lng: Optional[float] = None
+    lon: Optional[float] = None
+    precisio_m: Optional[float] = None
+    accuracy: Optional[float] = None
+
+    def model_post_init(self, __context: Any) -> None:
+        if self.latitud is None and self.lat is not None:
+            self.latitud = self.lat
+        if self.longitud is None and self.lng is not None:
+            self.longitud = self.lng
+        if self.longitud is None and self.lon is not None:
+            self.longitud = self.lon
+        if self.precisio_m is None and self.accuracy is not None:
+            self.precisio_m = self.accuracy
+
+
 class IniciarTrajecteResponse(BaseModel):
     feina_id: uuid.UUID
     estat_vehicle: str
     eta_minuts: int
     missatge: str
+    gps_sortida_lat: Optional[float] = None
+    gps_sortida_lng: Optional[float] = None
+    hora_sortida_trajecte: Optional[datetime] = None
 
 
 @router.put("/feines/{feina_id}/iniciar-trajecte", response_model=IniciarTrajecteResponse)
 async def iniciar_trajecte(
-    feina_id: uuid.UUID, request: Request, db: AsyncSession = Depends(get_db_with_tenant_context)
+    feina_id: uuid.UUID,
+    request: Request,
+    payload: Optional[IniciarTrajecteRequest] = None,
+    db: AsyncSession = Depends(get_db_with_tenant_context),
 ):
-    """Commuta el vehicle a Blau (En trànsit) i activa buffer de 25 min (Spec 013 RF-11)."""
+    """Commuta el vehicle a Blau (En trànsit), registra la posició GPS de sortida i activa ETA (Spec 013 RF-11)."""
     empresa_id = request.state.empresa_id
     if not empresa_id or empresa_id == "undefined":
         raise HTTPException(status_code=401)
+    emp_uuid = uuid.UUID(empresa_id)
+    usuari_id = uuid.UUID(_get_usuari_id(request))
 
     ot_res = await db.execute(
         select(OrdreTreball).where(
-            OrdreTreball.id == feina_id, OrdreTreball.empresa_id == uuid.UUID(empresa_id)
+            OrdreTreball.id == feina_id, OrdreTreball.empresa_id == emp_uuid
         )
     )
     feina = ot_res.scalars().first()
     if not feina:
         raise HTTPException(status_code=404, detail="Feina no trobada")
 
+    now = datetime.now(timezone.utc)
     if feina.estat in ("PENDENT", "ASSIGNADA", "PROGRAMADA"):
         feina.estat = "EN_RUTA"
+
+    sortida_lat: Optional[float] = None
+    sortida_lng: Optional[float] = None
+    precisio_m = payload.precisio_m if payload else None
+    if payload and es_coord_gps_valida(payload.latitud, payload.longitud):
+        sortida_lat = round(float(payload.latitud), 6)  # type: ignore[arg-type]
+        sortida_lng = round(float(payload.longitud), 6)  # type: ignore[arg-type]
+        feina.gps_sortida_lat = sortida_lat
+        feina.gps_sortida_lng = sortida_lng
+        feina.hora_sortida_trajecte = now
+        await actualitzar_posicio_usuari(
+            db, emp_uuid, usuari_id, sortida_lat, sortida_lng, now, precisio_m=precisio_m
+        )
+    elif feina.hora_sortida_trajecte is None:
+        feina.hora_sortida_trajecte = now
 
     if feina.vehicle_id:
         veh_res = await db.execute(
             select(Vehicle).where(
                 Vehicle.id == feina.vehicle_id,
-                Vehicle.empresa_id == uuid.UUID(empresa_id),
+                Vehicle.empresa_id == emp_uuid,
             )
         )
         veh = veh_res.scalars().first()
         if veh:
             veh.estat = "EN_TRANSIT"
 
+    feina_id_val = feina.id
+    feina_codi_val = feina.codi
+    hora_sortida_val = feina.hora_sortida_trajecte
     await db.commit()
 
+    if sortida_lat is not None and sortida_lng is not None:
+        await broadcast_operari_gps(
+            empresa_id=emp_uuid,
+            operari_id=usuari_id,
+            lat=sortida_lat,
+            lng=sortida_lng,
+            ts=now,
+            origen="SORTIDA_TRAJECTE",
+            precisio_m=precisio_m,
+            posicio_sortida={
+                "latitud": sortida_lat,
+                "longitud": sortida_lng,
+                "timestamp": now.isoformat(),
+                "origen": "SORTIDA_TRAJECTE",
+                "etiqueta": f"Sortida cap a {feina_codi_val}",
+                "feina_codi": feina_codi_val,
+            },
+        )
+
     return IniciarTrajecteResponse(
-        feina_id=feina.id,
+        feina_id=feina_id_val,
         estat_vehicle="EN_TRANSIT",
         eta_minuts=25,
         missatge="Vehicle en trànsit, ETA de 25 minuts activat",
+        gps_sortida_lat=sortida_lat,
+        gps_sortida_lng=sortida_lng,
+        hora_sortida_trajecte=hora_sortida_val,
     )
 
 
@@ -671,6 +744,7 @@ async def comencar_feina(
             feina.foto_evidencia_desviacio = payload.foto_evidencia_desviacio
 
     feina.estat = "EN_CURS"
+    feina_codi_val = feina.codi
     await actualitzar_posicio_usuari(db, emp_uuid, usuari_id, payload.lat, payload.lng, now)
     try:
         await db.commit()
@@ -680,6 +754,26 @@ async def comencar_feina(
         raise HTTPException(
             status_code=500,
             detail=f"Error en persistir inici de feina i geovalla a la base de dades: {str(e)}",
+        )
+
+    if es_coord_gps_valida(payload.lat, payload.lng):
+        lat_r = round(float(payload.lat), 6)  # type: ignore[arg-type]
+        lng_r = round(float(payload.lng), 6)  # type: ignore[arg-type]
+        await broadcast_operari_gps(
+            empresa_id=emp_uuid,
+            operari_id=usuari_id,
+            lat=lat_r,
+            lng=lng_r,
+            ts=now,
+            origen="TRAM_FEINA",
+            posicio_arribada={
+                "latitud": lat_r,
+                "longitud": lng_r,
+                "timestamp": now.isoformat(),
+                "origen": "ARRIBADA_OBRA",
+                "etiqueta": f"Arribada a obra {feina_codi_val}",
+                "feina_codi": feina_codi_val,
+            },
         )
 
     temps_acumulat_segons = sum(
@@ -791,6 +885,7 @@ async def finalitzar_temps_feina(
         if payload.foto_evidencia_desviacio:
             feina.foto_evidencia_desviacio = payload.foto_evidencia_desviacio
 
+    feina_codi_val = feina.codi
     try:
         await db.commit()
     except Exception as e:
@@ -799,6 +894,26 @@ async def finalitzar_temps_feina(
         raise HTTPException(
             status_code=500,
             detail=f"Error en persistir final de feina i geovalla a la base de dades: {str(e)}",
+        )
+
+    if op_uid is not None and es_coord_gps_valida(payload.lat, payload.lng):
+        lat_r = round(float(payload.lat), 6)  # type: ignore[arg-type]
+        lng_r = round(float(payload.lng), 6)  # type: ignore[arg-type]
+        await broadcast_operari_gps(
+            empresa_id=emp_uuid,
+            operari_id=op_uid,
+            lat=lat_r,
+            lng=lng_r,
+            ts=now,
+            origen="TRAM_FEINA",
+            posicio_arribada={
+                "latitud": lat_r,
+                "longitud": lng_r,
+                "timestamp": now.isoformat(),
+                "origen": "FI_FEINA",
+                "etiqueta": f"Finalització obra {feina_codi_val}",
+                "feina_codi": feina_codi_val,
+            },
         )
 
     preu_hora = await resoldre_preu_hora_control_panel(db, emp_uuid, feina)

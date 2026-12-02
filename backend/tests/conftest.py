@@ -73,7 +73,18 @@ async def setup_test_database():
                 ALTER TABLE public.usuaris
                     ADD COLUMN IF NOT EXISTS ultima_latitud NUMERIC(9, 6),
                     ADD COLUMN IF NOT EXISTS ultima_longitud NUMERIC(9, 6),
-                    ADD COLUMN IF NOT EXISTS ultima_posicio_at TIMESTAMPTZ;
+                    ADD COLUMN IF NOT EXISTS ultima_posicio_at TIMESTAMPTZ,
+                    ADD COLUMN IF NOT EXISTS ultima_posicio_precisio_m NUMERIC(8, 2);
+                """
+            )
+        )
+        await conn.execute(
+            text(
+                """
+                ALTER TABLE public.ordres_treball
+                    ADD COLUMN IF NOT EXISTS gps_sortida_lat NUMERIC(9, 6),
+                    ADD COLUMN IF NOT EXISTS gps_sortida_lng NUMERIC(9, 6),
+                    ADD COLUMN IF NOT EXISTS hora_sortida_trajecte TIMESTAMPTZ;
                 """
             )
         )

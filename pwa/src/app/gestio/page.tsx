@@ -172,6 +172,12 @@ export default function GestioDashboardPage() {
                         longitud: Number(msg.longitud),
                         posicio_actualitzada_at: msg.posicio_actualitzada_at || new Date().toISOString(),
                         posicio_origen: msg.posicio_origen || "GPS_TEMPS_REAL",
+                        posicio_precisio_m:
+                          msg.posicio_precisio_m != null
+                            ? Number(msg.posicio_precisio_m)
+                            : op.posicio_precisio_m,
+                        posicio_sortida: msg.posicio_sortida ?? op.posicio_sortida,
+                        posicio_arribada: msg.posicio_arribada ?? op.posicio_arribada,
                       }
                     : op
                 )
