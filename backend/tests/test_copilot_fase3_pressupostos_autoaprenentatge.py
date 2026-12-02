@@ -474,13 +474,15 @@ async def test_fase3_pressupost_copilot_autoaprenentatge_recursos_hitl_rbac_i_rl
             assert mo_lines[0]["preu_unitari"] == pytest.approx(48.0)
             assert draft["total_estimat"] is not None and draft["total_estimat"] > 0
 
-            # Verificar que la skill `pressupostos_ia` ha viatjat al prompt del LLM local amb Qwen3 no-think
+            # Verificar que la skill `pressupostos_ia` ha viatjat al prompt del LLM local amb Qwen3 no-think ràpid
             post_calls = [c["body"] for c in wss_a["llm_calls"] if c.get("method") == "POST"]
             assert len(post_calls) == 1
             assert "<skill_pressupostos>" in post_calls[0]["messages"][0]["content"]
             assert "### glossari_i_criteris" not in post_calls[0]["messages"][0]["content"]
             assert post_calls[0].get("chat_template_kwargs") == {"enable_thinking": False}
-            assert int(post_calls[0].get("max_tokens") or 0) >= 500
+            assert post_calls[0].get("reasoning_effort") == "none"
+            assert "response_format" not in post_calls[0]
+            assert int(post_calls[0].get("max_tokens") or 0) <= 360
 
             # HITL estricte: 0 pressupostos definitius creats a PostgreSQL sense validació humana
             pres_bd = (
@@ -645,15 +647,14 @@ async def test_fase3_qwen3_reasoning_truncat_cap_503_fals_avis_especialitat_i_fi
         },
     }
 
-    mode_holder = {"mode": "recover_on_retry"}
+    mode_holder = {"mode": "normal_text"}
 
     def _qwen3_reply_builder(req_body: Dict[str, Any]) -> Dict[str, Any]:
-        # 1a crida amb json_schema -> sempre simula truncament reasoning_content real de Qwen3
-        if "response_format" in req_body:
-            return truncated_qwen3_resp
-        if mode_holder["mode"] == "recover_on_retry":
+        # Mai ha d'intentar carregar un model multimodal `-vl-` (evita cold-load de 31s)
+        assert "-vl-" not in str(req_body.get("model") or "").lower()
+        if mode_holder["mode"] == "normal_text":
             return {
-                "id": "chatcmpl-retry-ok",
+                "id": "chatcmpl-fast-text-ok",
                 "object": "chat.completion",
                 "model": req_body.get("model", "qwen3-4b"),
                 "choices": [
@@ -667,7 +668,7 @@ async def test_fase3_qwen3_reasoning_truncat_cap_503_fals_avis_especialitat_i_fi
                     }
                 ],
             }
-        # Mode persistentment truncat fins i tot en text pla
+        # Mode truncat real de Qwen3 (`content=""`, `reasoning_content`, `finish_reason="length"`)
         return truncated_qwen3_resp
 
     headers_boss = {"Authorization": f"Bearer {_jwt(boss_id, emp_id, 'BOSS')}"}
@@ -702,7 +703,7 @@ async def test_fase3_qwen3_reasoning_truncat_cap_503_fals_avis_especialitat_i_fi
         )
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
-            # Sub-escenari A: 1a crida truncada en reasoning_content -> reintent text pla -> 200 OK!
+            # Sub-escenari A: 1 sola crida ràpida en text pla sense GBNF pesat -> 200 OK immediat!
             r_a = await ac.post(
                 "/api/v1/gestio/pressupostos/generar-ia",
                 json={
@@ -724,7 +725,8 @@ async def test_fase3_qwen3_reasoning_truncat_cap_503_fals_avis_especialitat_i_fi
             # Filtre d'outlier: les 96 h de la nau industrial NO s'han d'heretar com a 58 h ni 96 h
             assert d_a["hores_proposades"] is not None and d_a["hores_proposades"] <= 10.0
 
-            # Sub-escenari B: fins i tot el reintent queda truncat en reasoning_content -> 200 OK determinista HITL (cap 503 fals!)
+            # Sub-escenari B: Qwen3 retorna `content=""` + `reasoning_content` + `finish_reason="length"` ->
+            # degrada directament en 1 sola crida (MAI reintent lent amb qwen2.5-vl ni 503 fals!) a 200 OK HITL
             mode_holder["mode"] = "always_truncated"
             r_b = await ac.post(
                 "/api/v1/gestio/pressupostos/generar-ia",
@@ -743,7 +745,9 @@ async def test_fase3_qwen3_reasoning_truncat_cap_503_fals_avis_especialitat_i_fi
             assert d_b["vehicle_proposat"]["matricula"] == "5555-ELE"
             assert any(lin.get("article_id") == str(art_bat) for lin in d_b["linies"])
 
-            # Confirmar que tots els POSTs cap a qwen3-4b portaven `chat_template_kwargs.enable_thinking = False`
+            # Exactament 2 POSTs totals (1 per petició, 0 reintents lents, 0 cold-load de `-vl-`)
             post_bodies = [c["body"] for c in wss_ctx["llm_calls"] if c.get("method") == "POST"]
-            assert len(post_bodies) >= 4
+            assert len(post_bodies) == 2
             assert all(b.get("chat_template_kwargs") == {"enable_thinking": False} for b in post_bodies)
+            assert all(b.get("reasoning_effort") == "none" for b in post_bodies)
+            assert all("response_format" not in b for b in post_bodies)
