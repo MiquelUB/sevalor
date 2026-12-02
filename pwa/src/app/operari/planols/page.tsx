@@ -907,22 +907,22 @@ export default function OperariPlanolsPage() {
       : LLEGENDA_TECNICA.filter((s) => s.disciplina === disciplinaFiltre);
 
   return (
-    <div className="flex-1 flex flex-col bg-[#0b131e] text-slate-100 select-none overflow-hidden h-screen">
+    <div className="flex-1 flex flex-col bg-surface dark:bg-[#0b131e] text-slate-900 dark:text-slate-100 select-none overflow-hidden min-h-[calc(100dvh-132px)] transition-colors">
       {/* 1. Header Tècnic de Camp (Stitch Screen & Mobile Ergonomics) */}
-      <header className="bg-[#0f1d2d] border-b border-slate-800 p-3 flex items-center justify-between shrink-0 shadow-md">
+      <header className="bg-surface-container-lowest dark:bg-[#0f1d2d] border-b border-outline-variant/30 dark:border-slate-800 p-3 flex items-center justify-between gap-2 shrink-0 shadow-sm">
         <div className="flex items-center gap-2 min-w-0">
           <Link
             href="/operari/feines"
-            className="flex items-center gap-1 text-xs font-bold text-slate-300 hover:text-white p-1 rounded-lg hover:bg-slate-800 transition-colors"
+            className="flex items-center gap-1 text-xs font-bold text-slate-700 dark:text-slate-300 hover:text-primary dark:hover:text-white p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
           >
             <ArrowLeft className="w-4 h-4" />
             <span className="hidden sm:inline">Feines</span>
           </Link>
-          <div className="w-px h-4 bg-slate-700" />
+          <div className="w-px h-4 bg-slate-300 dark:bg-slate-700 shrink-0" />
           <div className="min-w-0">
-            <h1 className="text-xs font-black tracking-wider uppercase text-white truncate flex items-center gap-1.5">
-              <span>{planolActiuInfo?.titol || "Visor As-Built"}</span>
-              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 font-bold border border-sky-500/30">
+            <h1 className="text-xs font-black tracking-wider uppercase text-slate-900 dark:text-white truncate flex items-center gap-1.5">
+              <span className="truncate">{planolActiuInfo?.titol || "Visor As-Built"}</span>
+              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-500/15 dark:bg-sky-500/20 text-sky-700 dark:text-sky-300 font-bold border border-sky-500/30 shrink-0">
                 {planolActiuInfo?.codi_referencia || "GIS"}
               </span>
             </h1>
@@ -935,22 +935,22 @@ export default function OperariPlanolsPage() {
           <button
             type="button"
             onClick={toggleLlanterna}
-            className={`px-2.5 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1 transition-all shadow-sm ${
+            className={`px-2 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1 transition-all shadow-sm ${
               llanternaActiva
                 ? "bg-amber-400 text-slate-950 ring-2 ring-amber-300 animate-pulse"
-                : "bg-slate-800 text-slate-300 hover:bg-slate-700 border border-slate-700"
+                : "bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700"
             }`}
             title="Activa la llanterna per a treballs en rases i entorns foscos (FR-011)"
           >
             <Flashlight className="w-3.5 h-3.5" />
-            <span className="hidden xs:inline">Llanterna</span>
+            <span className="hidden sm:inline">Llanterna</span>
           </button>
 
           {/* Botó Exportar a Incidència (FR-014) */}
           <button
             type="button"
             onClick={handleExportarAIncidencia}
-            className="px-2.5 py-1.5 rounded-xl bg-rose-600/80 hover:bg-rose-600 text-white text-xs font-bold flex items-center gap-1 transition-all border border-rose-500/40 shadow-sm"
+            className="px-2 py-1.5 rounded-xl bg-rose-600/90 hover:bg-rose-600 text-white text-xs font-bold flex items-center gap-1 transition-all border border-rose-500/40 shadow-sm"
             title="Adjunta la vista del plànol amb anotacions a una incidència oberta"
           >
             <AlertTriangle className="w-3.5 h-3.5" />
@@ -962,7 +962,7 @@ export default function OperariPlanolsPage() {
             type="button"
             onClick={carregarDades}
             disabled={loading}
-            className="p-1.5 rounded-xl bg-slate-800 text-slate-300 hover:text-white border border-slate-700 disabled:opacity-50"
+            className="p-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white border border-slate-200 dark:border-slate-700 disabled:opacity-50"
             title="Sincronitzar plànols"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
@@ -972,38 +972,38 @@ export default function OperariPlanolsPage() {
 
       {/* Notificació Toast Flotant */}
       {missatgeNotificacio && (
-        <div className="absolute top-14 left-1/2 -translate-x-1/2 z-50 px-4 py-2 bg-emerald-500 text-slate-950 font-bold text-xs rounded-full shadow-2xl flex items-center gap-2 animate-in fade-in slide-in-from-top-2 border border-emerald-300">
-          <ShieldCheck className="w-4 h-4" />
-          <span>{missatgeNotificacio}</span>
+        <div className="absolute top-14 left-1/2 -translate-x-1/2 z-50 px-4 py-2 bg-emerald-500 text-slate-950 font-bold text-xs rounded-full shadow-2xl flex items-center gap-2 animate-in fade-in slide-in-from-top-2 border border-emerald-300 max-w-[90vw]">
+          <ShieldCheck className="w-4 h-4 shrink-0" />
+          <span className="truncate">{missatgeNotificacio}</span>
         </div>
       )}
 
       {/* Avís de connexió si escau */}
       {errorConnexio && (
-        <div className="mx-3 mt-2 p-2.5 rounded-xl bg-amber-950/80 border border-amber-600/40 text-amber-200 text-xs flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+        <div className="mx-3 mt-2 p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/80 border border-amber-300 dark:border-amber-600/40 text-amber-800 dark:text-amber-200 text-xs flex items-center justify-between">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
             <span className="text-[11px] leading-tight">{errorConnexio.message}</span>
           </div>
-          <button onClick={() => setErrorConnexio(null)} className="p-1 text-amber-400">
+          <button onClick={() => setErrorConnexio(null)} className="p-1 text-amber-600 dark:text-amber-400 shrink-0">
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
       )}
 
       {/* 2. Barra d'Eines Superior: Selector de Plànol & Gestió de Capes */}
-      <div className="bg-[#0f1d2d]/90 border-b border-slate-800/80 px-3 py-2 flex items-center justify-between gap-2 overflow-x-auto custom-scrollbar shrink-0">
+      <div className="bg-surface-container-low/95 dark:bg-[#0f1d2d]/90 border-b border-outline-variant/25 dark:border-slate-800/80 px-3 py-2 flex items-center justify-between gap-2 overflow-x-auto custom-scrollbar shrink-0">
         {/* Selector de Plànols de la Jornada */}
         {planolsDisponibles.length > 1 && (
-          <div className="flex items-center gap-1.5 shrink-0 bg-slate-800/70 px-2 py-1 rounded-lg border border-slate-700">
-            <FileText className="w-3.5 h-3.5 text-sky-400" />
+          <div className="flex items-center gap-1.5 shrink-0 bg-white dark:bg-slate-800/70 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700">
+            <FileText className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
             <select
               value={planolActiuId || ""}
               onChange={(e) => handleCanviarPlanol(e.target.value)}
-              className="bg-transparent text-xs font-bold text-white outline-none cursor-pointer"
+              className="bg-transparent text-xs font-bold text-slate-900 dark:text-white outline-none cursor-pointer max-w-[140px]"
             >
               {planolsDisponibles.map((p) => (
-                <option key={p.id} value={p.id} className="bg-slate-900 text-white">
+                <option key={p.id} value={p.id} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">
                   {p.codi_referencia} - {p.titol}
                 </option>
               ))}
@@ -1013,8 +1013,8 @@ export default function OperariPlanolsPage() {
 
         {/* Llistat Horitzontal de Capes */}
         <div className="flex items-center gap-1.5 overflow-x-auto py-0.5 custom-scrollbar min-w-0 flex-1">
-          <span className="text-[10px] font-mono text-slate-400 uppercase tracking-wider shrink-0 flex items-center gap-1">
-            <Layers className="w-3 h-3 text-sky-400" />
+          <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400 uppercase tracking-wider shrink-0 flex items-center gap-1">
+            <Layers className="w-3 h-3 text-sky-600 dark:text-sky-400" />
             <span>Capes:</span>
           </span>
 
@@ -1027,7 +1027,7 @@ export default function OperariPlanolsPage() {
                 className={`px-2.5 py-1 rounded-lg flex items-center gap-1.5 cursor-pointer text-xs shrink-0 transition-all ${
                   isActiva
                     ? "bg-sky-600 text-white font-bold shadow ring-1 ring-sky-400"
-                    : "bg-slate-800 text-slate-300 hover:bg-slate-700 border border-slate-700/60"
+                    : "bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700/60"
                 }`}
               >
                 <button
@@ -1040,7 +1040,7 @@ export default function OperariPlanolsPage() {
                   title={capa.visible ? "Ocultar capa" : "Mostrar capa"}
                 >
                   {capa.visible ? (
-                    <Eye className="w-3 h-3 text-white" />
+                    <Eye className={`w-3 h-3 ${isActiva ? "text-white" : "text-slate-600 dark:text-slate-200"}`} />
                   ) : (
                     <EyeOff className="w-3 h-3 opacity-40 text-slate-400" />
                   )}
@@ -1049,10 +1049,10 @@ export default function OperariPlanolsPage() {
                   className="w-2 h-2 rounded-full shrink-0"
                   style={{ backgroundColor: capa.color_hex }}
                 />
-                <span className="truncate max-w-[120px]">{capa.nom}</span>
+                <span className="truncate max-w-[110px]">{capa.nom}</span>
                 {capa.es_immutable && (
                   <span title="Capa tancada / immutable">
-                    <Lock className="w-2.5 h-2.5 text-amber-300 shrink-0" />
+                    <Lock className="w-2.5 h-2.5 text-amber-500 dark:text-amber-300 shrink-0" />
                   </span>
                 )}
               </div>
@@ -1063,7 +1063,7 @@ export default function OperariPlanolsPage() {
           <button
             type="button"
             onClick={() => setModalNovaCapa(true)}
-            className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-400 border border-dashed border-sky-500/40 text-xs font-bold flex items-center gap-1 shrink-0 transition-all"
+            className="px-2 py-1 rounded-lg bg-white dark:bg-slate-800 hover:bg-sky-50 dark:hover:bg-slate-700 text-sky-700 dark:text-sky-400 border border-dashed border-sky-500/50 text-xs font-bold flex items-center gap-1 shrink-0 transition-all"
           >
             <Plus className="w-3 h-3" />
             <span>Nova</span>
@@ -1071,16 +1071,19 @@ export default function OperariPlanolsPage() {
         </div>
       </div>
 
-      {/* 3. Àrea Principal del Plànol Interactiu (Canvas SVG amb zoom i fons CAD) */}
-      <div className="flex-1 relative flex items-center justify-center overflow-hidden bg-[#070e17]">
+      {/* 3. Àrea Principal del Plànol Interactiu (Canvas SVG amb zoom i fons CAD adaptable clar/fosc) */}
+      <div
+        data-testid="planols-map-container"
+        className="flex-1 relative flex items-center justify-center overflow-hidden bg-slate-100 dark:bg-[#070e17] p-2 sm:p-4 transition-colors"
+      >
         {/* Floating Top Controls (GPS Status, Zoom, Opacitat) */}
-        <div className="absolute top-3 left-3 z-30 flex items-center gap-2 pointer-events-auto">
-          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900/90 backdrop-blur-md border border-slate-700 text-[10px] font-mono text-emerald-400 shadow">
+        <div className="absolute top-3 left-3 z-30 flex items-center gap-1.5 pointer-events-auto max-w-[calc(100%-60px)] flex-wrap">
+          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/95 dark:bg-slate-900/90 backdrop-blur-md border border-slate-200 dark:border-slate-700 text-[10px] font-mono text-emerald-700 dark:text-emerald-400 shadow">
             <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping" />
             <span>GPS AS-BUILT ACTIU</span>
           </div>
 
-          <div className="hidden sm:flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-900/90 backdrop-blur-md border border-slate-700 text-[10px] font-mono text-slate-300 shadow">
+          <div className="hidden sm:flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/95 dark:bg-slate-900/90 backdrop-blur-md border border-slate-200 dark:border-slate-700 text-[10px] font-mono text-slate-700 dark:text-slate-300 shadow">
             <span>Fons:</span>
             <input
               type="range"
@@ -1088,12 +1091,12 @@ export default function OperariPlanolsPage() {
               max={100}
               value={opacitatFons}
               onChange={(e) => setOpacitatFons(Number(e.target.value))}
-              className="w-16 h-1 accent-sky-400 cursor-pointer"
+              className="w-16 h-1 accent-sky-500 cursor-pointer"
             />
           </div>
 
           {totalPagines > 1 && (
-            <div className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-900/90 backdrop-blur-md border border-slate-700 text-[10px] font-mono text-white shadow">
+            <div className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/95 dark:bg-slate-900/90 backdrop-blur-md border border-slate-200 dark:border-slate-700 text-[10px] font-mono text-slate-800 dark:text-white shadow">
               <button
                 type="button"
                 disabled={paginaActual <= 0}
@@ -1122,21 +1125,21 @@ export default function OperariPlanolsPage() {
           <button
             type="button"
             onClick={() => setZoom((z) => Math.min(2.5, +(z + 0.25).toFixed(2)))}
-            className="w-9 h-9 rounded-xl bg-slate-900/90 backdrop-blur-md border border-slate-700 text-white flex items-center justify-center font-bold text-sm shadow hover:bg-slate-800 active:scale-95 transition-all"
+            className="w-9 h-9 rounded-xl bg-white/95 dark:bg-slate-900/90 backdrop-blur-md border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-white flex items-center justify-center font-bold text-sm shadow hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-95 transition-all"
           >
             +
           </button>
           <button
             type="button"
             onClick={() => setZoom((z) => Math.max(0.7, +(z - 0.25).toFixed(2)))}
-            className="w-9 h-9 rounded-xl bg-slate-900/90 backdrop-blur-md border border-slate-700 text-white flex items-center justify-center font-bold text-sm shadow hover:bg-slate-800 active:scale-95 transition-all"
+            className="w-9 h-9 rounded-xl bg-white/95 dark:bg-slate-900/90 backdrop-blur-md border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-white flex items-center justify-center font-bold text-sm shadow hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-95 transition-all"
           >
             -
           </button>
           <button
             type="button"
             onClick={() => setZoom(1)}
-            className="w-9 h-9 rounded-xl bg-slate-900/90 backdrop-blur-md border border-slate-700 text-sky-400 flex items-center justify-center font-mono text-[10px] font-bold shadow hover:bg-slate-800"
+            className="w-9 h-9 rounded-xl bg-white/95 dark:bg-slate-900/90 backdrop-blur-md border border-slate-200 dark:border-slate-700 text-sky-700 dark:text-sky-400 flex items-center justify-center font-mono text-[10px] font-bold shadow hover:bg-slate-100 dark:hover:bg-slate-800"
             title="Reset Zoom"
           >
             1x
@@ -1146,9 +1149,10 @@ export default function OperariPlanolsPage() {
         {/* Viewport del Plànol */}
         <div
           ref={canvasRef}
+          data-testid="planols-map-box"
           onClick={handlePlanolClick}
           style={{ transform: `scale(${zoom})` }}
-          className={`relative w-full max-w-lg aspect-[4/5] bg-slate-900 rounded-2xl border-2 border-slate-700 shadow-2xl overflow-hidden transition-transform duration-100 ${
+          className={`relative w-full max-w-lg aspect-[4/5] bg-white dark:bg-slate-900 rounded-2xl border-2 border-slate-300 dark:border-slate-700 shadow-xl dark:shadow-2xl overflow-hidden transition-all duration-100 ${
             einaActiva === "punter" ? "cursor-default" : "cursor-crosshair"
           }`}
         >
@@ -1159,10 +1163,10 @@ export default function OperariPlanolsPage() {
           >
             {/* Grid CAD de Precisió Tècnica */}
             <div
-              className="absolute inset-0 w-full h-full opacity-20"
+              className="absolute inset-0 w-full h-full opacity-25 dark:opacity-20"
               style={{
                 backgroundImage:
-                  "radial-gradient(circle, #38bdf8 1px, transparent 1px), linear-gradient(to right, #0284c7 1px, transparent 1px), linear-gradient(to bottom, #0284c7 1px, transparent 1px)",
+                  "radial-gradient(circle, #0284c7 1px, transparent 1px), linear-gradient(to right, #38bdf8 1px, transparent 1px), linear-gradient(to bottom, #38bdf8 1px, transparent 1px)",
                 backgroundSize: "20px 20px, 80px 80px, 80px 80px",
               }}
             />
@@ -1171,15 +1175,15 @@ export default function OperariPlanolsPage() {
             {planolActiuId ? (
               <div className="w-full h-full flex items-center justify-center relative">
                 {carregantRender ? (
-                  <div className="flex flex-col items-center justify-center gap-2 text-slate-300 text-xs">
-                    <RefreshCw className="w-6 h-6 text-sky-400 animate-spin" />
+                  <div className="flex flex-col items-center justify-center gap-2 text-slate-600 dark:text-slate-300 text-xs">
+                    <RefreshCw className="w-6 h-6 text-sky-600 dark:text-sky-400 animate-spin" />
                     <span>Renderitzant plànol base...</span>
                   </div>
                 ) : errorRender ? (
-                  <div className="flex flex-col items-center justify-center text-center p-6 text-amber-300 text-xs gap-2">
-                    <AlertTriangle className="w-7 h-7 text-amber-400" />
+                  <div className="flex flex-col items-center justify-center text-center p-6 text-amber-700 dark:text-amber-300 text-xs gap-2">
+                    <AlertTriangle className="w-7 h-7 text-amber-500 dark:text-amber-400" />
                     <p className="font-bold">No s&apos;ha pogut mostrar el plànol</p>
-                    <p className="text-[11px] text-slate-300 max-w-xs">{errorRender}</p>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-300 max-w-xs">{errorRender}</p>
                   </div>
                 ) : renderBlobUrl ? (
                   <img
@@ -1196,22 +1200,22 @@ export default function OperariPlanolsPage() {
                         y1={seg[1]}
                         x2={seg[2]}
                         y2={seg[3]}
-                        stroke="#38bdf8"
+                        className="stroke-sky-700 dark:stroke-sky-400"
                         strokeWidth="0.45"
                       />
                     ))}
                   </svg>
                 ) : (
-                  <div className="flex flex-col items-center justify-center h-full text-slate-400 text-xs">
-                    <FileText className="w-10 h-10 text-sky-400/50 mb-2" />
+                  <div className="flex flex-col items-center justify-center h-full text-slate-500 dark:text-slate-400 text-xs">
+                    <FileText className="w-10 h-10 text-sky-500/60 dark:text-sky-400/50 mb-2" />
                     <span>{planolActiuInfo?.titol || "Plànol base"}</span>
                   </div>
                 )}
               </div>
             ) : (
-              <div className="flex flex-col items-center justify-center h-full text-center p-6 text-slate-400">
-                <Compass className="w-10 h-10 text-sky-400/50 mb-2 animate-pulse" />
-                <p className="text-xs font-mono">Finca / Emplaçament d&apos;Obra</p>
+              <div className="flex flex-col items-center justify-center h-full text-center p-6 text-slate-500 dark:text-slate-400">
+                <Compass className="w-10 h-10 text-sky-600/60 dark:text-sky-400/50 mb-2 animate-pulse" />
+                <p className="text-xs font-mono text-slate-700 dark:text-slate-300">Finca / Emplaçament d&apos;Obra</p>
                 <p className="text-[10px] text-slate-500">Base Inalterable SIF</p>
               </div>
             )}
@@ -1331,10 +1335,9 @@ export default function OperariPlanolsPage() {
                             <text
                               x={px + 2.4}
                               y={py - 1.4}
-                              fill="#ffffff"
                               fontSize="2.4"
                               fontWeight="bold"
-                              filter="drop-shadow(0px 1px 2px rgba(0,0,0,0.95))"
+                              className="fill-slate-900 dark:fill-white"
                             >
                               {nom}
                             </text>
@@ -1373,19 +1376,19 @@ export default function OperariPlanolsPage() {
           </svg>
 
           {/* Cartell d'estat a la cantonada inferior del canvas */}
-          <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between pointer-events-none text-[10px] font-mono">
-            <div className="px-2 py-1 rounded bg-black/80 backdrop-blur-md text-white border border-white/10 flex items-center gap-1.5">
-              {einaActiva === "punter" && <span>🔍 Inspecció: Toca un element per veure detalls</span>}
+          <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between gap-2 pointer-events-none text-[10px] font-mono">
+            <div className="px-2 py-1 rounded bg-white/90 dark:bg-black/80 backdrop-blur-md text-slate-800 dark:text-white border border-slate-200 dark:border-white/10 flex items-center gap-1.5 shadow-sm min-w-0 truncate">
+              {einaActiva === "punter" && <span className="truncate">🔍 Inspecció: Toca un element per veure detalls</span>}
               {einaActiva === "canonada" && (
-                <span>✏️ Toca per afegir vèrtexs a la xarxa</span>
+                <span className="truncate">✏️ Toca per afegir vèrtexs a la xarxa</span>
               )}
               {einaActiva === "simbol" && (
-                <span>📍 Toca al plànol per col·locar: {simbolSeleccionat.nom}</span>
+                <span className="truncate">📍 Toca al plànol per col·locar: {simbolSeleccionat.nom}</span>
               )}
             </div>
 
             {desantCapa && (
-              <div className="px-2 py-1 rounded bg-sky-600/90 text-white font-bold animate-pulse flex items-center gap-1">
+              <div className="px-2 py-1 rounded bg-sky-600/90 text-white font-bold animate-pulse flex items-center gap-1 shrink-0">
                 <RefreshCw className="w-3 h-3 animate-spin" />
                 <span>Desant...</span>
               </div>
@@ -1395,24 +1398,24 @@ export default function OperariPlanolsPage() {
 
         {/* Modal / Popover d'Inspecció d'Element existent */}
         {elementInspeccio && (
-          <div className="absolute top-16 left-1/2 -translate-x-1/2 z-40 bg-slate-900 border border-slate-700 p-3 rounded-2xl shadow-2xl max-w-xs w-11/12 text-xs space-y-2 animate-in fade-in">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-1.5">
-              <div className="flex items-center gap-1.5 font-bold text-white">
-                <MapPin className="w-4 h-4 text-sky-400" />
+          <div className="absolute top-16 left-1/2 -translate-x-1/2 z-40 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-3 rounded-2xl shadow-2xl max-w-xs w-11/12 text-xs space-y-2 animate-in fade-in">
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-1.5">
+              <div className="flex items-center gap-1.5 font-bold text-slate-900 dark:text-white">
+                <MapPin className="w-4 h-4 text-sky-600 dark:text-sky-400" />
                 <span>{elementInspeccio.feature.properties?.nom || "Element"}</span>
               </div>
               <button
                 type="button"
                 onClick={() => setElementInspeccio(null)}
-                className="p-1 rounded text-slate-400 hover:text-white"
+                className="p-1 rounded text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>
-            <div className="text-[11px] font-mono text-slate-300 space-y-1">
+            <div className="text-[11px] font-mono text-slate-600 dark:text-slate-300 space-y-1">
               <p>
                 Tipus:{" "}
-                <span className="text-sky-300 font-bold">
+                <span className="text-sky-700 dark:text-sky-300 font-bold">
                   {elementInspeccio.feature.geometry.type === "LineString"
                     ? "Canonada / Cablejat"
                     : "Element Puntual"}
@@ -1433,7 +1436,7 @@ export default function OperariPlanolsPage() {
               <button
                 type="button"
                 onClick={handleEliminarElement}
-                className="px-2.5 py-1 rounded-lg bg-rose-500/20 text-rose-300 hover:bg-rose-500/30 border border-rose-500/40 text-[11px] font-bold flex items-center gap-1"
+                className="px-2.5 py-1 rounded-lg bg-rose-500/15 text-rose-700 dark:text-rose-300 hover:bg-rose-500/25 border border-rose-500/40 text-[11px] font-bold flex items-center gap-1"
               >
                 <Trash2 className="w-3 h-3" />
                 <span>Eliminar</span>
@@ -1444,24 +1447,24 @@ export default function OperariPlanolsPage() {
       </div>
 
       {/* 4. Controls d'Acció Inferiors (Toolbar Tècnica de Dibuix) */}
-      <div className="bg-[#0f1d2d] border-t border-slate-800 p-2.5 flex flex-col gap-2 shrink-0">
+      <div className="bg-surface-container-lowest dark:bg-[#0f1d2d] border-t border-outline-variant/30 dark:border-slate-800 p-2.5 flex flex-col gap-2 shrink-0">
         {/* Barra de Selecció d'Eina Principal */}
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center bg-slate-800 p-1 rounded-xl border border-slate-700/80 gap-1 flex-1">
+        <div className="flex items-center justify-between gap-1.5">
+          <div className="flex items-center bg-slate-100 dark:bg-slate-800 p-1 rounded-xl border border-slate-200 dark:border-slate-700/80 gap-1 flex-1 min-w-0">
             <button
               type="button"
               onClick={() => {
                 setEinaActiva("punter");
                 setPuntsLiniaEnCurs([]);
               }}
-              className={`flex-1 py-2 px-2 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
+              className={`flex-1 py-2 px-1.5 rounded-lg text-[11px] sm:text-xs font-bold flex items-center justify-center gap-1 transition-all min-w-0 ${
                 einaActiva === "punter"
                   ? "bg-sky-600 text-white shadow-sm"
-                  : "text-slate-400 hover:text-white"
+                  : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
               }`}
             >
-              <MousePointer className="w-3.5 h-3.5" />
-              <span>Punter</span>
+              <MousePointer className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Punter</span>
             </button>
 
             <button
@@ -1473,14 +1476,14 @@ export default function OperariPlanolsPage() {
                 }
                 setEinaActiva("canonada");
               }}
-              className={`flex-1 py-2 px-2 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
+              className={`flex-1 py-2 px-1.5 rounded-lg text-[11px] sm:text-xs font-bold flex items-center justify-center gap-1 transition-all min-w-0 ${
                 einaActiva === "canonada"
                   ? "bg-sky-600 text-white shadow-sm"
-                  : "text-slate-400 hover:text-white"
+                  : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
               }`}
             >
-              <Activity className="w-3.5 h-3.5" />
-              <span>Traçar Xarxa</span>
+              <Activity className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Traçar</span>
             </button>
 
             <button
@@ -1493,14 +1496,14 @@ export default function OperariPlanolsPage() {
                 setEinaActiva("simbol");
                 setPuntsLiniaEnCurs([]);
               }}
-              className={`flex-1 py-2 px-2 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
+              className={`flex-1 py-2 px-1.5 rounded-lg text-[11px] sm:text-xs font-bold flex items-center justify-center gap-1 transition-all min-w-0 ${
                 einaActiva === "simbol"
                   ? "bg-sky-600 text-white shadow-sm"
-                  : "text-slate-400 hover:text-white"
+                  : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
               }`}
             >
-              <MapPin className="w-3.5 h-3.5" />
-              <span>Afegir Símbol</span>
+              <MapPin className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Símbol</span>
             </button>
           </div>
 
@@ -1508,21 +1511,22 @@ export default function OperariPlanolsPage() {
           <button
             type="button"
             onClick={() => setMostrarLlegenda(!mostrarLlegenda)}
-            className={`px-3 py-2 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition-all shadow-sm ${
+            className={`px-2.5 py-2 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition-all shadow-sm shrink-0 ${
               mostrarLlegenda
                 ? "bg-sky-500 text-slate-950 border-sky-400 font-black"
-                : "bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-750"
+                : "bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-200 dark:hover:bg-slate-700"
             }`}
+            title="Llegenda"
           >
             <Palette className="w-4 h-4" />
-            <span className="hidden xs:inline">Llegenda</span>
+            <span className="hidden sm:inline">Llegenda</span>
           </button>
         </div>
 
         {/* Panell d'Estat quan s'està traçant una línia */}
         {puntsLiniaEnCurs.length > 0 && (
-          <div className="p-2 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-between text-xs animate-in fade-in">
-            <span className="font-mono text-amber-300 font-bold">
+          <div className="p-2 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-300 dark:border-amber-500/30 flex items-center justify-between text-xs animate-in fade-in">
+            <span className="font-mono text-amber-800 dark:text-amber-300 font-bold">
               {puntsLiniaEnCurs.length} vèrtexs marcats
             </span>
             <div className="flex items-center gap-2">
@@ -1538,7 +1542,7 @@ export default function OperariPlanolsPage() {
               <button
                 type="button"
                 onClick={() => setPuntsLiniaEnCurs([])}
-                className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white"
+                className="p-1.5 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1558,8 +1562,8 @@ export default function OperariPlanolsPage() {
                   onClick={() => setSimbolSeleccionat(simbol)}
                   className={`px-2.5 py-1.5 rounded-xl border flex items-center gap-1.5 text-xs font-semibold shrink-0 transition-all ${
                     isSelected
-                      ? "bg-slate-700 border-sky-400 text-white shadow-sm ring-1 ring-sky-400"
-                      : "bg-slate-800/80 border-slate-700 text-slate-300 hover:bg-slate-700"
+                      ? "bg-sky-50 dark:bg-slate-700 border-sky-500 dark:border-sky-400 text-sky-900 dark:text-white shadow-sm ring-1 ring-sky-400"
+                      : "bg-white dark:bg-slate-800/80 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700"
                   }`}
                 >
                   <span
@@ -1577,20 +1581,20 @@ export default function OperariPlanolsPage() {
 
       {/* 5. Calatix Inferior: Llegenda Completa de Colors i Símbols (Spec 01 & 02) */}
       {mostrarLlegenda && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex flex-col justify-end animate-in fade-in">
-          <div className="bg-[#0f1d2d] border-t-2 border-slate-700 rounded-t-3xl p-4 max-h-[80vh] flex flex-col shadow-2xl space-y-3">
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex flex-col justify-end animate-in fade-in">
+          <div className="bg-white dark:bg-[#0f1d2d] border-t-2 border-slate-200 dark:border-slate-700 rounded-t-3xl p-4 max-h-[82dvh] flex flex-col shadow-2xl space-y-3">
             {/* Header Llegenda */}
-            <div className="flex items-center justify-between border-b border-slate-800 pb-2">
-              <div className="flex items-center gap-2">
-                <Palette className="w-5 h-5 text-sky-400" />
-                <h3 className="font-black text-sm text-white uppercase tracking-wider">
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Palette className="w-5 h-5 text-sky-600 dark:text-sky-400 shrink-0" />
+                <h3 className="font-black text-sm text-slate-900 dark:text-white uppercase tracking-wider truncate">
                   Llegenda Tècnica de Colors i Símbols
                 </h3>
               </div>
               <button
                 type="button"
                 onClick={() => setMostrarLlegenda(false)}
-                className="p-1 rounded-lg text-slate-400 hover:text-white"
+                className="p-1 rounded-lg text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white shrink-0"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -1603,8 +1607,8 @@ export default function OperariPlanolsPage() {
                 onClick={() => setDisciplinaFiltre("TOTS")}
                 className={`px-3 py-1 rounded-lg font-bold shrink-0 transition-all ${
                   disciplinaFiltre === "TOTS"
-                    ? "bg-sky-500 text-slate-950 font-black"
-                    : "bg-slate-800 text-slate-300 hover:bg-slate-700"
+                    ? "bg-sky-600 dark:bg-sky-500 text-white dark:text-slate-950 font-black"
+                    : "bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700"
                 }`}
               >
                 Tots
@@ -1616,8 +1620,8 @@ export default function OperariPlanolsPage() {
                   onClick={() => setDisciplinaFiltre(d.id)}
                   className={`px-2.5 py-1 rounded-lg font-bold shrink-0 flex items-center gap-1.5 transition-all ${
                     disciplinaFiltre === d.id
-                      ? "bg-sky-500 text-slate-950 font-black"
-                      : "bg-slate-800 text-slate-300 hover:bg-slate-700"
+                      ? "bg-sky-600 dark:bg-sky-500 text-white dark:text-slate-950 font-black"
+                      : "bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700"
                   }`}
                 >
                   <span className="w-2 h-2 rounded-full" style={{ backgroundColor: d.color }} />
@@ -1642,24 +1646,24 @@ export default function OperariPlanolsPage() {
                       }}
                       className={`p-2.5 rounded-xl border flex items-center justify-between gap-3 cursor-pointer transition-all ${
                         isSelected
-                          ? "bg-sky-950/60 border-sky-400 ring-1 ring-sky-400"
-                          : "bg-slate-850 hover:bg-slate-800 border-slate-750"
+                          ? "bg-sky-50 dark:bg-sky-950/60 border-sky-500 dark:border-sky-400 ring-1 ring-sky-400"
+                          : "bg-slate-50 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-800 border-slate-200 dark:border-slate-700"
                       }`}
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
                         <div
-                          className="w-8 h-8 rounded-lg flex items-center justify-center font-bold text-sm shrink-0 border border-white/20 shadow-sm"
+                          className="w-8 h-8 rounded-lg flex items-center justify-center font-bold text-sm shrink-0 border border-slate-200 dark:border-white/20 shadow-sm"
                           style={{ backgroundColor: `${simbol.color_hex}30` }}
                         >
                           <span>{simbol.icona}</span>
                         </div>
                         <div className="min-w-0">
-                          <p className="font-bold text-xs text-white truncate">{simbol.nom}</p>
-                          <p className="text-[10px] text-slate-400 truncate">{simbol.descripcio}</p>
+                          <p className="font-bold text-xs text-slate-900 dark:text-white truncate">{simbol.nom}</p>
+                          <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate">{simbol.descripcio}</p>
                         </div>
                       </div>
                       <span
-                        className="w-3.5 h-3.5 rounded-full shrink-0 shadow-sm border border-white/30"
+                        className="w-3.5 h-3.5 rounded-full shrink-0 shadow-sm border border-white/60 dark:border-white/30"
                         style={{ backgroundColor: simbol.color_hex }}
                       />
                     </div>
@@ -1669,15 +1673,15 @@ export default function OperariPlanolsPage() {
             </div>
 
             {/* Peu de la Llegenda amb garantia de traçabilitat no destructiva */}
-            <div className="pt-2 border-t border-slate-800 flex items-center justify-between text-[11px] text-slate-400">
-              <div className="flex items-center gap-1.5 text-emerald-400 font-semibold">
+            <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-400">
+              <div className="flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400 font-semibold min-w-0">
                 <ShieldCheck className="w-4 h-4 shrink-0" />
-                <span>Base inalterable (FR-010): El plànol font no es modifica mai.</span>
+                <span className="truncate">Base inalterable (FR-010): El plànol font no es modifica mai.</span>
               </div>
               <button
                 type="button"
                 onClick={() => setMostrarLlegenda(false)}
-                className="px-4 py-1.5 rounded-lg bg-sky-600 text-white font-bold text-xs"
+                className="px-4 py-1.5 rounded-lg bg-sky-600 text-white font-bold text-xs shrink-0"
               >
                 Tancar
               </button>
@@ -1688,17 +1692,17 @@ export default function OperariPlanolsPage() {
 
       {/* 6. Modal Creació Nova Capa As-Built */}
       {modalNovaCapa && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in">
-          <div className="bg-[#0f1d2d] border border-slate-700 rounded-2xl max-w-sm w-full p-5 space-y-4 shadow-2xl">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-2">
-              <h3 className="font-black text-sm text-white flex items-center gap-1.5">
-                <Layers className="w-4 h-4 text-sky-400" />
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in">
+          <div className="bg-white dark:bg-[#0f1d2d] border border-slate-200 dark:border-slate-700 rounded-2xl max-w-sm w-full p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-2">
+              <h3 className="font-black text-sm text-slate-900 dark:text-white flex items-center gap-1.5">
+                <Layers className="w-4 h-4 text-sky-600 dark:text-sky-400" />
                 <span>Nova Capa As-Built (FR-010)</span>
               </h3>
               <button
                 type="button"
                 onClick={() => setModalNovaCapa(false)}
-                className="p-1 rounded text-slate-400 hover:text-white"
+                className="p-1 rounded text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1706,7 +1710,7 @@ export default function OperariPlanolsPage() {
 
             <form onSubmit={handleCrearCapa} className="space-y-3">
               <div>
-                <label className="block text-[11px] font-bold text-slate-300 uppercase tracking-wider mb-1">
+                <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1">
                   Nom de la Capa
                 </label>
                 <input
@@ -1715,18 +1719,18 @@ export default function OperariPlanolsPage() {
                   placeholder="Ex: Connexió PE-100 Polígon 4"
                   value={nomNovaCapa}
                   onChange={(e) => setNomNovaCapa(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-white text-xs outline-none focus:border-sky-400 font-medium"
+                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white text-xs outline-none focus:border-sky-500 font-medium"
                 />
               </div>
 
               <div>
-                <label className="block text-[11px] font-bold text-slate-300 uppercase tracking-wider mb-1">
+                <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1">
                   Disciplina Tècnica (Llegenda Oficial)
                 </label>
                 <select
                   value={disciplinaNovaCapa}
                   onChange={(e) => setDisciplinaNovaCapa(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-white text-xs outline-none font-bold"
+                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white text-xs outline-none font-bold"
                 >
                   {PALETA_DISCIPLINES.map((d) => (
                     <option key={d.id} value={d.id}>
@@ -1736,16 +1740,16 @@ export default function OperariPlanolsPage() {
                 </select>
               </div>
 
-              <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-[10px] text-emerald-300 flex items-center gap-1.5">
+              <div className="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-300 dark:border-emerald-500/30 text-[10px] text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
                 <ShieldCheck className="w-4 h-4 shrink-0" />
                 <span>Traçabilitat estricta: No sobreescriu el fitxer base original.</span>
               </div>
 
-              <div className="pt-2 flex justify-end gap-2 border-t border-slate-800">
+              <div className="pt-2 flex justify-end gap-2 border-t border-slate-200 dark:border-slate-800">
                 <button
                   type="button"
                   onClick={() => setModalNovaCapa(false)}
-                  className="px-3 py-2 rounded-xl bg-slate-800 text-slate-300 text-xs font-semibold hover:bg-slate-750"
+                  className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-semibold hover:bg-slate-200 dark:hover:bg-slate-700"
                 >
                   Cancel·lar
                 </button>
@@ -1763,15 +1767,15 @@ export default function OperariPlanolsPage() {
 
       {/* 7. Diàleg davant d'obra o capa tancada (Spec 017 RF-13.1) */}
       {mostrarDialegCapaTancada && (
-        <div className="fixed inset-0 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in">
-          <div className="bg-[#0f1d2d] border border-amber-500/40 p-5 rounded-2xl max-w-xs w-full text-center shadow-2xl space-y-4">
-            <div className="w-12 h-12 rounded-full bg-amber-500/20 text-amber-400 flex items-center justify-center mx-auto border border-amber-500/40">
+        <div className="fixed inset-0 bg-black/65 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in">
+          <div className="bg-white dark:bg-[#0f1d2d] border border-amber-400/50 dark:border-amber-500/40 p-5 rounded-2xl max-w-xs w-full text-center shadow-2xl space-y-4">
+            <div className="w-12 h-12 rounded-full bg-amber-100 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center mx-auto border border-amber-300 dark:border-amber-500/40">
               <Lock className="w-6 h-6" />
             </div>
-            <h3 className="text-sm font-black text-white">
+            <h3 className="text-sm font-black text-slate-900 dark:text-white">
               Capa tancada, vols crear una capa nova?
             </h3>
-            <p className="text-xs text-slate-300 leading-relaxed">
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
               Aquesta ordre de treball o capa està tancada i facturada. Per a respectar la inalterabilitat del SIF, cal crear una capa d&apos;addenda activa.
             </p>
             <div className="flex gap-2 pt-2">
@@ -1792,7 +1796,7 @@ export default function OperariPlanolsPage() {
                   setMostrarDialegCapaTancada(false);
                   setPendentClickCoords(null);
                 }}
-                className="px-3 py-2.5 bg-slate-800 text-slate-300 text-xs font-semibold rounded-xl"
+                className="px-3 py-2.5 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-semibold rounded-xl"
               >
                 Cancel·lar
               </button>

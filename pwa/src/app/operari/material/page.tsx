@@ -628,14 +628,14 @@ function OperariMaterialContent() {
 
       {/* Selector d'ordre de treball si l'operari en té diverses */}
       {feinesActives.length > 0 && (
-        <div className="bg-surface-container-low/70 dark:bg-slate-900/70 px-4 py-2 border-b border-outline-variant/20 flex items-center justify-between gap-2">
+        <div className="bg-surface-container-low/70 dark:bg-slate-900/70 px-3 sm:px-4 py-2 border-b border-outline-variant/20 flex items-center justify-between gap-2 min-w-0">
           <label className="text-xs font-semibold text-on-surface-variant shrink-0">
             Ordre activa
           </label>
           <select
             value={ordreActivaId}
             onChange={(e) => setOrdreActivaId(e.target.value)}
-            className="flex-1 max-w-xs px-2.5 py-1.5 rounded-lg bg-surface-container-lowest dark:bg-slate-800 border border-outline-variant/40 text-xs font-semibold text-primary dark:text-white"
+            className="flex-1 min-w-0 max-w-xs px-2.5 py-1.5 rounded-lg bg-surface-container-lowest dark:bg-slate-800 border border-outline-variant/40 text-xs font-semibold text-primary dark:text-white truncate"
           >
             {feinesActives.map((f) => (
               <option key={f.id} value={f.id}>
@@ -647,7 +647,7 @@ function OperariMaterialContent() {
       )}
 
       {/* Pestanyes de Fase */}
-      <div className="bg-surface-container-lowest dark:bg-slate-900 border-b border-outline-variant/25 dark:border-slate-800 grid grid-cols-4 text-[11px] font-bold">
+      <div className="bg-surface-container-lowest dark:bg-slate-900 border-b border-outline-variant/25 dark:border-slate-800 grid grid-cols-4 text-[10px] sm:text-[11px] font-bold">
         {[
           { id: "PICK_IN" as const, label: "1. Pick In" },
           { id: "OBRA" as const, label: "2. Furgoneta" },

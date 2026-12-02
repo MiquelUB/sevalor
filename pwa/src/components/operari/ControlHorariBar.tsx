@@ -52,6 +52,7 @@ export default function ControlHorariBar() {
             data_inici: act.hora_inici || new Date().toISOString(),
             lat_inici: lat,
             lon_inici: lon,
+            vehicle_id: act.vehicle_id || null,
           };
           localStorage.setItem(STORAGE_KEY, JSON.stringify(jState));
           setJornada(jState);
@@ -114,34 +115,34 @@ export default function ControlHorariBar() {
 
   return (
     <>
-      <div className={`bg-surface-container-low dark:bg-slate-900 border-b border-outline-variant/25 dark:border-slate-800 px-4 ${jornada && isCollapsed ? "py-1.5" : "py-2.5"} text-on-surface dark:text-slate-100 transition-all duration-200`}>
-        <div className="flex items-center justify-between gap-2 max-w-md mx-auto">
+      <div className={`bg-surface-container-low dark:bg-slate-900 border-b border-outline-variant/25 dark:border-slate-800 px-3 sm:px-4 ${jornada && isCollapsed ? "py-1.5" : "py-2.5"} text-on-surface dark:text-slate-100 transition-all duration-200 w-full`}>
+        <div className="flex items-center justify-between gap-2 max-w-md mx-auto min-w-0">
           {jornada ? (
             isCollapsed ? (
-              <div className="flex items-center justify-between w-full">
-                <div className="flex items-center gap-2">
+              <div className="flex items-center justify-between gap-2 w-full min-w-0">
+                <div className="flex items-center gap-1.5 min-w-0">
                   <span className="w-2 h-2 rounded-full bg-secondary animate-pulse shrink-0" />
-                  <div className="flex items-center gap-1.5 font-mono text-xs font-bold text-on-surface dark:text-slate-100">
+                  <div className="flex items-center gap-1 font-mono text-xs font-bold text-on-surface dark:text-slate-100 shrink-0">
                     <Clock className="w-3.5 h-3.5 text-secondary shrink-0" />
                     <span data-testid="jornada-timer">{elapsed}</span>
                   </div>
                   {jornada.vehicle_id && (
-                    <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-secondary-container text-on-secondary-container">
+                    <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-secondary-container text-on-secondary-container shrink-0">
                       Flota OK
                     </span>
                   )}
-                  <span className="text-[10px] text-on-surface-variant dark:text-slate-400 font-medium hidden sm:inline">
+                  <span className="text-[10px] text-on-surface-variant dark:text-slate-400 font-medium hidden sm:inline truncate">
                     Torn en curs
                   </span>
                 </div>
 
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1 shrink-0">
                   <button
                     type="button"
                     data-testid="btn-finalitzar-jornada"
                     disabled={loading}
                     onClick={handleFinalitzarJornada}
-                    className="min-h-[32px] px-2.5 py-1 rounded-md bg-error text-on-error font-bold text-[10px] uppercase tracking-wider flex items-center gap-1 active:scale-95 transition-transform disabled:opacity-50 shadow-sm"
+                    className="min-h-[32px] px-2.5 py-1 rounded-md bg-error text-on-error font-bold text-[10px] uppercase tracking-wider flex items-center gap-1 active:scale-95 transition-transform disabled:opacity-50 shadow-sm shrink-0"
                   >
                     <Square className="w-2.5 h-2.5 fill-current" />
                     <span>Tancar Torn</span>
@@ -150,18 +151,18 @@ export default function ControlHorariBar() {
                     type="button"
                     onClick={() => setIsCollapsed(false)}
                     title="Mostrar detalls del torn"
-                    className="p-1 rounded text-on-surface-variant hover:text-on-surface"
+                    className="p-1 rounded text-on-surface-variant hover:text-on-surface shrink-0"
                   >
                     <ChevronDown className="w-4 h-4" />
                   </button>
                 </div>
               </div>
             ) : (
-              <>
-                <div className="flex items-center gap-2.5 min-w-0">
+              <div className="flex items-center justify-between gap-2 w-full min-w-0">
+                <div className="flex items-center gap-2 min-w-0 flex-1">
                   <span className="w-2.5 h-2.5 rounded-full bg-secondary animate-pulse shrink-0" />
-                  <div className="truncate">
-                    <div className="flex items-center gap-1.5">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 flex-wrap">
                       <Clock className="w-3.5 h-3.5 text-secondary shrink-0" />
                       <span
                         data-testid="jornada-timer"
@@ -177,43 +178,45 @@ export default function ControlHorariBar() {
                     </div>
                     <p className="text-[11px] text-on-surface-variant dark:text-slate-400 flex items-center gap-1 truncate">
                       <MapPin className="w-3 h-3 text-primary shrink-0" />
-                      Torn actiu ({jornada.lat_inici.toFixed(4)}, {jornada.lon_inici.toFixed(4)})
+                      <span className="truncate">
+                        Torn actiu ({jornada.lat_inici.toFixed(4)}, {jornada.lon_inici.toFixed(4)})
+                      </span>
                     </p>
                   </div>
                 </div>
 
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1 shrink-0">
                   <button
                     type="button"
                     data-testid="btn-finalitzar-jornada"
                     disabled={loading}
                     onClick={handleFinalitzarJornada}
-                    className="min-h-[38px] px-3 py-1.5 rounded-lg bg-error text-on-error font-bold text-xs uppercase tracking-wider flex items-center gap-1.5 active:scale-95 transition-transform disabled:opacity-50 shrink-0 shadow-sm"
+                    className="min-h-[36px] px-2.5 py-1.5 rounded-lg bg-error text-on-error font-bold text-[11px] uppercase tracking-wider flex items-center gap-1 active:scale-95 transition-transform disabled:opacity-50 shrink-0 shadow-sm"
                   >
-                    <Square className="w-3.5 h-3.5 fill-current" />
-                    {loading ? "GPS..." : "Tancar Torn"}
+                    <Square className="w-3 h-3 fill-current" />
+                    <span>{loading ? "GPS..." : "Tancar"}</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setIsCollapsed(true)}
-                    title="Amagar per no ocupar espai a la pantalla"
-                    className="p-1.5 rounded-lg text-on-surface-variant hover:text-on-surface flex items-center gap-0.5 text-[10px] font-bold"
+                    title="Amagar detalls del torn"
+                    aria-label="Amagar detalls del torn"
+                    className="p-1.5 rounded-lg text-on-surface-variant hover:text-on-surface flex items-center gap-0.5 text-[10px] font-bold shrink-0"
                   >
-                    <ChevronUp className="w-3.5 h-3.5" />
-                    <span>Amagar</span>
+                    <ChevronUp className="w-4 h-4" />
                   </button>
                 </div>
-              </>
+              </div>
             )
           ) : (
             <>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 min-w-0 flex-1">
                 <span className="w-2.5 h-2.5 rounded-full bg-outline shrink-0" />
-                <div>
-                  <p className="text-xs font-bold uppercase tracking-wider text-on-surface dark:text-slate-100">
+                <div className="min-w-0">
+                  <p className="text-xs font-bold uppercase tracking-wider text-on-surface dark:text-slate-100 truncate">
                     Torn Sense Iniciar
                   </p>
-                  <p className="text-[11px] text-on-surface-variant dark:text-slate-400">
+                  <p className="text-[11px] text-on-surface-variant dark:text-slate-400 truncate">
                     Fitxatge GPS obligatori (FR-004)
                   </p>
                 </div>
@@ -224,10 +227,10 @@ export default function ControlHorariBar() {
                 data-testid="btn-iniciar-jornada"
                 disabled={loading}
                 onClick={handleIniciarJornada}
-                className="min-h-[42px] px-4 py-2 rounded-lg bg-primary text-on-primary font-bold text-xs uppercase tracking-wider flex items-center gap-1.5 active:scale-95 transition-transform disabled:opacity-50 shrink-0 shadow-sm"
+                className="min-h-[40px] px-3 py-2 rounded-lg bg-primary text-on-primary font-bold text-[11px] sm:text-xs uppercase tracking-wider flex items-center gap-1.5 active:scale-95 transition-transform disabled:opacity-50 shrink-0 shadow-sm"
               >
-                <Play className="w-3.5 h-3.5 fill-current" />
-                {loading ? "Capturant GPS..." : "Iniciar Jornada"}
+                <Play className="w-3.5 h-3.5 fill-current shrink-0" />
+                <span>{loading ? "GPS..." : "Iniciar Jornada"}</span>
               </button>
             </>
           )}

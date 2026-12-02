@@ -194,7 +194,7 @@ function OperariVehiclesContent() {
   }, [carregarActius, carregarEstoc]);
 
   // Check-in Submit (Spec 015 RF-03, RF-04, RF-05)
-  const handleCheckInSubmit = () => {
+  const handleCheckInSubmit = async () => {
     if (!fotoOdometreInici) {
       setErrorValidacio(
         "La fotografia de l'odòmetre per càmera en viu és obligatòria (Spec 015 RF-03)."
@@ -209,16 +209,39 @@ function OperariVehiclesContent() {
     }
 
     setErrorValidacio(null);
-    setEstatJornada("EN_MARXA");
 
-    apiFetch(`/operari/vehicles/${vehicle?.id}/checkin`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        odometre_inicial: 0,
-        nivell_combustible: nivellCombustibleInici,
-      }),
-    }).catch((err) => console.error("Checkin error", err));
+    try {
+      // Pujar foto d'odòmetre inicial a la jornada activa si existeix (mai inventar km=0)
+      try {
+        const rawJornada = localStorage.getItem("sevalor_jornada_activa");
+        const jornada = rawJornada ? JSON.parse(rawJornada) : null;
+        if (jornada?.id && navigator.onLine) {
+          const fd = new FormData();
+          fd.append("fase", "INICI");
+          fd.append("foto", fotoOdometreInici, `odometre_inici_${Date.now()}.webp`);
+          await apiFetch(`/operari/jornada/${jornada.id}/odometre-foto`, {
+            method: "POST",
+            body: fd,
+          });
+        }
+      } catch (err) {
+        console.warn("No s'ha pogut adjuntar la foto d'odòmetre a la jornada:", err);
+      }
+
+      if (vehicle?.id && navigator.onLine) {
+        await apiFetch(`/operari/vehicles/${vehicle.id}/checkin`, {
+          method: "POST",
+          body: JSON.stringify({
+            odometre_inicial: null,
+            nivell_combustible: nivellCombustibleInici,
+          }),
+        });
+      }
+
+      setEstatJornada("EN_MARXA");
+    } catch (err: any) {
+      setErrorValidacio(err.message || "Error registrant el check-in del vehicle.");
+    }
   };
 
   // Check-out Submit (Spec 015 RF-16, RF-17, RF-18, RF-20)
@@ -235,19 +258,37 @@ function OperariVehiclesContent() {
     }
 
     try {
+      // Pujar foto d'odòmetre final a la jornada activa si existeix (mai inventar km=0)
+      try {
+        const rawJornada = localStorage.getItem("sevalor_jornada_activa");
+        const jornada = rawJornada ? JSON.parse(rawJornada) : null;
+        if (jornada?.id && navigator.onLine) {
+          const fd = new FormData();
+          fd.append("fase", "FI");
+          fd.append("foto", fotoOdometreFi, `odometre_fi_${Date.now()}.webp`);
+          await apiFetch(`/operari/jornada/${jornada.id}/odometre-foto`, {
+            method: "POST",
+            body: fd,
+          });
+        }
+      } catch (err) {
+        console.warn("No s'ha pogut adjuntar la foto d'odòmetre final a la jornada:", err);
+      }
+
       const res: any = await apiFetch(
         `/operari/vehicles/${vehicle?.id}/checkout`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            odometre_final: 0,
+            odometre_final: null,
             nivell_combustible: nivellCombustibleFi,
           }),
         }
       );
-      if (res && res.km_recorreguts != null) {
+      if (res && typeof res.km_recorreguts === "number" && res.km_recorreguts >= 0) {
         setKmTotalsCalculats(res.km_recorreguts);
+      } else {
+        setKmTotalsCalculats(null);
       }
     } catch {
       setKmTotalsCalculats(null);
@@ -287,20 +328,10 @@ function OperariVehiclesContent() {
         formData.append("vehicle_id", vehicle.id);
       }
 
-      const token = typeof window !== "undefined" ? localStorage.getItem("sevalor_token") : null;
-      const headers: Record<string, string> = {};
-      if (token) headers["Authorization"] = `Bearer ${token}`;
-
-      const res = await fetch("/api/v1/operari/tiquets/captura-rapida", {
+      await apiFetch("/operari/tiquets/captura-rapida", {
         method: "POST",
-        headers,
-        credentials: "include",
         body: formData,
       });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.detail || "No s'ha pogut registrar el repostatge.");
-      }
       setRepostatgeGuardat(true);
     } catch (err: any) {
       setErrorValidacio(err.message || "Error transmetent el repostatge.");
@@ -353,39 +384,39 @@ function OperariVehiclesContent() {
       </header>
 
       {/* Tabs de Secció Stitch */}
-      <div className="bg-surface-container-lowest dark:bg-slate-900 border-b border-outline-variant/25 dark:border-slate-800 flex text-xs font-extrabold uppercase tracking-wider">
+      <div className="bg-surface-container-lowest dark:bg-slate-900 border-b border-outline-variant/25 dark:border-slate-800 grid grid-cols-3 text-[11px] sm:text-xs font-extrabold uppercase tracking-wide">
         <button
           onClick={() => setTabActiva("CONTROL")}
-          className={`flex-1 py-3.5 text-center border-b-2 transition-colors flex items-center justify-center gap-1.5 ${
+          className={`py-3 px-1.5 text-center border-b-2 transition-colors flex items-center justify-center gap-1 min-w-0 ${
             tabActiva === "CONTROL"
               ? "border-secondary-container text-secondary dark:text-emerald-400 bg-secondary-container/5"
               : "border-transparent text-on-surface-variant hover:text-primary dark:text-slate-400"
           }`}
         >
-          <Gauge className="w-4 h-4" />
-          <span>Check-in/out</span>
+          <Gauge className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">Check-in</span>
         </button>
         <button
           onClick={() => setTabActiva("ESTOC")}
-          className={`flex-1 py-3.5 text-center border-b-2 transition-colors flex items-center justify-center gap-1.5 ${
+          className={`py-3 px-1.5 text-center border-b-2 transition-colors flex items-center justify-center gap-1 min-w-0 ${
             tabActiva === "ESTOC"
               ? "border-secondary-container text-secondary dark:text-emerald-400 bg-secondary-container/5"
               : "border-transparent text-on-surface-variant hover:text-primary dark:text-slate-400"
           }`}
         >
-          <Truck className="w-4 h-4" />
-          <span>Estoc Furgoneta</span>
+          <Truck className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">Estoc</span>
         </button>
         <button
           onClick={() => setTabActiva("REPOSTATGE")}
-          className={`flex-1 py-3.5 text-center border-b-2 transition-colors flex items-center justify-center gap-1.5 ${
+          className={`py-3 px-1.5 text-center border-b-2 transition-colors flex items-center justify-center gap-1 min-w-0 ${
             tabActiva === "REPOSTATGE"
               ? "border-secondary-container text-secondary dark:text-emerald-400 bg-secondary-container/5"
               : "border-transparent text-on-surface-variant hover:text-primary dark:text-slate-400"
           }`}
         >
-          <Fuel className="w-4 h-4" />
-          <span>Carburant</span>
+          <Fuel className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">Carburant</span>
         </button>
       </div>
 
@@ -821,18 +852,18 @@ function OperariVehiclesContent() {
                   return (
                     <div
                       key={item.id}
-                      className="p-3.5 rounded-xl bg-surface-container-lowest dark:bg-slate-900 border border-outline-variant/25 dark:border-slate-800 shadow-sm flex items-center justify-between"
+                      className="p-3.5 rounded-xl bg-surface-container-lowest dark:bg-slate-900 border border-outline-variant/25 dark:border-slate-800 shadow-sm flex items-center justify-between gap-2 min-w-0"
                     >
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-surface-container-low dark:bg-slate-800 text-primary dark:text-slate-300">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-surface-container-low dark:bg-slate-800 text-primary dark:text-slate-300 shrink-0">
                             {item.referencia}
                           </span>
-                          <span className="text-[10px] text-on-surface-variant">
+                          <span className="text-[10px] text-on-surface-variant truncate">
                             {item.marca}
                           </span>
                         </div>
-                        <h4 className="text-xs font-bold text-primary dark:text-slate-100 mt-1">
+                        <h4 className="text-xs font-bold text-primary dark:text-slate-100 mt-1 break-words">
                           {item.nom}
                         </h4>
                         <p className="text-[11px] font-mono text-on-surface-variant mt-0.5">
@@ -845,7 +876,7 @@ function OperariVehiclesContent() {
                       </div>
 
                       {faltaStock ? (
-                        <div className="text-right">
+                        <div className="text-right shrink-0">
                           <span className="inline-block text-[10px] font-bold px-2 py-0.5 rounded bg-error-container text-on-error-container">
                             Falten {quantitatFaltant} {item.unitat}
                           </span>
@@ -854,7 +885,7 @@ function OperariVehiclesContent() {
                           </p>
                         </div>
                       ) : (
-                        <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-secondary-container/15 text-secondary">
+                        <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-secondary-container/15 text-secondary shrink-0">
                           Complet
                         </span>
                       )}

@@ -198,6 +198,25 @@ export default function MorningBriefing({
             // Ignorar
           }
         }
+      } else {
+        // Copilot / sense vehicle: desassignar explícitament el vehicle al servidor i local
+        if (navigator.onLine && jornadaId) {
+          await apiFetch(`/operari/jornada/${jornadaId}/vehicle`, {
+            method: "POST",
+            body: JSON.stringify({ vehicle_id: null }),
+          }).catch(() => {});
+        }
+        const saved = localStorage.getItem("sevalor_jornada_activa");
+        if (saved) {
+          try {
+            const parsed = JSON.parse(saved);
+            parsed.vehicle_id = null;
+            localStorage.setItem("sevalor_jornada_activa", JSON.stringify(parsed));
+            window.dispatchEvent(new Event("sevalor-jornada-updated"));
+          } catch {
+            // Ignorar
+          }
+        }
       }
 
       // Carregar feines del dia per al Pas 3
@@ -222,11 +241,40 @@ export default function MorningBriefing({
     setError(null);
     try {
       if (navigator.onLine) {
-        const dadesMat = await apiFetch<any[]>("/operari/picking/materials").catch(() => []);
-        setMaterialsPicking(Array.isArray(dadesMat) ? dadesMat : []);
+        const estat = await apiFetch<{
+          te_picking_pendent?: boolean;
+          picking_pendent_count?: number;
+        }>("/operari/jornada/estat-tancament").catch(() => null);
+        if (estat && !estat.te_picking_pendent) {
+          setMaterialsPicking([]);
+          // Si no hi ha cap material pendent de picking, acabem el briefing directament
+          await handleFinishBriefing();
+          return;
+        }
+        const dadesMat = await apiFetch<any[]>("/operari/materials").catch(() => []);
+        const pendents = Array.isArray(dadesMat)
+          ? dadesMat.filter(
+              (m) =>
+                Number(m.quantitat_programada ?? m.quantitat_prevista ?? 0) >
+                Number(m.quantitat_carregada_pick_in ?? 0)
+            )
+          : [];
+        setMaterialsPicking(pendents);
+        if (pendents.length === 0) {
+          await handleFinishBriefing();
+          return;
+        }
       } else {
-        const offlinePicking = await localDB.picking.toArray();
+        const offlinePicking = await localDB.picking
+          .filter(
+            (p) => (p.quantitat_prevista || 0) > (p.quantitat_carregada_pick_in || 0)
+          )
+          .toArray();
         setMaterialsPicking(offlinePicking || []);
+        if (offlinePicking.length === 0) {
+          await handleFinishBriefing();
+          return;
+        }
       }
       setStep(4);
     } catch {
@@ -249,7 +297,7 @@ export default function MorningBriefing({
       data-testid="morning-briefing-modal"
       className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-200"
     >
-      <div className="bg-surface-container-lowest text-on-surface w-full max-w-md rounded-2xl shadow-2xl border border-outline-variant/30 overflow-hidden flex flex-col max-h-[90vh]">
+      <div className="bg-surface-container-lowest dark:bg-slate-900 text-on-surface dark:text-slate-100 w-full max-w-md rounded-2xl shadow-2xl border border-outline-variant/30 dark:border-slate-700 overflow-hidden flex flex-col max-h-[90dvh]">
         {/* Capçalera del Wizard */}
         <div className="bg-primary text-on-primary p-4 flex items-center justify-between shrink-0 shadow-sm">
           <div>

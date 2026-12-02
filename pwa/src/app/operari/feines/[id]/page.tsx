@@ -35,6 +35,7 @@ import SignaturePad from "@/components/operari/SignaturePad";
 import { apiFetch, extractTenantId, getApiBaseUrl, getAuthToken } from "@/lib/api";
 import { db } from "@/lib/offline/db";
 import { encryptWithPin, decryptWithPin } from "@/lib/crypto";
+import { netejarDadesRemanentsTascaConfirmada } from "@/lib/task-cleanup";
 
 type TipusFotoQA = "INICIAL" | "INTERMEDIA" | "FINAL";
 
@@ -733,7 +734,12 @@ export default function LlistaMaquinesPage() {
             }
           : null
       );
-      setSignaturaFeedback("Ordre finalitzada i tancada correctament!");
+      const cleanup = await netejarDadesRemanentsTascaConfirmada(id).catch(() => null);
+      setSignaturaFeedback(
+        cleanup?.cleaned
+          ? "Ordre finalitzada, validada al servidor i dades locals remanents netejades!"
+          : "Ordre finalitzada i tancada correctament!"
+      );
     } catch (e: unknown) {
       setSignaturaError(
         e instanceof Error ? e.message : "No s'ha pogut tancar l'ordre de treball."
@@ -777,26 +783,26 @@ export default function LlistaMaquinesPage() {
       )}
 
       {/* Stitch Top Sub-navigation Header */}
-      <div className="flex items-center justify-between bg-surface-container-lowest dark:bg-slate-900 p-3 rounded-xl border border-outline-variant/20 dark:border-slate-800 shadow-sm">
-        <div className="flex items-center gap-2.5">
+      <div className="flex items-center justify-between gap-2 bg-surface-container-lowest dark:bg-slate-900 p-3 rounded-xl border border-outline-variant/20 dark:border-slate-800 shadow-sm min-w-0">
+        <div className="flex items-center gap-2.5 min-w-0 flex-1">
           <button
             onClick={() => router.back()}
-            className="w-9 h-9 rounded-lg bg-surface-container-low dark:bg-slate-800 hover:bg-surface-container flex items-center justify-center text-primary dark:text-white transition-colors"
+            className="w-9 h-9 rounded-lg bg-surface-container-low dark:bg-slate-800 hover:bg-surface-container flex items-center justify-center text-primary dark:text-white transition-colors shrink-0"
           >
             <ArrowLeft className="w-5 h-5" />
           </button>
-          <div>
+          <div className="min-w-0">
             <span className="text-[10px] font-bold uppercase tracking-widest text-on-surface-variant dark:text-slate-400 block">
               Execució d&apos;Ordre
             </span>
-            <h1 className="text-base font-extrabold text-primary dark:text-slate-100 leading-tight">
+            <h1 className="text-sm sm:text-base font-extrabold text-primary dark:text-slate-100 leading-tight truncate">
               Fitxa 360 - {ordre ? ordre.codi : id}
             </h1>
           </div>
         </div>
         {ordre && (
           <span
-            className={`text-[10px] font-extrabold uppercase tracking-wider px-2.5 py-1 rounded-full border ${
+            className={`text-[10px] font-extrabold uppercase tracking-wider px-2.5 py-1 rounded-full border shrink-0 ${
               ordre.estat === "PENDENT"
                 ? "bg-amber-500/10 text-amber-600 border-amber-500/20"
                 : ordre.estat === "EN_RUTA" || ordre.estat === "EN_CURS"

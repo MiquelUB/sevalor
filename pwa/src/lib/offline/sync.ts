@@ -1,5 +1,20 @@
 import { db, SyncQueueItem } from './db';
 import { apiFetch } from '../api';
+import { netejarDadesRemanentsTascaConfirmada } from '../task-cleanup';
+
+function extractClosedFeinaIds(items: SyncQueueItem[]): string[] {
+    const ids = new Set<string>();
+    for (const item of items) {
+        if (item.action === 'TANCAR_ORDRE' || item.action === 'FINALITZAR_ORDRE') {
+            const candidate =
+                item.payload?.ordre_id ||
+                item.payload?.ordre_treball_id ||
+                item.payload?.feina_id;
+            if (candidate) ids.add(String(candidate));
+        }
+    }
+    return Array.from(ids);
+}
 
 /**
  * Processa la cua de sincronització pendent enviant els payloads al backend.
@@ -55,6 +70,9 @@ export async function processSyncQueue(): Promise<void> {
             });
 
             await Promise.all(lightItems.map(item => db.sync_queue.delete(item.id!)));
+            for (const closedId of extractClosedFeinaIds(lightItems)) {
+                await netejarDadesRemanentsTascaConfirmada(closedId).catch(() => {});
+            }
             console.log(`[SyncQueue] Batch de ${lightItems.length} elements lleugers completat.`);
         } catch (error: any) {
             console.error(`[SyncQueue] Error batch lleuger:`, error);
@@ -83,6 +101,9 @@ export async function processSyncQueue(): Promise<void> {
             });
 
             await db.sync_queue.delete(item.id!);
+            for (const closedId of extractClosedFeinaIds([item])) {
+                await netejarDadesRemanentsTascaConfirmada(closedId).catch(() => {});
+            }
         } catch (error: any) {
             console.error(`[SyncQueue] Error sincronitzant ítem pesat ${item.id}:`, error);
             await db.sync_queue.update(item.id!, { 

@@ -4,16 +4,15 @@ import React, { useState, useEffect, useCallback } from "react";
 import Link from "next/link";
 import {
   ArrowLeft,
-  Camera,
   CheckCircle2,
   Trash2,
   FolderCheck,
   AlertCircle,
   RefreshCw,
 } from "lucide-react";
-import { apiFetch, getApiBaseUrl, getAuthToken } from "@/lib/api";
+import { apiFetch } from "@/lib/api";
 import { localDB, LocalCameraCapture } from "@/lib/db";
-import { CAMERA_LIVE_INPUT_PROPS, compressImageToWebP } from "@/lib/media";
+import CameraInput from "@/components/CameraInput";
 
 interface OrdreSimple {
   id: string;
@@ -61,11 +60,8 @@ export default function OperariCameraPage() {
     carregarEstat();
   }, [carregarEstat]);
 
-  const handleNovaCaptura = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const handleNovaCapturaBlob = async (blob: Blob) => {
     setError(null);
-    const compressed = await compressImageToWebP(file);
     let empresaId = "default";
     try {
       const u = JSON.parse(localStorage.getItem("sevalor_user") || "{}");
@@ -78,7 +74,7 @@ export default function OperariCameraPage() {
     await localDB.camera_captures.add({
       id,
       empresa_id: empresaId,
-      blob: compressed,
+      blob,
       nom_fitxer: `cam_${Math.floor(Date.now() / 1000)}.webp`,
       assignada: false,
       created_at: new Date().toISOString(),
@@ -102,27 +98,20 @@ export default function OperariCameraPage() {
         formData.append("tipus", fase);
         formData.append("foto", capture.blob, capture.nom_fitxer);
 
-        const token = getAuthToken();
-        const headers: Record<string, string> = {};
-        if (token) headers["Authorization"] = `Bearer ${token}`;
-
-        const res = await fetch(`${getApiBaseUrl()}/operari/feines/${ordreId}/fotos`, {
+        await apiFetch(`/operari/feines/${ordreId}/fotos`, {
           method: "POST",
-          headers,
-          credentials: "include",
           body: formData,
         });
-        if (!res.ok) {
-          const err = await res.json().catch(() => ({}));
-          throw new Error(err.detail || "Error assignant la fotografia a l'ordre.");
-        }
-      }
 
-      await localDB.camera_captures.update(capture.id, {
-        assignada: true,
-        ordre_treball_id: ordreId,
-        fase_foto: fase,
-      });
+        // Pujada confirmada al servidor: eliminar el blob remanent local immediatament
+        await localDB.camera_captures.delete(capture.id);
+      } else {
+        await localDB.camera_captures.update(capture.id, {
+          assignada: true,
+          ordre_treball_id: ordreId,
+          fase_foto: fase,
+        });
+      }
       await carregarEstat();
     } catch (err: any) {
       setError(err.message || "No s'ha pogut assignar la imatge.");
@@ -173,16 +162,16 @@ export default function OperariCameraPage() {
           </div>
         )}
 
-        <label className="w-full p-5 rounded-2xl border-2 border-dashed border-secondary-container/60 bg-secondary-container/10 text-secondary flex flex-col items-center justify-center gap-2 cursor-pointer active:scale-[0.99] transition-transform">
-          <Camera className="w-8 h-8" />
-          <span className="text-xs font-extrabold uppercase tracking-wider">
-            Capturar Fotografia en Viu
-          </span>
-          <span className="text-[11px] text-on-surface-variant text-center">
+        <div className="space-y-1.5">
+          <CameraInput
+            testId="camera-page-capture"
+            label="Capturar Fotografia en Viu"
+            onCapture={handleNovaCapturaBlob}
+          />
+          <p className="text-[11px] text-on-surface-variant text-center px-2">
             Cada foto s&apos;ha d&apos;assignar a una OT o descartar abans de tancar el torn.
-          </span>
-          <input {...CAMERA_LIVE_INPUT_PROPS} className="hidden" onChange={handleNovaCaptura} />
-        </label>
+          </p>
+        </div>
 
         {captures.length === 0 ? (
           <div className="p-8 text-center bg-surface-container-lowest dark:bg-slate-900 rounded-2xl border border-dashed border-outline-variant/40 dark:border-slate-800 space-y-2">

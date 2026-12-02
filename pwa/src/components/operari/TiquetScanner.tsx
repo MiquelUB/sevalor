@@ -1,10 +1,10 @@
 "use client";
 
 import React, { useState } from "react";
-import { CheckCircle2, Camera, Receipt } from "lucide-react";
+import { Receipt } from "lucide-react";
 import { localDB } from "@/lib/db";
-import { extractTenantId, getApiBaseUrl, getAuthToken } from "@/lib/api";
-import { CAMERA_LIVE_INPUT_PROPS, compressImageToWebP } from "@/lib/media";
+import { apiFetch } from "@/lib/api";
+import CameraInput from "@/components/CameraInput";
 
 type CategoriaTiquet = "CARBURANT" | "FERRETERIA" | "PEATGES" | "DIETES" | "ALTRES";
 
@@ -28,18 +28,6 @@ export default function TiquetScanner({
   const [fotoOdometre, setFotoOdometre] = useState<Blob | null>(null);
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
-
-  const handleCapture = async (
-    e: React.ChangeEvent<HTMLInputElement>,
-    target: "TIQUET" | "ODOMETRE"
-  ) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const compressed = await compressImageToWebP(file);
-    if (target === "TIQUET") setFotoTiquet(compressed);
-    else setFotoOdometre(compressed);
-    setStatusMsg(null);
-  };
 
   const handleSave = async () => {
     if (!fotoTiquet) {
@@ -66,25 +54,11 @@ export default function TiquetScanner({
         if (ordreTreballId) {
           formData.append("ordre_treball_id", ordreTreballId);
         }
-        const token = getAuthToken();
-        const tenantId = extractTenantId();
-        const headers: Record<string, string> = {};
-        if (token) headers["Authorization"] = `Bearer ${token}`;
-        if (tenantId) {
-          headers["X-Empresa-ID"] = tenantId;
-          headers["X-Tenant-ID"] = tenantId;
-        }
 
-        const res = await fetch(`${getApiBaseUrl()}/operari/tiquets/captura-rapida`, {
+        await apiFetch("/operari/tiquets/captura-rapida", {
           method: "POST",
-          headers,
-          credentials: "include",
           body: formData,
         });
-        if (!res.ok) {
-          const err = await res.json().catch(() => ({}));
-          throw new Error(err.detail || "Error en enviar el tiquet.");
-        }
         setStatusMsg(
           ordreTreballId
             ? `Enviat (${nomFitxer}) i vinculat a aquesta ordre de treball.`
@@ -172,34 +146,27 @@ export default function TiquetScanner({
         ))}
       </div>
 
-      <label
-        className={`w-full flex flex-col items-center justify-center p-4 rounded-xl border-2 border-dashed cursor-pointer transition-colors ${
-          fotoTiquet
-            ? "border-secondary-container bg-secondary-container/10 text-secondary"
-            : "border-outline-variant/40 bg-surface-container-low dark:bg-slate-800/50 text-on-surface-variant"
-        }`}
-      >
-        {fotoTiquet ? <CheckCircle2 className="w-7 h-7 mb-1" /> : <Camera className="w-7 h-7 mb-1" />}
-        <span className="text-xs font-bold">
-          {fotoTiquet ? "Foto del Tiquet Capturada ✓" : "Capturar Foto del Tiquet (Càmera en viu)"}
-        </span>
-        <input {...CAMERA_LIVE_INPUT_PROPS} className="hidden" onChange={(e) => handleCapture(e, "TIQUET")} />
-      </label>
+      <CameraInput
+        testId="tiquet-scanner-camera"
+        captured={!!fotoTiquet}
+        label="Capturar Foto del Tiquet (Càmera en viu)"
+        onCapture={(blob) => {
+          setFotoTiquet(blob);
+          setStatusMsg(null);
+        }}
+      />
 
       {categoria === "CARBURANT" && (
-        <label
-          className={`w-full flex flex-col items-center justify-center p-4 rounded-xl border-2 border-dashed cursor-pointer transition-colors ${
-            fotoOdometre
-              ? "border-secondary-container bg-secondary-container/10 text-secondary"
-              : "border-outline-variant/40 bg-surface-container-low dark:bg-slate-800/50 text-on-surface-variant"
-          }`}
-        >
-          {fotoOdometre ? <CheckCircle2 className="w-7 h-7 mb-1" /> : <Camera className="w-7 h-7 mb-1" />}
-          <span className="text-xs font-bold">
-            {fotoOdometre ? "Foto de l'Odòmetre Capturada ✓" : "2a Foto Obligatòria: Odòmetre (Càmera en viu)"}
-          </span>
-          <input {...CAMERA_LIVE_INPUT_PROPS} className="hidden" onChange={(e) => handleCapture(e, "ODOMETRE")} />
-        </label>
+        <CameraInput
+          testId="tiquet-scanner-odometre-camera"
+          variant="danger"
+          captured={!!fotoOdometre}
+          label="2a Foto Obligatòria: Odòmetre (Càmera en viu)"
+          onCapture={(blob) => {
+            setFotoOdometre(blob);
+            setStatusMsg(null);
+          }}
+        />
       )}
 
       {statusMsg && (

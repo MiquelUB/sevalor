@@ -284,7 +284,7 @@ async def reportar_dany_vehicle(
 
 
 class CheckinVehicleRequest(BaseModel):
-    odometre_inicial: int
+    odometre_inicial: int | None = None
     foto_odometre_id: str | None = None
     nivell_combustible: str | None = None
 
@@ -318,19 +318,26 @@ async def vehicle_checkin(
             detail=f"Bloqueig operatiu: El vehicle {vehicle.matricula} no és apte (ITV o assegurança caducada).",
         )
 
-    vehicle.odometre_acumulat = payload.odometre_inicial
+    # Zero Mock Data: mai sobreescriure l'odòmetre acumulat amb 0 ni inventar lectures
+    if payload.odometre_inicial is not None and payload.odometre_inicial > 0:
+        vehicle.odometre_acumulat = payload.odometre_inicial
+    odometre_final_val = vehicle.odometre_acumulat
     await sincronitzar_vehicle_al_disc_empresa(
         db,
         emp_uuid,
         vehicle,
         {
-            "ultim_checkin_odometre": payload.odometre_inicial,
+            "ultim_checkin_odometre": (
+                payload.odometre_inicial
+                if payload.odometre_inicial is not None and payload.odometre_inicial > 0
+                else None
+            ),
             "nivell_combustible": payload.nivell_combustible,
         },
     )
     await db.commit()
 
-    return {"estat": "CHECKIN_OK", "odometre": vehicle.odometre_acumulat}
+    return {"estat": "CHECKIN_OK", "odometre": odometre_final_val}
 
 
 class RepostatgeRequest(BaseModel):
@@ -407,7 +414,7 @@ async def vehicle_repostatge(
 
 
 class CheckoutVehicleRequest(BaseModel):
-    odometre_final: int
+    odometre_final: int | None = None
     foto_odometre_id: str | None = None
     nivell_combustible: str | None = None
 
@@ -435,18 +442,36 @@ async def vehicle_checkout(
     if not vehicle:
         raise HTTPException(status_code=404)
 
-    km_recorreguts = payload.odometre_final - (vehicle.odometre_acumulat or 0)
+    # Zero Mock Data: calcular km NOMÉS si hi ha lectura real vàlida (mai inventar km ni restar sobre 0)
+    km_recorreguts: int | None = None
+    if payload.odometre_final is not None and payload.odometre_final > 0:
+        if vehicle.odometre_acumulat is not None and vehicle.odometre_acumulat > 0:
+            if payload.odometre_final < vehicle.odometre_acumulat:
+                raise HTTPException(
+                    status_code=422,
+                    detail="L'odòmetre final no pot ser inferior a l'odòmetre inicial registrat.",
+                )
+            km_recorreguts = payload.odometre_final - vehicle.odometre_acumulat
+        vehicle.odometre_acumulat = payload.odometre_final
 
-    vehicle.odometre_acumulat = payload.odometre_final
     await sincronitzar_vehicle_al_disc_empresa(
         db,
         emp_uuid,
         vehicle,
         {
-            "ultim_checkout_odometre": payload.odometre_final,
+            "ultim_checkout_odometre": (
+                payload.odometre_final
+                if payload.odometre_final is not None and payload.odometre_final > 0
+                else None
+            ),
             "ultim_km_recorreguts": km_recorreguts,
+            "nivell_combustible_final": payload.nivell_combustible,
         },
     )
     await db.commit()
 
-    return {"estat": "CHECKOUT_OK", "km_recorreguts": km_recorreguts}
+    return {
+        "estat": "CHECKOUT_OK",
+        "km_recorreguts": km_recorreguts,
+        "odometre_pendent_ocr": km_recorreguts is None,
+    }

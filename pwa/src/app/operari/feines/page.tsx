@@ -38,14 +38,14 @@ function AssignacioCard({ ordre }: { ordre: OrdreTreballLocal }) {
       {/* Vertical Status Bar (4px Stitch Industrial Accent) */}
       <div className={`w-1.5 ${barColor} shrink-0`} />
 
-      <div className="p-4 flex-1 flex flex-col gap-3">
+      <div className="p-3.5 sm:p-4 flex-1 min-w-0 flex flex-col gap-3">
         {/* Card Header */}
-        <div className="flex justify-between items-start gap-2">
-          <div className="flex flex-col">
-            <span className="text-[11px] font-mono font-bold text-on-surface-variant dark:text-slate-400 tracking-wider uppercase">
+        <div className="flex justify-between items-start gap-2 min-w-0">
+          <div className="flex flex-col min-w-0 flex-1">
+            <span className="text-[11px] font-mono font-bold text-on-surface-variant dark:text-slate-400 tracking-wider uppercase truncate">
               #{ordre.codi}
             </span>
-            <h3 className="text-[17px] font-bold text-primary dark:text-white leading-snug mt-0.5">
+            <h3 className="text-base sm:text-[17px] font-bold text-primary dark:text-white leading-snug mt-0.5 break-words">
               {ordre.titol}
             </h3>
           </div>
@@ -152,25 +152,25 @@ export default function FeinesKanbanPage() {
   }, []);
 
   return (
-    <div className="min-h-screen pb-20 bg-surface dark:bg-slate-950">
+    <div className="flex-1 pb-6 bg-surface dark:bg-slate-950 w-full">
       {/* Stitch Top Sub-Header & Search Bar */}
       <header className="px-4 pt-4 pb-3 bg-surface-container-lowest dark:bg-slate-900 border-b border-outline-variant/20 dark:border-slate-800 sticky top-0 z-10 shadow-sm">
-        <div className="flex items-center justify-between mb-3">
-          <div>
-            <h1 className="text-xl font-extrabold text-primary dark:text-white tracking-tight">
+        <div className="flex items-center justify-between gap-2 mb-3 min-w-0">
+          <div className="min-w-0">
+            <h1 className="text-lg sm:text-xl font-extrabold text-primary dark:text-white tracking-tight truncate">
               Tauler de Feines
             </h1>
-            <p className="text-xs text-on-surface-variant dark:text-slate-400 font-medium">
+            <p className="text-xs text-on-surface-variant dark:text-slate-400 font-medium truncate">
               {avuiFormatat ? `Les meves feines — Avui, ${avuiFormatat}` : "Les meves feines"}
             </p>
           </div>
           <button
             onClick={refetch}
-            className="flex items-center gap-1.5 bg-surface-container-low dark:bg-slate-800 hover:bg-surface-container px-3 py-1.5 rounded-full border border-outline-variant/30 transition-colors"
+            className="flex items-center gap-1.5 bg-surface-container-low dark:bg-slate-800 hover:bg-surface-container px-2.5 py-1.5 rounded-full border border-outline-variant/30 transition-colors shrink-0"
             title="Sincronitzar assignacions"
           >
-            <span className="w-2 h-2 rounded-full bg-secondary-container animate-pulse" />
-            <span className="text-[11px] font-bold text-primary dark:text-slate-200 uppercase tracking-wider">
+            <span className="w-2 h-2 rounded-full bg-secondary-container animate-pulse shrink-0" />
+            <span className="text-[10px] sm:text-[11px] font-bold text-primary dark:text-slate-200 uppercase tracking-wider">
               Sincronitzat
             </span>
           </button>

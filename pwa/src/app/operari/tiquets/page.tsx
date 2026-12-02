@@ -4,8 +4,6 @@ import React, { useState, useEffect, useCallback } from "react";
 import Link from "next/link";
 import {
   ArrowLeft,
-  Camera,
-  CheckCircle2,
   AlertCircle,
   Receipt,
   Inbox,
@@ -14,9 +12,9 @@ import {
   X,
   Clock,
 } from "lucide-react";
-import { apiFetch, getApiBaseUrl, getAuthToken } from "@/lib/api";
+import { apiFetch } from "@/lib/api";
 import { localDB } from "@/lib/db";
-import { CAMERA_LIVE_INPUT_PROPS, compressImageToWebP } from "@/lib/media";
+import CameraInput from "@/components/CameraInput";
 
 type CategoriaTiquet = "CARBURANT" | "FERRETERIA" | "PEATGES" | "DIETES" | "ALTRES";
 
@@ -104,22 +102,6 @@ export default function OperariTiquetsPage() {
     carregarDades();
   }, [carregarDades]);
 
-  const handleFotoTiquet = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const blob = await compressImageToWebP(file);
-    setFotoTiquet(blob);
-    setErrorValidacio(null);
-  };
-
-  const handleFotoOdometre = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const blob = await compressImageToWebP(file);
-    setFotoOdometre(blob);
-    setErrorValidacio(null);
-  };
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!fotoTiquet) {
@@ -147,21 +129,10 @@ export default function OperariTiquetsPage() {
           formData.append("ordre_treball_id", ordreTreballId);
         }
 
-        const token = getAuthToken();
-        const headers: Record<string, string> = {};
-        if (token) headers["Authorization"] = `Bearer ${token}`;
-
-        const res = await fetch(`${getApiBaseUrl()}/operari/tiquets/captura-rapida`, {
+        await apiFetch("/operari/tiquets/captura-rapida", {
           method: "POST",
-          headers,
-          credentials: "include",
           body: formData,
         });
-
-        if (!res.ok) {
-          const errData = await res.json().catch(() => ({}));
-          throw new Error(errData.detail || "No s'ha pogut enviar el tiquet.");
-        }
       } else {
         let empresaId = "default";
         try {
@@ -321,23 +292,15 @@ export default function OperariTiquetsPage() {
                 <p className="text-[11px] font-bold uppercase text-on-surface-variant mb-1">
                   3. Fotografia en Viu del Tiquet *
                 </p>
-                <label
-                  className={`flex flex-col items-center justify-center p-4 rounded-xl border-2 border-dashed cursor-pointer transition-colors ${
-                    fotoTiquet
-                      ? "border-secondary-container bg-secondary-container/10 text-secondary"
-                      : "border-outline-variant/40 bg-surface-container-low dark:bg-slate-800 text-on-surface-variant"
-                  }`}
-                >
-                  {fotoTiquet ? (
-                    <CheckCircle2 className="w-6 h-6 mb-1" />
-                  ) : (
-                    <Camera className="w-6 h-6 mb-1" />
-                  )}
-                  <span className="text-xs font-bold">
-                    {fotoTiquet ? "Tiquet Capturat ✓" : "Obrir Càmera del Tiquet"}
-                  </span>
-                  <input {...CAMERA_LIVE_INPUT_PROPS} className="hidden" onChange={handleFotoTiquet} />
-                </label>
+                <CameraInput
+                  testId="tiquet-camera-input"
+                  captured={!!fotoTiquet}
+                  label="Obrir Càmera Real del Tiquet"
+                  onCapture={(blob) => {
+                    setFotoTiquet(blob);
+                    setErrorValidacio(null);
+                  }}
+                />
               </div>
 
               {categoria === "CARBURANT" && (
@@ -345,27 +308,16 @@ export default function OperariTiquetsPage() {
                   <p className="text-[11px] font-bold uppercase text-error mb-1">
                     4. Segona Foto Obligatòria: Odòmetre del Vehicle *
                   </p>
-                  <label
-                    className={`flex flex-col items-center justify-center p-4 rounded-xl border-2 border-dashed cursor-pointer transition-colors ${
-                      fotoOdometre
-                        ? "border-secondary-container bg-secondary-container/10 text-secondary"
-                        : "border-error/40 bg-error-container/20 text-error"
-                    }`}
-                  >
-                    {fotoOdometre ? (
-                      <CheckCircle2 className="w-6 h-6 mb-1" />
-                    ) : (
-                      <Camera className="w-6 h-6 mb-1" />
-                    )}
-                    <span className="text-xs font-bold">
-                      {fotoOdometre ? "Odòmetre Capturat ✓" : "Capturar Odòmetre en Viu"}
-                    </span>
-                    <input
-                      {...CAMERA_LIVE_INPUT_PROPS}
-                      className="hidden"
-                      onChange={handleFotoOdometre}
-                    />
-                  </label>
+                  <CameraInput
+                    testId="tiquet-odometre-camera-input"
+                    variant="danger"
+                    captured={!!fotoOdometre}
+                    label="Capturar Odòmetre en Viu"
+                    onCapture={(blob) => {
+                      setFotoOdometre(blob);
+                      setErrorValidacio(null);
+                    }}
+                  />
                 </div>
               )}
             </div>
@@ -422,30 +374,30 @@ export default function OperariTiquetsPage() {
                 {safataAvui.map((tiq) => (
                   <div
                     key={tiq.id}
-                    className="p-3.5 rounded-xl bg-surface-container-lowest dark:bg-slate-900 border border-outline-variant/25 dark:border-slate-800 shadow-sm flex items-center justify-between"
+                    className="p-3.5 rounded-xl bg-surface-container-lowest dark:bg-slate-900 border border-outline-variant/25 dark:border-slate-800 shadow-sm flex items-center justify-between gap-2 min-w-0"
                   >
-                    <div className="flex items-center gap-3">
-                      <div className="w-9 h-9 rounded-lg bg-secondary-container/15 text-secondary flex items-center justify-center">
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <div className="w-9 h-9 rounded-lg bg-secondary-container/15 text-secondary flex items-center justify-center shrink-0">
                         <Receipt className="w-4 h-4" />
                       </div>
-                      <div>
-                        <p className="text-xs font-extrabold text-primary dark:text-white font-mono">
+                      <div className="min-w-0">
+                        <p className="text-xs font-extrabold text-primary dark:text-white font-mono truncate">
                           {tiq.nom_fitxer_visible}
                         </p>
-                        <p className="text-[10px] text-on-surface-variant font-semibold uppercase">
+                        <p className="text-[10px] text-on-surface-variant font-semibold uppercase truncate">
                           {tiq.categoria} {tiq.te_foto_odometre ? "• +Odòmetre" : ""}
                         </p>
                       </div>
                     </div>
                     <span
-                      className={`text-[10px] font-bold uppercase px-2 py-1 rounded-full flex items-center gap-1 ${
+                      className={`text-[10px] font-bold uppercase px-2 py-1 rounded-full flex items-center gap-1 shrink-0 max-w-[130px] truncate ${
                         tiq.isOfflinePending
                           ? "bg-amber-500/15 text-amber-600 dark:text-amber-400"
                           : "bg-secondary-container/15 text-secondary"
                       }`}
                     >
-                      <Clock className="w-3 h-3" />
-                      {tiq.estat_aprovacio}
+                      <Clock className="w-3 h-3 shrink-0" />
+                      <span className="truncate">{tiq.estat_aprovacio}</span>
                     </span>
                   </div>
                 ))}

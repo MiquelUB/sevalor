@@ -158,18 +158,18 @@ export default function OperariIncidenciesPage() {
   return (
     <div className="flex-1 flex flex-col bg-surface dark:bg-slate-950 text-on-surface dark:text-slate-100 transition-colors">
       {/* Barra de Navegació Stitch Screen 481e9bc3205541b59a1226cd2f081f7f */}
-      <header className="bg-surface-container-lowest dark:bg-slate-900 text-primary dark:text-white p-4 flex items-center justify-between border-b border-outline-variant/25 dark:border-slate-800">
+      <header className="bg-surface-container-lowest dark:bg-slate-900 text-primary dark:text-white p-3.5 sm:p-4 flex items-center justify-between gap-2 border-b border-outline-variant/25 dark:border-slate-800 min-w-0">
         <Link
           href="/operari/feines"
-          className="flex items-center gap-1.5 text-xs font-bold text-primary dark:text-slate-300 hover:opacity-80"
+          className="flex items-center gap-1 text-xs font-bold text-primary dark:text-slate-300 hover:opacity-80 shrink-0"
         >
           <ArrowLeft className="w-4 h-4" />
-          <span>Tornar</span>
+          <span className="hidden xs:inline">Tornar</span>
         </Link>
-        <h1 className="text-sm font-extrabold uppercase tracking-wider text-primary dark:text-white">
-          Incidència de Camp (Spec 016)
+        <h1 className="text-xs sm:text-sm font-extrabold uppercase tracking-wider text-primary dark:text-white truncate text-center">
+          Incidència de Camp
         </h1>
-        <span className="material-symbols-outlined text-error text-xl">
+        <span className="material-symbols-outlined text-error text-xl shrink-0">
           warning
         </span>
       </header>

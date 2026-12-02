@@ -6,6 +6,7 @@ import SignaturePad from "@/components/operari/SignaturePad";
 import TiquetScanner from "@/components/operari/TiquetScanner";
 import { apiFetch } from "@/lib/api";
 import { db } from "@/lib/offline/db";
+import { netejarDadesRemanentsTascaConfirmada } from "@/lib/task-cleanup";
 
 interface OrdreResum {
   codi?: string;
@@ -82,6 +83,7 @@ export default function TancarFeinaPage() {
             hores: horesAImputar,
           }),
         });
+        await netejarDadesRemanentsTascaConfirmada(feinaId).catch(() => {});
       } else {
         await db.sync_queue.add({
           action: "TANCAR_ORDRE",
@@ -126,6 +128,7 @@ export default function TancarFeinaPage() {
           hores: horesAImputar,
         }),
       });
+      await netejarDadesRemanentsTascaConfirmada(feinaId).catch(() => {});
       setSignatureSaved(true);
     } catch (e: unknown) {
       setErrorMsg(e instanceof Error ? e.message : "Error en finalitzar la feina.");
@@ -141,28 +144,28 @@ export default function TancarFeinaPage() {
   const hores = Number(ordre?.hores_imputades_facturables || 0);
 
   return (
-    <div className="p-4 max-w-md mx-auto flex flex-col gap-5 bg-surface dark:bg-slate-950 min-h-screen">
+    <div className="p-4 w-full max-w-md mx-auto flex flex-col gap-5 bg-surface dark:bg-slate-950 flex-1">
       {/* Header Stitch Screen 7b207f2eb5474f77b6138461df461858 */}
-      <header className="flex items-center justify-between bg-surface-container-lowest dark:bg-slate-900 p-3.5 rounded-xl border border-outline-variant/25 dark:border-slate-800 shadow-sm">
-        <div className="flex items-center gap-2.5">
+      <header className="flex items-center justify-between gap-2 bg-surface-container-lowest dark:bg-slate-900 p-3.5 rounded-xl border border-outline-variant/25 dark:border-slate-800 shadow-sm min-w-0">
+        <div className="flex items-center gap-2.5 min-w-0 flex-1">
           <button
             onClick={() => router.back()}
-            className="w-9 h-9 rounded-lg bg-surface-container-low dark:bg-slate-800 flex items-center justify-center text-primary dark:text-white"
+            className="w-9 h-9 rounded-lg bg-surface-container-low dark:bg-slate-800 flex items-center justify-center text-primary dark:text-white shrink-0"
           >
             <span className="material-symbols-outlined text-lg">
               arrow_back
             </span>
           </button>
-          <div>
-            <span className="text-[10px] font-bold uppercase tracking-widest text-on-surface-variant block">
+          <div className="min-w-0">
+            <span className="text-[10px] font-bold uppercase tracking-widest text-on-surface-variant block truncate">
               Ordre #{ordre?.codi || feinaId}
             </span>
-            <h1 className="text-base font-extrabold text-primary dark:text-white leading-tight">
-              Tancament de Jornada / Feina
+            <h1 className="text-sm sm:text-base font-extrabold text-primary dark:text-white leading-tight truncate">
+              Tancament de Feina
             </h1>
           </div>
         </div>
-        <span className="material-symbols-outlined text-secondary-container text-2xl">
+        <span className="material-symbols-outlined text-secondary-container text-2xl shrink-0">
           fact_check
         </span>
       </header>
@@ -197,7 +200,7 @@ export default function TancarFeinaPage() {
       <div className="bg-surface-container-lowest dark:bg-slate-900 p-4 rounded-xl border border-outline-variant/25 dark:border-slate-800 shadow-sm space-y-4">
         {!signatureSaved ? (
           <>
-            <div className="grid grid-cols-2 gap-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <div>
                 <label className="block text-[10px] font-bold uppercase tracking-wider text-on-surface-variant mb-1">
                   Nom del Receptor

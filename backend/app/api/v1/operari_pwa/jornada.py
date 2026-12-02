@@ -1,17 +1,27 @@
 import math
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Optional
 
 import filetype
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_db_with_tenant_context
 from app.core.security import get_current_user_id, require_roles
-from app.models.models import RegistreJornadaLaboral, Usuari
+from app.models.models import (
+    EinaCustodia,
+    FullaPicking,
+    LiniaPicking,
+    OrdreTreball,
+    OrdreTreballOperari,
+    RegistreJornadaLaboral,
+    TiquetDespesa,
+    Usuari,
+    Vehicle,
+)
 
 router = APIRouter(
     prefix="/operari",
@@ -208,6 +218,22 @@ class JornadaResponse(BaseModel):
     id: uuid.UUID
     estat: str
     geolocalitzacio_inici: Optional[str]
+    hora_inici: Optional[datetime] = None
+    vehicle_id: Optional[uuid.UUID] = None
+
+
+class EstatTancamentJornadaResponse(BaseModel):
+    jornada_activa_id: Optional[uuid.UUID] = None
+    te_vehicle_assignat: bool = False
+    vehicle_id: Optional[uuid.UUID] = None
+    vehicle_matricula: Optional[str] = None
+    vehicle_marca_model: Optional[str] = None
+    te_material_pendent_retorn: bool = False
+    materials_pendents_count: int = 0
+    te_tiquets_pendents_custodia: bool = False
+    tiquets_pendents_custodia_count: int = 0
+    te_picking_pendent: bool = False
+    picking_pendent_count: int = 0
 
 
 @router.post("/inici", response_model=JornadaResponse, status_code=status.HTTP_201_CREATED)
@@ -306,7 +332,144 @@ async def get_jornada_activa(
     if not jornada:
         raise HTTPException(status_code=404, detail="No hi ha jornada activa")
 
-    return jornada
+    u_res = await db.execute(
+        select(Usuari.vehicle_assignat_id).where(
+            Usuari.id == uuid.UUID(usuari_id),
+            Usuari.empresa_id == uuid.UUID(empresa_id),
+        )
+    )
+    veh_id = u_res.scalar_one_or_none()
+    return JornadaResponse(
+        id=jornada.id,
+        estat=jornada.estat,
+        geolocalitzacio_inici=jornada.geolocalitzacio_inici,
+        hora_inici=jornada.hora_inici,
+        vehicle_id=veh_id,
+    )
+
+
+@router.get("/estat-tancament", response_model=EstatTancamentJornadaResponse)
+@router.get("/jornada/estat-tancament", response_model=EstatTancamentJornadaResponse)
+async def get_estat_tancament_jornada(
+    request: Request, db: AsyncSession = Depends(get_db_with_tenant_context)
+) -> EstatTancamentJornadaResponse:
+    """Comprova en temps real (BD) si l'operari té vehicle, material pendent de retorn, picking o tiquets pendents de custòdia."""
+    empresa_id = request.state.empresa_id
+    if not empresa_id or empresa_id == "undefined":
+        raise HTTPException(status_code=401)
+
+    emp_uuid = uuid.UUID(str(empresa_id))
+    usuari_uuid = uuid.UUID(str(get_current_user_id(request)))
+
+    # 1. Jornada activa
+    j_res = await db.execute(
+        select(RegistreJornadaLaboral).where(
+            RegistreJornadaLaboral.empresa_id == emp_uuid,
+            RegistreJornadaLaboral.usuari_id == usuari_uuid,
+            RegistreJornadaLaboral.estat == "EN_CURS",
+        )
+    )
+    jornada = j_res.scalars().first()
+
+    # 2. Vehicle assignat real de l'operari (si va de copilot/a peu serà None)
+    u_res = await db.execute(
+        select(Usuari).where(Usuari.id == usuari_uuid, Usuari.empresa_id == emp_uuid)
+    )
+    usuari = u_res.scalars().first()
+    veh_id: Optional[uuid.UUID] = usuari.vehicle_assignat_id if usuari else None
+    veh_matricula: Optional[str] = None
+    veh_marca_model: Optional[str] = None
+    if veh_id is not None:
+        v_res = await db.execute(
+            select(Vehicle).where(Vehicle.id == veh_id, Vehicle.empresa_id == emp_uuid)
+        )
+        veh = v_res.scalars().first()
+        if veh:
+            veh_matricula = veh.matricula
+            veh_marca_model = f"{veh.marca} {veh.model}".strip()
+        else:
+            veh_id = None
+
+    # 3. Materials de picking pendents de retorn (Pick-Out) i pendents de càrrega (Pick-In)
+    ot_ids_stmt = select(OrdreTreball.id).where(
+        OrdreTreball.empresa_id == emp_uuid,
+        OrdreTreball.estat.in_(
+            ["PENDENT", "ASSIGNADA", "PROGRAMADA", "EN_RUTA", "EN_CURS", "EN_OBRA", "PAUSADA"]
+        ),
+        or_(
+            OrdreTreball.cap_de_colla_id == usuari_uuid,
+            OrdreTreball.id.in_(
+                select(OrdreTreballOperari.ordre_treball_id).where(
+                    OrdreTreballOperari.empresa_id == emp_uuid,
+                    OrdreTreballOperari.operari_id == usuari_uuid,
+                )
+            ),
+        ),
+    )
+    ot_ids = list((await db.execute(ot_ids_stmt)).scalars().all())
+
+    materials_pendents_retorn = 0
+    picking_pendent_carrega = 0
+    if ot_ids:
+        linies_stmt = (
+            select(LiniaPicking, FullaPicking)
+            .join(FullaPicking, LiniaPicking.picking_id == FullaPicking.id)
+            .where(
+                FullaPicking.empresa_id == emp_uuid,
+                FullaPicking.ordre_treball_id.in_(ot_ids),
+            )
+        )
+        for lin, fulla in (await db.execute(linies_stmt)).all():
+            prevista = float(lin.quantitat_prevista or 0.0)
+            carregada = float(lin.quantitat_carregada_pick_in or 0.0)
+            retornada = float(lin.quantitat_retornada_pick_out or 0.0)
+            mermada = float(lin.quantitat_mermada or 0.0)
+            estat_p = (fulla.estat_picking or "").upper()
+            if prevista > carregada + 1e-6 and estat_p != "COMPLETAT":
+                picking_pendent_carrega += 1
+            if (
+                carregada > 0.0
+                and retornada == 0.0
+                and mermada == 0.0
+                and estat_p not in ("COMPLETAT", "PICK_OUT_FET", "RETORNAT")
+            ):
+                materials_pendents_retorn += 1
+
+    # Eines assignades en custòdia activa a l'operari
+    eines_custodia_res = await db.execute(
+        select(EinaCustodia.id).where(
+            EinaCustodia.empresa_id == emp_uuid,
+            EinaCustodia.custodiat_per_operari_id == usuari_uuid,
+            EinaCustodia.estat == "ASSIGNADA",
+        )
+    )
+    eines_pendents = len(eines_custodia_res.scalars().all())
+    total_material_pendent = materials_pendents_retorn + eines_pendents
+
+    # 4. Tiquets de despesa d'avui pendents de confirmar custòdia en paper
+    tiq_res = await db.execute(
+        select(TiquetDespesa.id).where(
+            TiquetDespesa.empresa_id == emp_uuid,
+            TiquetDespesa.usuari_id == usuari_uuid,
+            TiquetDespesa.data_tiquet == date.today(),
+            TiquetDespesa.custodia_paper_confirmada.is_(False),
+        )
+    )
+    tiquets_pendents = len(tiq_res.scalars().all())
+
+    return EstatTancamentJornadaResponse(
+        jornada_activa_id=jornada.id if jornada else None,
+        te_vehicle_assignat=veh_id is not None,
+        vehicle_id=veh_id,
+        vehicle_matricula=veh_matricula,
+        vehicle_marca_model=veh_marca_model,
+        te_material_pendent_retorn=total_material_pendent > 0,
+        materials_pendents_count=total_material_pendent,
+        te_tiquets_pendents_custodia=tiquets_pendents > 0,
+        tiquets_pendents_custodia_count=tiquets_pendents,
+        te_picking_pendent=picking_pendent_carrega > 0,
+        picking_pendent_count=picking_pendent_carrega,
+    )
 
 
 @router.post("/{jornada_id}/fi", response_model=JornadaResponse)
@@ -386,7 +549,7 @@ async def finalitzar_jornada(
 
 
 class AssignarVehicleRequest(BaseModel):
-    vehicle_id: uuid.UUID
+    vehicle_id: Optional[uuid.UUID] = None
     km_actuals: Optional[int] = None
     km_inicials: Optional[int] = None
     fotos_check_in: Optional[list[str]] = None
@@ -405,29 +568,39 @@ async def assignar_vehicle_a_jornada(
     request: Request,
     db: AsyncSession = Depends(get_db_with_tenant_context),
 ):
-    """Assigna un vehicle a l'operari per a la jornada actual i comprova odòmetre o foto."""
+    """Assigna un vehicle (o el desvincula si va de copilot/a peu) per a la jornada actual."""
     empresa_id = request.state.empresa_id
     if not empresa_id or empresa_id == "undefined":
         raise HTTPException(status_code=401)
 
+    emp_uuid = uuid.UUID(empresa_id)
     usuari_id = get_current_user_id(request)
 
-    # Obtenir vehicle
-    from app.models.models import Usuari, Vehicle
+    u_res = await db.execute(
+        select(Usuari).where(Usuari.id == uuid.UUID(usuari_id), Usuari.empresa_id == emp_uuid)
+    )
+    usuari = u_res.scalars().first()
+    if not usuari:
+        raise HTTPException(status_code=404, detail="Operari no trobat")
 
+    # Cas explícit: operari copilot / a peu (sense vehicle assignat en aquesta jornada)
+    if payload.vehicle_id is None:
+        usuari.vehicle_assignat_id = None
+        await db.commit()
+        return {
+            "status": "OK",
+            "vehicle_assignat_id": None,
+            "km_actuals": None,
+            "odometre_foto_path": None,
+        }
+
+    # Obtenir vehicle
     v_res = await db.execute(
-        select(Vehicle).where(
-            Vehicle.id == payload.vehicle_id, Vehicle.empresa_id == uuid.UUID(empresa_id)
-        )
+        select(Vehicle).where(Vehicle.id == payload.vehicle_id, Vehicle.empresa_id == emp_uuid)
     )
     vehicle = v_res.scalars().first()
     if not vehicle:
         raise HTTPException(status_code=404, detail="Vehicle no trobat")
-
-    u_res = await db.execute(select(Usuari).where(Usuari.id == uuid.UUID(usuari_id)))
-    usuari = u_res.scalars().first()
-    if not usuari:
-        raise HTTPException(status_code=404, detail="Operari no trobat")
 
     # Guarda de carnet, CAP i aptitud del vehicle a la PWA (Fase 4 / FR-012)
     from app.services.flota_service import validar_permis_conduir

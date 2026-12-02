@@ -104,33 +104,27 @@ export default function IdentificacioPage() {
           }
         }
 
-        // Segon intent de fallback: dades mínimes de l'usuari a localStorage
+        // Segon intent de fallback offline: dades mínimes de l'usuari sense inventar cap documentació
         const userStr = localStorage.getItem("sevalor_user");
         if (userStr) {
           try {
             const u = JSON.parse(userStr);
             const fallbackData: IdentificacioData = {
               operari_id: u.id,
-              nom: u.nom || "Operari",
+              nom: u.nom || "",
               cognoms: u.cognoms || "",
-              nom_complet: `${u.nom || ""} ${u.cognoms || ""}`.trim() || "Operari Tècnic",
-              nif: u.nif || "N/A",
+              nom_complet: `${u.nom || ""} ${u.cognoms || ""}`.trim(),
+              nif: u.nif || "",
               rol: u.rol || "OPERARI",
               estat: "ACTIU",
-              alta_seguretat_social: true,
+              alta_seguretat_social: false,
               empresa: {
                 id: u.empresa_id || "",
-                nom: localStorage.getItem("sevalor_empresa_nom") || "Empresa Instal·ladora",
+                nom: localStorage.getItem("sevalor_empresa_nom") || "",
                 nif: localStorage.getItem("sevalor_empresa_cif") || undefined,
               },
               public_url: `/api/v1/public/identificacio/${u.id}`,
-              validacions: [
-                { titol: "Alta Seguretat Social", estat: "VIGENT", vigent: true },
-                { titol: "Certificat Mèdic d'Aptitud", estat: "VIGENT", vigent: true },
-                { titol: "Assegurança RC Empresarial", estat: "VIGENT", vigent: true },
-                { titol: "Formació Bàsica PRL (60h)", estat: "ACREDITADA", vigent: true },
-                { titol: "Lliurament d'EPIs Homologats", estat: "REGISTRAT", vigent: true },
-              ],
+              validacions: [],
             };
             setData(fallbackData);
             const origin = typeof window !== "undefined" ? window.location.origin : "";
@@ -274,40 +268,46 @@ export default function IdentificacioPage() {
       {/* Targeta d'Acreditació Digital */}
       <div className="w-full bg-white dark:bg-slate-900 rounded-3xl shadow-xl border border-slate-200 dark:border-slate-800 overflow-hidden relative">
         {/* Franja superior d'Empresa */}
-        <div className="bg-slate-900 text-white p-4 flex items-center justify-between border-b border-slate-800">
-          <div className="flex items-center gap-2.5 overflow-hidden">
+        <div className="bg-slate-900 text-white p-4 flex items-center justify-between gap-2 border-b border-slate-800">
+          <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-8 h-8 rounded-lg bg-emerald-500/20 text-emerald-400 flex items-center justify-center shrink-0 border border-emerald-500/30">
               <Building2 className="w-4 h-4" />
             </div>
-            <div className="truncate">
-              <div className="text-xs font-bold truncate leading-tight">
-                {data?.empresa?.nom || "Empresa Instal·ladora"}
-              </div>
-              <div className="text-[10px] text-slate-400 font-mono">
-                CIF: {data?.empresa?.nif || "En tràmit"}
-              </div>
+            <div className="min-w-0">
+              {data?.empresa?.nom && (
+                <div className="text-xs font-bold truncate leading-tight">
+                  {data.empresa.nom}
+                </div>
+              )}
+              {data?.empresa?.nif && (
+                <div className="text-[10px] text-slate-400 font-mono truncate">
+                  CIF: {data.empresa.nif}
+                </div>
+              )}
             </div>
           </div>
-          <span className="shrink-0 text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-            Habilitat
-          </span>
+          {data?.estat && (
+            <span className="shrink-0 text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+              {data.estat}
+            </span>
+          )}
         </div>
 
         {/* Cos de la Targeta: QR i Dades Personals */}
-        <div className="p-6 flex flex-col items-center">
+        <div className="p-5 flex flex-col items-center">
           {/* Contenidor QR d'alta precisió */}
-          <div className="relative p-3.5 bg-white rounded-2xl shadow-md border-2 border-slate-100 dark:border-slate-700 mb-5 group">
+          <div className="relative p-3 bg-white rounded-2xl shadow-md border-2 border-slate-100 dark:border-slate-700 mb-5 group">
             {resolvedPublicUrl && (
               <QRCodeSVG
                 value={resolvedPublicUrl}
-                size={190}
+                size={180}
                 level="H"
                 includeMargin={false}
               />
             )}
             <div className="absolute -bottom-2.5 left-1/2 -translate-x-1/2 bg-emerald-600 text-white text-[9px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full shadow-sm flex items-center gap-1 whitespace-nowrap">
               <span className="w-1.5 h-1.5 rounded-full bg-white animate-ping"></span>
-              QR Vigent CAE
+              QR CAE
             </div>
           </div>
 
@@ -315,33 +315,39 @@ export default function IdentificacioPage() {
           <h2 className="text-lg font-bold text-slate-900 dark:text-white text-center leading-tight mb-0.5">
             {data?.nom_complet}
           </h2>
-          <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400 font-mono mb-3">
-            <span>DNI/NIF: <strong className="text-slate-800 dark:text-slate-200">{data?.nif}</strong></span>
-            <span>·</span>
-            <span className="uppercase text-[11px] font-semibold text-slate-700 dark:text-slate-300">
-              {data?.rol}
-            </span>
+          <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-0.5 text-xs text-slate-600 dark:text-slate-400 font-mono mb-3">
+            {data?.nif && (
+              <span>DNI/NIF: <strong className="text-slate-800 dark:text-slate-200">{data.nif}</strong></span>
+            )}
+            {data?.nif && data?.rol && <span>·</span>}
+            {data?.rol && (
+              <span className="uppercase text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                {data.rol}
+              </span>
+            )}
           </div>
 
-          <div className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 text-xs font-semibold border border-emerald-200 dark:border-emerald-800/60 mb-5">
-            <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-            <span>Acreditació Verificada en Obra</span>
-          </div>
+          {data?.validacions && data.validacions.length > 0 && (
+            <div className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 text-xs font-semibold border border-emerald-200 dark:border-emerald-800/60 mb-4">
+              <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <span>Documentació acreditada ({data.validacions.length})</span>
+            </div>
+          )}
 
           {/* Botons d'acció ràpida (Enllaç públic / Compartir) */}
           <div className="w-full grid grid-cols-2 gap-2 mb-5">
             <button
               onClick={copiarEnllac}
-              className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-750 text-slate-700 dark:text-slate-200 text-xs font-semibold transition-colors"
+              className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-750 text-slate-700 dark:text-slate-200 text-xs font-semibold transition-colors"
             >
               {copied ? (
                 <>
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                   <span>Copiat!</span>
                 </>
               ) : (
                 <>
-                  <Copy className="w-3.5 h-3.5" />
+                  <Copy className="w-3.5 h-3.5 shrink-0" />
                   <span>Copiar Enllaç</span>
                 </>
               )}
@@ -349,40 +355,65 @@ export default function IdentificacioPage() {
 
             <button
               onClick={compartirAcreditacio}
-              className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-750 text-slate-700 dark:text-slate-200 text-xs font-semibold transition-colors"
+              className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-750 text-slate-700 dark:text-slate-200 text-xs font-semibold transition-colors"
             >
-              <Share2 className="w-3.5 h-3.5" />
+              <Share2 className="w-3.5 h-3.5 shrink-0" />
               <span>Compartir</span>
             </button>
           </div>
 
-          {/* Secció de Validacions Documentals CAE */}
+          {/* Secció de Validacions Documentals CAE (Només documentació real existent) */}
           <div className="w-full border-t border-slate-100 dark:border-slate-800/80 pt-4 text-left">
             <div className="text-[11px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-wider mb-2.5 flex items-center justify-between">
-              <span>Estat Documental en Obra</span>
-              <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-semibold lowercase">
-                100% auditat
+              <span>Documentació Acreditada</span>
+              <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                {data?.validacions?.length || 0} reg.
               </span>
             </div>
 
-            <ul className="space-y-2">
-              {data?.validacions?.map((val, idx) => (
-                <li
-                  key={idx}
-                  className="flex items-center justify-between p-2 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800 text-xs"
-                >
-                  <div className="flex items-center gap-2 truncate pr-2">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                    <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
-                      {val.titol}
+            {data?.validacions && data.validacions.length > 0 ? (
+              <ul className="space-y-2">
+                {data.validacions.map((val, idx) => (
+                  <li
+                    key={idx}
+                    className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800 text-xs"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <CheckCircle2
+                        className={`w-3.5 h-3.5 shrink-0 ${
+                          val.vigent
+                            ? "text-emerald-600 dark:text-emerald-400"
+                            : "text-rose-600 dark:text-rose-400"
+                        }`}
+                      />
+                      <div className="min-w-0">
+                        <span className="font-medium text-slate-800 dark:text-slate-200 block truncate">
+                          {val.titol}
+                        </span>
+                        {val.descripcio && (
+                          <span className="text-[10px] text-slate-500 dark:text-slate-400 block truncate">
+                            {val.descripcio}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <span
+                      className={`shrink-0 text-[10px] font-bold px-2 py-0.5 rounded-md ${
+                        val.vigent
+                          ? "bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-300"
+                          : "bg-rose-100 dark:bg-rose-900/50 text-rose-800 dark:text-rose-300"
+                      }`}
+                    >
+                      {val.estat}
                     </span>
-                  </div>
-                  <span className="shrink-0 text-[10px] font-bold px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-300">
-                    {val.estat}
-                  </span>
-                </li>
-              ))}
-            </ul>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-dashed border-slate-200 dark:border-slate-700 text-center text-xs text-slate-500 dark:text-slate-400">
+                Sense documentació CAE acreditada registrada encara.
+              </div>
+            )}
           </div>
         </div>
 

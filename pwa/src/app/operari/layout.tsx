@@ -21,7 +21,7 @@ import {
 import CopilotWidget from "@/components/CopilotWidget";
 import NotificationCenter from "@/components/operari/NotificationCenter";
 import ControlHorariBar from "@/components/operari/ControlHorariBar";
-import { setAuthToken } from "@/lib/api";
+import { apiFetch, setAuthToken } from "@/lib/api";
 import { calcularDistanciaMetres } from "@/lib/geo";
 import {
   EstatTrackingGPS,
@@ -52,6 +52,52 @@ export default function OperariLayout({
   const [estatGps, setEstatGps] = useState<EstatTrackingGPS>("CERCAR");
   const [ultimGps, setUltimGps] = useState<PosicioGPSCapturada | null>(null);
   const [forcantGps, setForcantGps] = useState<boolean>(false);
+  const [nomOperari, setNomOperari] = useState<string>("");
+
+  // Carregar nom real de l'operari associat a la sessió PWA (Zero Mock Data)
+  useEffect(() => {
+    if (isLoginPage || typeof window === "undefined") return;
+    try {
+      const rawUser = localStorage.getItem("sevalor_user");
+      if (rawUser) {
+        const parsed = JSON.parse(rawUser);
+        const nomLocal = `${parsed?.nom || ""} ${parsed?.cognoms || ""}`.trim();
+        if (nomLocal) setNomOperari(nomLocal);
+      }
+    } catch {
+      // Ignorar errors de parseig
+    }
+
+    if (navigator.onLine) {
+      apiFetch<{ nom?: string; cognoms?: string; nom_complet?: string; nif?: string; rol?: string; operari_id?: string }>("/operari/identificacio")
+        .then((info) => {
+          const nomComplet =
+            (info?.nom_complet || `${info?.nom || ""} ${info?.cognoms || ""}`).trim();
+          if (nomComplet) {
+            setNomOperari(nomComplet);
+            try {
+              const prev = JSON.parse(localStorage.getItem("sevalor_user") || "{}");
+              localStorage.setItem(
+                "sevalor_user",
+                JSON.stringify({
+                  ...prev,
+                  id: info?.operari_id || prev?.id,
+                  nom: info?.nom || prev?.nom,
+                  cognoms: info?.cognoms ?? prev?.cognoms,
+                  nif: info?.nif || prev?.nif,
+                  rol: info?.rol || prev?.rol,
+                })
+              );
+            } catch {
+              // Ignorar
+            }
+          }
+        })
+        .catch(() => {
+          // Mode offline: mantenim el nom desat a sessió
+        });
+    }
+  }, [isLoginPage]);
 
   useEffect(() => {
     const savedTheme = localStorage.getItem("sevalor_theme");
@@ -325,32 +371,36 @@ export default function OperariLayout({
   ];
 
   return (
-    <div className="min-h-screen bg-surface-container-low dark:bg-slate-950 text-on-surface dark:text-slate-100 select-none font-sans transition-colors duration-200 antialiased">
-      <main className="max-w-md mx-auto min-h-screen bg-surface dark:bg-slate-900 shadow-2xl flex flex-col relative pb-24">
+    <div className="min-h-screen w-full overflow-x-hidden bg-surface-container-low dark:bg-slate-950 text-on-surface dark:text-slate-100 select-none font-sans transition-colors duration-200 antialiased">
+      <main className="w-full max-w-md mx-auto min-h-screen overflow-x-hidden bg-surface dark:bg-slate-900 shadow-2xl flex flex-col relative pb-20">
         {/* Top Utility / App Bar Stitch Soft-Industrial (Exclòs a login) */}
         {!isLoginPage && (
-          <header className="sticky top-0 z-30 bg-primary text-white px-4 py-2.5 flex items-center justify-between shadow-md border-b border-white/10">
-            <div className="flex items-center gap-2.5">
-              <div className="w-7 h-7 rounded-lg bg-secondary-container text-white flex items-center justify-center shadow-sm">
+          <header className="sticky top-0 z-30 bg-primary text-white px-3 py-2 flex items-center justify-between gap-2 shadow-md border-b border-white/10">
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              <div className="w-7 h-7 rounded-lg bg-secondary-container text-white flex items-center justify-center shadow-sm shrink-0">
                 <span className="material-symbols-outlined text-base" style={{ fontVariationSettings: "'FILL' 1" }}>
                   agriculture
                 </span>
               </div>
-              <div className="flex flex-col">
-                <span className="text-xs font-extrabold tracking-tight leading-none text-white">
-                  Sevalor
+              <div className="flex flex-col min-w-0">
+                <span
+                  data-testid="header-operari-nom"
+                  className="text-xs font-extrabold tracking-tight leading-tight text-white truncate"
+                >
+                  {nomOperari || "Sevalor"}
                 </span>
-                <span className="text-[9px] font-mono tracking-widest uppercase text-on-primary-container leading-none mt-0.5">
-                  SEVALOR PWA v4.0
+                <span className="text-[9px] font-mono tracking-wider uppercase text-on-primary-container/90 leading-none mt-0.5 truncate">
+                  {nomOperari ? "Sevalor PWA" : "SEVALOR PWA v4.0"}
                 </span>
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
                 onClick={handleForcarGps}
                 disabled={forcantGps}
+                aria-label="Estat del tracking GPS"
                 className={`px-2 py-1 rounded-lg flex items-center gap-1 text-[10px] font-bold transition-colors border ${
                   estatGps === "ACTIU"
                     ? "bg-emerald-500/20 border-emerald-300/40 text-emerald-100 hover:bg-emerald-500/30"
@@ -367,7 +417,7 @@ export default function OperariLayout({
                 }
               >
                 <span
-                  className={`w-1.5 h-1.5 rounded-full ${
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                     estatGps === "ACTIU"
                       ? "bg-emerald-300 animate-pulse"
                       : estatGps === "CERCAR" || estatGps === "OFFLINE_DESAT"
@@ -375,21 +425,22 @@ export default function OperariLayout({
                       : "bg-red-300"
                   }`}
                 />
-                <Navigation className="w-3 h-3" />
-                <span>
+                <Navigation className="w-3 h-3 shrink-0" />
+                <span className="hidden xs:inline">
                   {estatGps === "ACTIU"
                     ? "GPS"
                     : estatGps === "OFFLINE_DESAT"
-                    ? "GPS Off"
+                    ? "Off"
                     : estatGps === "CERCAR"
-                    ? "GPS..."
-                    : "Sense GPS"}
+                    ? "..."
+                    : "No GPS"}
                 </span>
               </button>
 
               <button
                 onClick={handleCampanaClick}
-                className={`p-1.5 rounded-lg flex items-center gap-1 transition-colors ${
+                aria-label="Campana acústica d'incidències"
+                className={`p-1.5 rounded-lg flex items-center gap-0.5 transition-colors ${
                   campanaActiva
                     ? "bg-error text-white animate-pulse shadow-sm"
                     : "bg-white/10 hover:bg-white/20 text-white/80"
@@ -397,24 +448,19 @@ export default function OperariLayout({
                 title="Campana d'Incidències Acústica (Spec 013 RF-04 / Spec 016 RF-01)"
               >
                 <Bell className="w-3.5 h-3.5" />
-                <Volume2 className="w-3 h-3" />
+                <Volume2 className="w-3 h-3 hidden sm:inline" />
               </button>
 
               <button
                 onClick={toggleTheme}
+                aria-label={isDark ? "Canviar a mode clar" : "Canviar a mode fosc"}
                 className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white/90 transition-colors flex items-center gap-1"
                 title="Commutar Mode Clar / Fosc"
               >
                 {isDark ? (
-                  <>
-                    <Sun className="w-3.5 h-3.5 text-amber-300" />
-                    <span className="text-[10px] font-bold">Clar</span>
-                  </>
+                  <Sun className="w-4 h-4 text-amber-300" />
                 ) : (
-                  <>
-                    <Moon className="w-3.5 h-3.5 text-sky-200" />
-                    <span className="text-[10px] font-bold">Fosc</span>
-                  </>
+                  <Moon className="w-4 h-4 text-sky-200" />
                 )}
               </button>
             </div>
@@ -428,11 +474,14 @@ export default function OperariLayout({
         {!isLoginPage && <ControlHorariBar />}
 
         {/* Contingut de la Pàgina */}
-        <div className="flex-1 flex flex-col">{children}</div>
+        <div className="flex-1 flex flex-col min-w-0 w-full">{children}</div>
 
-        {/* Barra de navegació inferior persistent Stitch Mobile Navigation Bar */}
+        {/* Barra de navegació inferior mòbil — NOMÉS ICONES (totes 8 opcions visibles incloent Tiquets) */}
         {!isLoginPage && (
-          <nav className="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-md h-20 bg-surface-container-lowest/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-outline-variant/25 dark:border-slate-800 px-1.5 pb-safe flex items-center justify-around z-40 shadow-[0_-4px_20px_rgba(2,36,72,0.06)]">
+          <nav
+            aria-label="Navegació principal de l'operari"
+            className="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-md h-16 bg-surface-container-lowest/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-outline-variant/25 dark:border-slate-800 px-1 pb-safe grid grid-cols-8 items-center z-40 shadow-[0_-4px_20px_rgba(2,36,72,0.06)]"
+          >
             {navItems.map((item) => {
               const isActive =
                 pathname === item.href ||
@@ -442,21 +491,21 @@ export default function OperariLayout({
                 <Link
                   key={item.href}
                   href={item.href}
-                  className={`flex flex-col items-center justify-center py-1.5 px-2 rounded-xl transition-all relative ${
+                  aria-label={item.label}
+                  title={item.label}
+                  data-testid={`footer-nav-${item.href.split("/").pop()}`}
+                  className={`flex flex-col items-center justify-center h-12 rounded-xl transition-all relative ${
                     item.isSos
                       ? isActive
-                        ? "text-error font-extrabold scale-105"
-                        : "text-error/85 hover:text-error"
+                        ? "text-error bg-error/10 scale-105"
+                        : "text-error/85 hover:text-error hover:bg-error/5"
                       : isActive
-                      ? "text-secondary font-extrabold"
+                      ? "text-secondary bg-secondary-container/15"
                       : "text-on-surface-variant dark:text-slate-400 hover:text-primary dark:hover:text-slate-200"
                   }`}
                 >
-                  {isActive && !item.isSos && (
-                    <span className="w-1.5 h-1.5 rounded-full bg-secondary-container mb-0.5" />
-                  )}
                   <span
-                    className={`material-symbols-outlined text-[22px] leading-none ${
+                    className={`material-symbols-outlined text-[24px] leading-none ${
                       item.isSos ? "animate-pulse" : ""
                     }`}
                     style={
@@ -467,9 +516,9 @@ export default function OperariLayout({
                   >
                     {item.materialIcon}
                   </span>
-                  <span className="text-[9px] font-bold uppercase tracking-tighter mt-1">
-                    {item.label}
-                  </span>
+                  {isActive && !item.isSos && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-secondary-container mt-1" />
+                  )}
                 </Link>
               );
             })}
