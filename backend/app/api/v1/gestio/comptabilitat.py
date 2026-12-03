@@ -1063,6 +1063,41 @@ async def editar_prefactura_esborrany(
     return (await _serialitzar_factures(db, empresa_id, [pref]))[0]
 
 
+@router.post("/prefactures/{factura_id}/sincronitzar-ot", response_model=FacturaResponse)
+async def sincronitzar_prefactura_des_de_ot(
+    factura_id: uuid.UUID,
+    request: Request,
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+) -> FacturaResponse:
+    """Actualitza una pre-factura en esborrany amb tots els valors actuals (materials, eines, vehicles, hores i costos) de les seves OTs vinculades."""
+    empresa_id, usuari_id, rol = _get_tenant_and_user(request)
+    await EconomicSuiteService.sincronitzar_prefactura_des_de_ots(
+        db=db,
+        empresa_id=empresa_id,
+        usuari_id=usuari_id,
+        factura_id=factura_id,
+        auto_commit=True,
+    )
+    await set_tenant_context(
+        db,
+        str(empresa_id),
+        bool(getattr(request.state, "is_superadmin", False)),
+        role=getattr(request.state, "user_role", None) or rol,
+    )
+    pref = (
+        await db.execute(
+            select(FacturaCapcalera).where(
+                FacturaCapcalera.id == factura_id,
+                FacturaCapcalera.empresa_id == empresa_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if not pref:
+        raise HTTPException(status_code=404, detail="Pre-factura no trobada.")
+    await _sync_factura_al_disc_sobira(db, empresa_id, pref)
+    return (await _serialitzar_factures(db, empresa_id, [pref]))[0]
+
+
 @router.delete("/prefactures/{factura_id}", status_code=status.HTTP_200_OK)
 async def descartar_prefactura_esborrany(
     factura_id: uuid.UUID,

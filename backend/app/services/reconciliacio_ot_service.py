@@ -604,6 +604,10 @@ class ReconciliacioOTService:
                 c_km_raw = getattr(veh, "cost_per_km_eur", None)
                 if c_km_raw is not None and Decimal(str(c_km_raw)) > 0:
                     veh_cost_per_km = Decimal(str(c_km_raw))
+                else:
+                    p_exces_raw = getattr(veh, "preu_km_exces_eur", None)
+                    if p_exces_raw is not None and Decimal(str(p_exces_raw)) > 0:
+                        veh_cost_per_km = Decimal(str(p_exces_raw))
                 if pres_preu_km <= 0:
                     p_km_raw = getattr(veh, "preu_km_exces_eur", None)
                     if p_km_raw is not None and Decimal(str(p_km_raw)) > 0:
@@ -1524,6 +1528,12 @@ class ReconciliacioOTService:
         if hores_fact <= Decimal("0.00") and hores_pres_mo > Decimal("0.00"):
             hores_fact = hores_pres_mo
 
+        barema_emp: Optional[Dict[str, Any]] = (
+            pl_data["barema_empresa"]
+            if "barema_empresa" in pl_data
+            else await obtenir_barema_empresa(db, empresa_id)
+        )
+
         if "preu_hora_pvp" in pl_data:
             preu_hora = _q2(pl_data["preu_hora_pvp"])
         else:
@@ -1533,11 +1543,6 @@ class ReconciliacioOTService:
             ):
                 preu_hora = preu_hora_pres_mo
             else:
-                barema_emp = (
-                    pl_data["barema_empresa"]
-                    if "barema_empresa" in pl_data
-                    else await obtenir_barema_empresa(db, empresa_id)
-                )
                 preu_hora = _q2(
                     await resoldre_preu_hora_control_panel(
                         db,
@@ -1549,6 +1554,18 @@ class ReconciliacioOTService:
                 )
                 if preu_hora <= Decimal("0.00") and preu_hora_pres_mo > Decimal("0.00"):
                     preu_hora = preu_hora_pres_mo
+
+        marge_materials_barema_pct = Decimal("0.00")
+        suplement_desplacament_barema = Decimal("0.00")
+        if isinstance(barema_emp, dict):
+            if barema_emp.get("marge_materials_defecte_pct") is not None:
+                marge_materials_barema_pct = max(
+                    Decimal("0.00"), Decimal(str(barema_emp["marge_materials_defecte_pct"]))
+                )
+            if barema_emp.get("suplement_desplacament_eur") is not None:
+                suplement_desplacament_barema = max(
+                    Decimal("0.00"), _q2(barema_emp["suplement_desplacament_eur"])
+                )
 
         iva_ma_obra = (
             _tipus_iva_linia_pressupost(pres_ma_obra_lines[0])
@@ -1641,11 +1658,17 @@ class ReconciliacioOTService:
             tipus_iva: Decimal,
             origen: str,
             article_id: Optional[str] = None,
+            cost_unitari_historic: Optional[Decimal] = None,
         ) -> None:
             q_norm = _q3(quantitat)
             p_norm = _q2(preu_unitari)
             iva_norm = _q2(tipus_iva)
             sub_norm = _q2(q_norm * p_norm)
+            cost_norm = (
+                Decimal(str(cost_unitari_historic)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+                if cost_unitari_historic is not None
+                else Decimal("0.0000")
+            )
             linies.append(
                 {
                     "concepte": concepte[:200],
@@ -1654,6 +1677,7 @@ class ReconciliacioOTService:
                     "tipus_iva": float(iva_norm),
                     "article_id": article_id,
                     "compte_pgc": _compte_pgc_per_origen(origen),
+                    "cost_unitari_historic": float(cost_norm),
                     "subtotal": float(sub_norm),
                     "origen": origen,
                 }
@@ -1661,12 +1685,23 @@ class ReconciliacioOTService:
 
         # SECCIÓ A: Mà d'obra conciliada
         if hores_fact > Decimal("0.00"):
+            cost_mo_total_est = _q2(ot.cost_ma_obra_real or 0)
+            if cost_mo_total_est <= Decimal("0.00"):
+                cost_mo_total_est = _q2(
+                    await calcular_cost_ma_obra_real(db, empresa_id, ot, trams, float(hores_fact))
+                )
+            cost_mo_unit = (
+                (cost_mo_total_est / hores_fact).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+                if hores_fact > Decimal("0.00") and cost_mo_total_est > Decimal("0.00")
+                else Decimal("0.0000")
+            )
             _afegir_linia(
                 concepte=f"Mà d'obra tècnica OT {ot.codi} ({ot.titol})",
                 quantitat=hores_fact,
                 preu_unitari=preu_hora,
                 tipus_iva=iva_ma_obra,
                 origen="MA_OBRA",
+                cost_unitari_historic=cost_mo_unit,
             )
 
         # SECCIÓ B: Materials del Picking (línia per línia, sense descartar línies sense pick-in!)
@@ -1702,6 +1737,18 @@ class ReconciliacioOTService:
                 continue
 
             pvp_cat = _q2(art.preu_venda or 0)
+            cost_art_pmp = Decimal(
+                str(
+                    getattr(art, "pmp_actual", None)
+                    or getattr(art, "preu_cost_mitja", None)
+                    or art.preu_cost
+                    or 0
+                )
+            )
+            if pvp_cat <= Decimal("0.00") and cost_art_pmp > Decimal("0.00"):
+                marge_art = Decimal(str(getattr(art, "marge_guanys", 0) or 0))
+                marge_eff = marge_art if marge_art > Decimal("0.00") else marge_materials_barema_pct
+                pvp_cat = _q2(cost_art_pmp * (Decimal("1.00") + (marge_eff / Decimal("100.00"))))
             pvp_pres = (
                 _preu_unitari_net_linia_pressupost(pres_match)
                 if pres_match is not None
@@ -1726,6 +1773,7 @@ class ReconciliacioOTService:
                 tipus_iva=iva_eff,
                 origen="MATERIAL_PICKING",
                 article_id=str(art.id),
+                cost_unitari_historic=cost_art_pmp,
             )
             afegit_material = True
 
@@ -1744,6 +1792,8 @@ class ReconciliacioOTService:
             elif pres_detalls.get("desplacament_km") is not None:
                 pres_km_total = max(Decimal("0.000"), _q3(pres_detalls["desplacament_km"]))
 
+        eines_pressupost_facturades_ids: set[str] = set()
+        eines_pressupost_facturades_noms: set[str] = set()
         for idx_pl, pl in enumerate(pres_linies):
             if _es_linia_pressupost_ma_obra(pl):
                 continue
@@ -1799,6 +1849,9 @@ class ReconciliacioOTService:
                         origen="MAQUINARIA",
                     )
             elif tipus_pl == "EINA":
+                if pl.get("eina_id"):
+                    eines_pressupost_facturades_ids.add(str(pl["eina_id"]).strip())
+                eines_pressupost_facturades_noms.add(concepte_pl.lower())
                 if qt_pl > 0 and pvp_net_pl > 0:
                     _afegir_linia(
                         concepte=f"{concepte_pl} (OT {ot.codi})",
@@ -1816,6 +1869,38 @@ class ReconciliacioOTService:
                         tipus_iva=iva_pl,
                         origen="PARTIDA_PRESSUPOST",
                     )
+
+        # SECCIÓ C2: Eines amb cost assignat a `eines_resum` del pressupost vinculat no duplicades a `pres_linies`
+        if isinstance(pres_detalls, dict):
+            for e_item in pres_detalls.get("eines_resum") or []:
+                if not isinstance(e_item, dict):
+                    continue
+                e_cost = _q2(e_item.get("cost_eur") or 0)
+                if e_cost <= Decimal("0.00"):
+                    continue
+                e_id_s = str(e_item.get("id") or "").strip()
+                e_nom = str(e_item.get("nom") or "").strip()
+                if not e_nom:
+                    continue
+                if e_id_s and e_id_s in eines_pressupost_facturades_ids:
+                    continue
+                if any(e_nom.lower() in n for n in eines_pressupost_facturades_noms):
+                    continue
+                e_qt = _q3(e_item.get("quantitat") or 1)
+                if e_qt <= Decimal("0.000"):
+                    continue
+                e_model = str(e_item.get("model") or "").strip()
+                e_lbl = f"{e_nom} ({e_model})" if e_model else e_nom
+                _afegir_linia(
+                    concepte=f"Eina / Equipament {e_lbl} (OT {ot.codi})",
+                    quantitat=e_qt,
+                    preu_unitari=e_cost,
+                    tipus_iva=Decimal("21.00"),
+                    origen="EINA",
+                )
+                if e_id_s:
+                    eines_pressupost_facturades_ids.add(e_id_s)
+                eines_pressupost_facturades_noms.add(e_nom.lower())
 
         # SECCIÓ D: Fallback materials OT si no hi havia línies de picking ni de pressupost amb import
         pvp_mat_ot = _q2(ot.pvp_materials_aplicat or 0)
@@ -1843,18 +1928,93 @@ class ReconciliacioOTService:
                 preu_unitari=pvp_mat_ot,
                 tipus_iva=Decimal("21.00"),
                 origen="MATERIAL_PICKING",
+                cost_unitari_historic=_q2(ot.cost_materials_pmp or 0),
             )
 
-        # SECCIÓ E: Desplaçament / Kilometratge vehicle si no venia ja d'una línia DESPLACAMENT del pressupost
+        # SECCIÓ E: Desplaçament / Vehicle (slots pressupost, km imputats/odòmetre, tarifa diària vehicle o suplement barema)
+        afegit_desplacament = te_desplacament_pressupost
+        if not afegit_desplacament and isinstance(pres_detalls, dict):
+            desp_slots = [
+                sl for sl in (pres_detalls.get("vehicles_desplacaments") or []) if isinstance(sl, dict)
+            ]
+            if not desp_slots:
+                desp_slots = [
+                    {
+                        "vehicle_nom": pres_detalls.get("vehicle_nom"),
+                        "km": pres_detalls.get("desplacament_km"),
+                        "preu_km": pres_detalls.get("desplacament_preu_km"),
+                        "import_fix": pres_detalls.get("desplacament_import_fix"),
+                        "hores": pres_detalls.get("desplacament_hores"),
+                        "preu_hora": pres_detalls.get("desplacament_preu_hora"),
+                    }
+                ]
+            for sl in desp_slots:
+                v_nom_sl = str(sl.get("vehicle_nom") or "").strip()
+                v_lbl_sl = f" ({v_nom_sl})" if v_nom_sl else (f" ({veh_obj.matricula})" if veh_obj and veh_obj.matricula else "")
+                imp_fix = _q2(sl.get("import_fix") or 0)
+                if imp_fix > Decimal("0.00"):
+                    _afegir_linia(
+                        concepte=f"Desplaçament vehicle{v_lbl_sl} — Import fix OT {ot.codi}",
+                        quantitat=Decimal("1.000"),
+                        preu_unitari=imp_fix,
+                        tipus_iva=Decimal("21.00"),
+                        origen="DESPLACAMENT",
+                    )
+                    afegit_desplacament = True
+                h_desp = _q3(sl.get("hores") or 0)
+                ph_desp = _q2(sl.get("preu_hora") or 0)
+                if h_desp > Decimal("0.000") and ph_desp > Decimal("0.00"):
+                    _afegir_linia(
+                        concepte=f"Desplaçament vehicle{v_lbl_sl} — Temps trajecte OT {ot.codi}",
+                        quantitat=h_desp,
+                        preu_unitari=ph_desp,
+                        tipus_iva=Decimal("21.00"),
+                        origen="DESPLACAMENT",
+                    )
+                    afegit_desplacament = True
+
         if not te_desplacament_pressupost and km_imputats_val > 0 and veh_preu_km > Decimal("0.00"):
             veh_lbl = f" ({veh_obj.matricula})" if veh_obj and veh_obj.matricula else ""
+            cost_flota_unit = (
+                (Decimal(str(ot.cost_flota_real or 0)) / Decimal(km_imputats_val)).quantize(
+                    Decimal("0.0001"), rounding=ROUND_HALF_UP
+                )
+                if float(ot.cost_flota_real or 0) > 0
+                else Decimal("0.3200")
+            )
             _afegir_linia(
                 concepte=f"Desplaçament vehicle{veh_lbl} — OT {ot.codi}",
                 quantitat=_q3(km_imputats_val),
                 preu_unitari=_q2(veh_preu_km),
                 tipus_iva=Decimal("21.00"),
                 origen="DESPLACAMENT",
+                cost_unitari_historic=cost_flota_unit,
             )
+            afegit_desplacament = True
+
+        if not afegit_desplacament and veh_obj is not None:
+            tarifa_dia_veh = _q2(getattr(veh_obj, "tarifa_diaria_eur", 0) or 0)
+            if tarifa_dia_veh > Decimal("0.00"):
+                veh_desc = " ".join(p for p in [veh_obj.marca, veh_obj.model] if p).strip()
+                veh_lbl = f"{veh_desc} ({veh_obj.matricula})" if veh_desc else veh_obj.matricula
+                _afegir_linia(
+                    concepte=f"Vehicle / Equipament {veh_lbl} — Tarifa diària OT {ot.codi}",
+                    quantitat=Decimal("1.000"),
+                    preu_unitari=tarifa_dia_veh,
+                    tipus_iva=Decimal("21.00"),
+                    origen="DESPLACAMENT",
+                    cost_unitari_historic=tarifa_dia_veh,
+                )
+                afegit_desplacament = True
+            elif suplement_desplacament_barema > Decimal("0.00"):
+                _afegir_linia(
+                    concepte=f"Desplaçament vehicle ({veh_obj.matricula}) — OT {ot.codi}",
+                    quantitat=Decimal("1.000"),
+                    preu_unitari=suplement_desplacament_barema,
+                    tipus_iva=Decimal("21.00"),
+                    origen="DESPLACAMENT",
+                )
+                afegit_desplacament = True
 
         # SECCIÓ F: Descompte comercial global del pressupost (aplicat abans dels tiquets extra de camp)
         dto_global_pct = (

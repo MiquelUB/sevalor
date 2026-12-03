@@ -7,7 +7,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from fastapi import HTTPException, status
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.contractes import ContracteManteniment, RevisionsContracte
@@ -675,6 +675,181 @@ class EconomicSuiteService:
         )
         await db.commit()
         return pref
+
+    @classmethod
+    async def sincronitzar_prefactura_des_de_ots(
+        cls,
+        db: AsyncSession,
+        empresa_id: uuid.UUID,
+        usuari_id: Optional[uuid.UUID],
+        factura_id: uuid.UUID,
+        *,
+        auto_commit: bool = True,
+    ) -> Dict[str, Any]:
+        """Re-sincronitza atòmicament les línies i totals d'una pre-factura en esborrany des de les seves OTs.
+
+        Utilitza la funció SQL SECURITY DEFINER `public.sincronitzar_prefactura_ot_autoritzada` perquè
+        tots els rols operatius autoritzats (BOSS, SECRETARIA, COMPTABILITAT i ENGINYER) puguin mantenir
+        la pre-factura sincronitzada en editar una OT, preservant intacte RLS `economics_boss_only`.
+        """
+        import json as _json
+
+        from sqlalchemy.exc import DBAPIError
+
+        from app.services.reconciliacio_ot_service import ReconciliacioOTService
+
+        ots = list(
+            (
+                await db.execute(
+                    select(OrdreTreball)
+                    .where(
+                        OrdreTreball.empresa_id == empresa_id,
+                        OrdreTreball.factura_id == factura_id,
+                    )
+                    .order_by(OrdreTreball.created_at.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not ots:
+            try:
+                obra_ids = list(
+                    (
+                        await db.execute(
+                            select(FacturaLinia.obra_id)
+                            .where(
+                                FacturaLinia.empresa_id == empresa_id,
+                                FacturaLinia.factura_id == factura_id,
+                                FacturaLinia.obra_id.is_not(None),
+                            )
+                            .distinct()
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                if obra_ids:
+                    ots = list(
+                        (
+                            await db.execute(
+                                select(OrdreTreball)
+                                .where(
+                                    OrdreTreball.empresa_id == empresa_id,
+                                    OrdreTreball.id.in_(obra_ids),
+                                )
+                                .order_by(OrdreTreball.created_at.asc())
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+            except Exception:
+                ots = []
+
+        if not ots:
+            raise HTTPException(
+                status_code=400,
+                detail="Aquesta pre-factura no té cap Ordre de Treball vinculada per sincronitzar.",
+            )
+
+        linies_payload: List[Dict[str, Any]] = []
+        data_operacio: Optional[date] = None
+        codis_ots: List[str] = []
+        for ot in ots:
+            codis_ots.append(str(ot.codi))
+            if data_operacio is None:
+                data_operacio = ot.data_finalitzacio_camp or ot.data_planificacio
+            proposta = await ReconciliacioOTService.construir_proposta_prefactura_ot(
+                db=db,
+                empresa_id=empresa_id,
+                ot=ot,
+                incloure_tiquets_camp=True,
+            )
+            for lin in proposta["linies"]:
+                linies_payload.append(
+                    {
+                        "obra_id": str(ot.id),
+                        "concepte": str(lin["concepte"])[:200],
+                        "quantitat": float(lin["quantitat"]),
+                        "preu_venda_unitari": float(lin["preu_venda_unitari"]),
+                        "tipus_iva": float(lin.get("tipus_iva", 21.0)),
+                        "article_id": lin.get("article_id"),
+                        "compte_pgc": str(lin.get("compte_pgc") or "700000"),
+                        "cost_unitari_historic": float(lin.get("cost_unitari_historic") or 0.0),
+                    }
+                )
+
+        if not linies_payload:
+            raise HTTPException(
+                status_code=400,
+                detail="Les Ordres de Treball vinculades no generen cap línia facturable.",
+            )
+
+        ref_client = ", ".join(codis_ots)[:100]
+        try:
+            row = (
+                await db.execute(
+                    text(
+                        """
+                        SELECT public.sincronitzar_prefactura_ot_autoritzada(
+                            :emp_id,
+                            :usr_id,
+                            :fac_id,
+                            CAST(:linies AS jsonb),
+                            :data_op,
+                            :ref_cli
+                        ) AS res
+                        """
+                    ),
+                    {
+                        "emp_id": empresa_id,
+                        "usr_id": usuari_id,
+                        "fac_id": factura_id,
+                        "linies": _json.dumps(linies_payload, ensure_ascii=False),
+                        "data_op": data_operacio,
+                        "ref_cli": ref_client,
+                    },
+                )
+            ).first()
+        except DBAPIError as exc:
+            msg = str(exc)
+            if "PREFACTURA_NOT_FOUND" in msg:
+                raise HTTPException(status_code=404, detail="Pre-factura no trobada.") from exc
+            if "PREFACTURA_NOT_DRAFT" in msg:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Només es poden sincronitzar pre-factures en estat esborrany; les factures emeses a Veri*factu són immutables.",
+                ) from exc
+            if "PREFACTURA_EMPTY_LINES" in msg:
+                raise HTTPException(
+                    status_code=400,
+                    detail="No s'han pogut generar línies vàlides per sincronitzar la pre-factura.",
+                ) from exc
+            raise
+
+        res_dict = dict(row.res) if row and row.res else {}
+        from sqlalchemy.orm.attributes import set_committed_value
+
+        for obj in list(db.identity_map.values()):
+            if isinstance(obj, FacturaCapcalera) and obj.id == factura_id:
+                set_committed_value(obj, "base_imposable", float(res_dict.get("base_imposable") or 0.0))
+                set_committed_value(obj, "quota_iva", float(res_dict.get("quota_iva") or 0.0))
+                set_committed_value(obj, "import_suplits", float(res_dict.get("import_suplits") or 0.0))
+                set_committed_value(obj, "import_retencio", float(res_dict.get("import_retencio") or 0.0))
+                set_committed_value(
+                    obj,
+                    "import_retencio_garantia_4308",
+                    float(res_dict.get("import_retencio_garantia_4308") or 0.0),
+                )
+                set_committed_value(obj, "liquid_exigible", float(res_dict.get("liquid_exigible") or 0.0))
+                if res_dict.get("num_serie_verifactu"):
+                    set_committed_value(obj, "num_serie_verifactu", str(res_dict["num_serie_verifactu"]))
+            elif isinstance(obj, FacturaLinia) and obj.factura_id == factura_id:
+                db.expunge(obj)
+        if auto_commit:
+            await db.commit()
+        return res_dict
 
     @classmethod
     async def descartar_prefactura_esborrany(

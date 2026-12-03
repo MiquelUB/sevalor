@@ -839,3 +839,272 @@ async def test_04_barema_zero_no_trepitja_tarifa_45_i_pressupost_ma_obra_sense_f
         assert mo_lines[0]["preu_venda_unitari"] == pytest.approx(45.0, abs=0.01)
         assert prop_nf["base_imposable"] == pytest.approx(210.00, abs=0.02)
         assert prop_nf["liquid_exigible"] == pytest.approx(254.10, abs=0.02)
+
+
+@pytest.mark.asyncio
+async def test_05_actualitzacio_ot_prefacturada_sincronitza_materials_eines_vehicles_costos_i_resync(
+    setup_pref_complet: Dict[str, Any],
+    admin_session,
+):
+    """Regressió integral: eines_resum, tarifa diària vehicle, marge material i auto-sync OT -> Pre-factura esborrany.
+
+    Verifica que:
+    1. Les eines de `eines_resum` (amb cost_eur > 0), la `tarifa_diaria_eur` del vehicle i els materials
+       sense preu_venda (calculats via preu_cost + marge_guanys) s'importen a la pre-factura.
+    2. En modificar una OT ja PREFACTURADA (materials amb pick_in previ, nou material, km/vehicle, hores i tarifa)
+       — fins i tot des del rol ENGINYER (RLS `economics_boss_only`) — la pre-factura esborrany s'actualitza
+       automàticament amb tots els nous imports, compte PGC i `cost_unitari_historic`.
+    3. L'endpoint `POST /gestio/comptabilitat/prefactures/{id}/sincronitzar-ot` funciona per a esborranys,
+       respecta RLS multi-tenant i bloqueja (400) factures ja emeses a Veri*factu.
+    """
+    from app.models.models import (
+        Article,
+        EstocMagatzem,
+        FullaPicking,
+        LiniaPicking,
+        OrdreTreball,
+        Pressupost,
+        Vehicle,
+    )
+    from app.services.pressupost_service import desar_detalls_pressupost_disc
+
+    ta = setup_pref_complet["a"]
+    tb = setup_pref_complet["b"]
+    emp_id = ta["emp_id"]
+
+    # Vehicle amb tarifa diària de 60 €/dia (sense km inicialment)
+    veh_dia = Vehicle(
+        id=uuid.uuid4(),
+        empresa_id=emp_id,
+        matricula=f"99{emp_id.hex[:2].upper()}DIA",
+        marca="Iveco",
+        model="Daily Elevador",
+        estat="OPERATIU",
+        regim_adquisicio="LLOGUER",
+        tarifa_diaria_eur=60.00,
+        preu_km_exces_eur=0.0,
+        carnet_necessari="B",
+    )
+    # Material 1: sense preu_venda (0.0), però amb preu_cost=20 € i marge_guanys=25% -> PVP = 25.00 €
+    art_cost_marge = Article(
+        id=uuid.uuid4(),
+        empresa_id=emp_id,
+        referencia_inventari=f"MAT-CM-{emp_id.hex[:4].upper()}",
+        nom="Cable Blindat Marge",
+        preu_cost=20.00,
+        pmp_actual=20.00,
+        marge_guanys=25.00,
+        preu_venda=0.00,
+        unitat_mesura="UNITAT",
+    )
+    # Material 2: per afegir després quan l'OT ja estigui prefacturada (PVP = 50.00 €, cost = 30.00 €)
+    art_extra = Article(
+        id=uuid.uuid4(),
+        empresa_id=emp_id,
+        referencia_inventari=f"MAT-EX-{emp_id.hex[:4].upper()}",
+        nom="Interruptor Diferencial Extra",
+        preu_cost=30.00,
+        pmp_actual=30.00,
+        preu_venda=50.00,
+        unitat_mesura="UNITAT",
+    )
+    admin_session.add_all([veh_dia, art_cost_marge, art_extra])
+    await admin_session.flush()
+
+    admin_session.add_all(
+        [
+            EstocMagatzem(
+                id=uuid.uuid4(),
+                empresa_id=emp_id,
+                magatzem_id=ta["mag_id"],
+                article_id=art_cost_marge.id,
+                quantitat_fisica=20.0,
+                quantitat_virtual_reservada=1.0,
+            ),
+            EstocMagatzem(
+                id=uuid.uuid4(),
+                empresa_id=emp_id,
+                magatzem_id=ta["mag_id"],
+                article_id=art_extra.id,
+                quantitat_fisica=20.0,
+                quantitat_virtual_reservada=0.0,
+            ),
+        ]
+    )
+
+    ot = OrdreTreball(
+        id=uuid.uuid4(),
+        empresa_id=emp_id,
+        client_id=ta["cli_id"],
+        cap_de_colla_id=ta["op_id"],
+        vehicle_id=veh_dia.id,
+        codi=f"OT-SYNC-{emp_id.hex[:4].upper()}",
+        titol="Manteniment integral amb eines i vehicle",
+        adreca="Polígon Industrial Nord 14",
+        estat="COMPLERT",
+        data_planificacio=date.today(),
+        data_finalitzacio_camp=date.today(),
+        hores_imputades_facturables=2.0,
+        preu_venda_hora_aplicat=50.00,
+        km_imputats=0,
+    )
+    admin_session.add(ot)
+    await admin_session.flush()
+
+    fp = FullaPicking(
+        id=uuid.uuid4(),
+        empresa_id=emp_id,
+        ordre_treball_id=ot.id,
+        vehicle_id=veh_dia.id,
+        estat_picking="COMPLERT",
+    )
+    admin_session.add(fp)
+    await admin_session.flush()
+
+    lp1 = LiniaPicking(
+        id=uuid.uuid4(),
+        empresa_id=emp_id,
+        picking_id=fp.id,
+        article_id=art_cost_marge.id,
+        magatzem_id=ta["mag_id"],
+        quantitat_prevista=1.0,
+        quantitat_carregada_pick_in=1.0,
+        quantitat_retornada_pick_out=0.0,
+        quantitat_mermada=0.0,
+    )
+    admin_session.add(lp1)
+
+    pres = Pressupost(
+        id=uuid.uuid4(),
+        empresa_id=emp_id,
+        client_id=ta["cli_id"],
+        numero=f"PRE-EINA-{emp_id.hex[:4].upper()}",
+        estat="APROVAT",
+        total=255.00,
+    )
+    admin_session.add(pres)
+    await admin_session.commit()
+
+    await desar_detalls_pressupost_disc(
+        admin_session,
+        emp_id,
+        pres,
+        {
+            "ordre_treball_id": str(ot.id),
+            "base_imposable": 255.00,
+            "quota_iva": 53.55,
+            "eines_resum": [
+                {
+                    "id": str(uuid.uuid4()),
+                    "nom": "Martell Perforador Hilti",
+                    "model": "TE-70",
+                    "quantitat": 2.0,
+                    "unitat": "dia",
+                    "cost_eur": 35.00,
+                }
+            ],
+            "linies": [],
+        },
+    )
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test/api/v1") as ac:
+        # 1. Validar OT i passar a pre-facturació
+        r_val = await ac.put(
+            f"/gestio/feines/{ot.id}/validar-conciliacio",
+            json={"checklist_conciliacio": {"hores_revisades": True}},
+            headers=ta["headers_boss"],
+        )
+        assert r_val.status_code == 200, r_val.text
+
+        r_pref = await ac.post(
+            f"/gestio/feines/{ot.id}/passar-a-prefacturacio",
+            json={"incloure_tiquets_camp": True},
+            headers=ta["headers_boss"],
+        )
+        assert r_pref.status_code == 201, r_pref.text
+        pref_init = r_pref.json()
+        pref_id = pref_init["id"]
+        # Base inicial: Mà d'obra (2h * 50 = 100) + Material (1 * 25 = 25) + Eina (2 * 35 = 70) + Vehicle tarifa diària (60) = 255.00 €
+        assert float(pref_init["base_imposable"]) == pytest.approx(255.00, abs=0.02)
+        assert float(pref_init["liquid_exigible"]) == pytest.approx(308.55, abs=0.02)
+        assert any("Martell Perforador" in lin["concepte"] for lin in pref_init["linies"])
+        assert any("Tarifa diària" in lin["concepte"] for lin in pref_init["linies"])
+
+        # 2. Ara editem l'OT ja PREFACTURADA des del rol ENGINYER (provant RLS + auto-sync!):
+        #    - Augmentem quantitat de Material 1 d'1 -> 3 (tot i tenir pick_in=1!)
+        #    - Afegim Material 2 (2 uts * 50 € = 100 €)
+        #    - Canviem hores a 3.0h, tarifa a 65 €/h (195 €) i km_imputats a 80 km (80 * 0.45 = 36 €)
+        r_get_ot = await ac.get(f"/gestio/feines/{ot.id}", headers=ta["headers_eng"])
+        assert r_get_ot.status_code == 200, r_get_ot.text
+        versio_actual = r_get_ot.json()["versio"]
+
+        r_upd = await ac.put(
+            f"/gestio/feines/{ot.id}",
+            json={
+                "versio": versio_actual,
+                "hores_previstes": 3.0,
+                "preu_venda_hora_aplicat": 65.00,
+                "km_imputats": 80,
+                "linies_picking": [
+                    {
+                        "article_id": str(art_cost_marge.id),
+                        "quantitat_prevista": 3.0,
+                        "magatzem_id": str(ta["mag_id"]),
+                    },
+                    {
+                        "article_id": str(art_extra.id),
+                        "quantitat_prevista": 2.0,
+                        "magatzem_id": str(ta["mag_id"]),
+                    },
+                ],
+            },
+            headers=ta["headers_eng"],
+        )
+        assert r_upd.status_code == 200, r_upd.text
+
+        # 3. Comprovem que la pre-factura esborrany s'ha actualitzat AUTOMÀTICAMENT!
+        #    Nova base esperada:
+        #    - Mà d'obra: 3h * 65 = 195.00 € (PGC 705000)
+        #    - Material 1: 3 * 25 = 75.00 € (PGC 700000)
+        #    - Material 2: 2 * 50 = 100.00 € (PGC 700000)
+        #    - Eina pressupost: 2 * 35 = 70.00 € (PGC 705000)
+        #    - Desplaçament vehicle: 80 km * 0.45 = 36.00 € (PGC 705000)
+        #    Total base = 476.00 € -> IVA 21% = 99.96 € -> Líquid = 575.96 €
+        r_facs = await ac.get("/gestio/comptabilitat/factures", headers=ta["headers_boss"])
+        assert r_facs.status_code == 200, r_facs.text
+        fac_sync = next((f for f in r_facs.json() if f["id"] == pref_id), None)
+        assert fac_sync is not None
+        assert float(fac_sync["base_imposable"]) == pytest.approx(476.00, abs=0.02)
+        assert float(fac_sync["quota_iva"]) == pytest.approx(99.96, abs=0.02)
+        assert float(fac_sync["liquid_exigible"]) == pytest.approx(575.96, abs=0.02)
+        assert any("Interruptor Diferencial Extra" in lin["concepte"] for lin in fac_sync["linies"])
+        assert any("Martell Perforador" in lin["concepte"] for lin in fac_sync["linies"])
+
+        # 4. Re-sincronització manual via endpoint dedicat + RLS Tenant B
+        r_resync = await ac.post(
+            f"/gestio/comptabilitat/prefactures/{pref_id}/sincronitzar-ot",
+            headers=ta["headers_boss"],
+        )
+        assert r_resync.status_code == 200, r_resync.text
+        assert float(r_resync.json()["base_imposable"]) == pytest.approx(476.00, abs=0.02)
+
+        r_resync_b = await ac.post(
+            f"/gestio/comptabilitat/prefactures/{pref_id}/sincronitzar-ot",
+            headers=tb["headers_boss"],
+        )
+        assert r_resync_b.status_code in (400, 404)
+
+        # 5. Un cop emesa a Veri*factu, la pre-factura és immutable -> sincronitzar-ot retorna 400
+        r_em = await ac.post(
+            f"/gestio/comptabilitat/prefactures/{pref_id}/emetre",
+            json={"serie": "F", "confirmacio_humana_hitl": True},
+            headers=ta["headers_boss"],
+        )
+        assert r_em.status_code == 200, r_em.text
+
+        r_resync_emesa = await ac.post(
+            f"/gestio/comptabilitat/prefactures/{pref_id}/sincronitzar-ot",
+            headers=ta["headers_boss"],
+        )
+        assert r_resync_emesa.status_code == 400
+

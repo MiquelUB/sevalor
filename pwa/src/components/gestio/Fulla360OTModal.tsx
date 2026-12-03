@@ -1660,7 +1660,16 @@ export function Fulla360OTModal({
         setFormData((prev) => ({ ...prev, versio: updated.versio || prev.versio + 1 }));
         setLoadedFeina(updated);
         await carregarConciliacio(resolvedFeinaId);
-        setModalFeedback({ type: "ok", text: `Ordre ${updated.codi} actualitzada correctament.` });
+        const teEsborranyPref = conc?.factura?.estat_document === "ESBORRANY_PREFACTURA";
+        setModalFeedback({
+          type: "ok",
+          text: teEsborranyPref
+            ? `Ordre ${updated.codi} i pre-factura en esborrany sincronitzades correctament.`
+            : `Ordre ${updated.codi} actualitzada correctament.`,
+        });
+        if (teEsborranyPref) {
+          onPrefacturaCreated?.();
+        }
         onSuccess?.({ id: updated.id, codi: updated.codi });
         if (mode === "EDIT") {
           onClose();

@@ -291,10 +291,9 @@ async def _calcular_cost_flota_km(
     vehicle_id: Optional[uuid.UUID],
     km_imputats: int,
 ) -> float:
-    """Calcula el cost de flota real per km a partir del vehicle assignat o tarifa estàndard 0,32 €/km."""
-    if km_imputats <= 0:
-        return 0.0
+    """Calcula el cost de flota real per km o tarifa diària a partir del vehicle assignat."""
     cost_km = Decimal("0.32")
+    veh: Optional[Vehicle] = None
     if vehicle_id is not None:
         veh = (
             await db.execute(
@@ -302,11 +301,17 @@ async def _calcular_cost_flota_km(
             )
         ).scalars().first()
         if veh is not None:
-            c_km_raw = getattr(veh, "cost_per_km_eur", None)
+            c_km_raw = getattr(veh, "cost_per_km_eur", None) or getattr(veh, "preu_km_exces_eur", None)
             if c_km_raw is not None:
                 c_v = Decimal(str(c_km_raw))
                 if c_v > Decimal("0"):
                     cost_km = c_v
+    if km_imputats <= 0:
+        if veh is not None:
+            t_dia = Decimal(str(getattr(veh, "tarifa_diaria_eur", 0) or 0))
+            if t_dia > Decimal("0"):
+                return float(t_dia.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+        return 0.0
     return float((Decimal(km_imputats) * cost_km).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
@@ -1345,6 +1350,23 @@ async def modificar_feina(
             )
             ordre.hora_inici_prevista = hi_res
             ordre.hora_fi_prevista = hf_res
+        if h_prev_in > 0 and str(ordre.estat or "").upper() in ESTATS_OT_CONCLOSES:
+            ordre.hores_imputades_facturables = round(h_prev_in, 2)
+            trams_ot_cur = list(
+                (
+                    await db.execute(
+                        select(OrdreTreballTramTemps).where(
+                            OrdreTreballTramTemps.empresa_id == emp_uuid,
+                            OrdreTreballTramTemps.ordre_treball_id == ordre.id,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            ordre.cost_ma_obra_real = await calcular_cost_ma_obra_real(
+                db, emp_uuid, ordre, trams_ot_cur, round(h_prev_in, 2)
+            )
     if "preu_venda_hora_aplicat" in update_data and update_data["preu_venda_hora_aplicat"] is not None:
         ordre.preu_venda_hora_aplicat = float(update_data["preu_venda_hora_aplicat"])
     if "km_imputats" in update_data and update_data["km_imputats"] is not None:
@@ -1548,6 +1570,12 @@ async def modificar_feina(
                             0.0, float(estoc.quantitat_virtual_reservada) + diff
                         )
                     line.quantitat_prevista = q_prevista
+                    if (
+                        str(ordre.estat or "").upper() in ESTATS_OT_CONCLOSES
+                        and float(line.quantitat_carregada_pick_in or 0.0) > 0.0
+                    ):
+                        line.quantitat_carregada_pick_in = max(0.0, q_prevista)
+                        line.quantitat_retornada_pick_out = 0.0
                     if lp_mag is not None:
                         line.magatzem_id = lp_mag
             else:
@@ -1650,6 +1678,50 @@ async def modificar_feina(
                         v_nou.estat = "OPERATIU"
 
     ordre.versio = (ordre.versio or 1) + 1
+
+    # Auto-sincronització de Pre-factura en esborrany (ESBORRANY_PREFACTURA) quan s'edita una OT vinculada
+    camps_prefactura_sensibles = {
+        "titol",
+        "linies_picking",
+        "eina_ids",
+        "vehicle_id",
+        "km_imputats",
+        "preu_venda_hora_aplicat",
+        "hores_previstes",
+        "hora_inici_prevista",
+        "hora_fi_prevista",
+        "cap_de_colla_id",
+        "operaris_ids",
+        "import_pressupostat",
+        "import_pressupostat_net",
+    }
+    prefactura_sincronitzada: Optional[Dict[str, Any]] = None
+    if ordre.factura_id is not None and (camps_prefactura_sensibles & set(update_data.keys())):
+        await db.flush()
+        fact_resum = await _carregar_resum_factures_ots(db, emp_uuid, [ordre.id])
+        fact_info_ot = fact_resum.get(ordre.id)
+        if fact_info_ot and str(fact_info_ot[2] or "").upper() == "ESBORRANY_PREFACTURA":
+            from app.services.economic_suite_service import EconomicSuiteService
+
+            usuari_sub_upd = (claims or {}).get("sub")
+            usuari_uuid_upd = uuid.UUID(str(usuari_sub_upd)) if usuari_sub_upd else None
+            try:
+                prefactura_sincronitzada = (
+                    await EconomicSuiteService.sincronitzar_prefactura_des_de_ots(
+                        db=db,
+                        empresa_id=emp_uuid,
+                        usuari_id=usuari_uuid_upd,
+                        factura_id=ordre.factura_id,
+                        auto_commit=False,
+                    )
+                )
+            except HTTPException:
+                logger.warning(
+                    "No s'ha pogut auto-sincronitzar la pre-factura esborrany %s des de l'OT %s",
+                    ordre.factura_id,
+                    ordre.id,
+                )
+
     await db.commit()
 
     await set_tenant_context(
@@ -1660,6 +1732,33 @@ async def modificar_feina(
     )
     f_resp = await build_feina_response(ordre, db, emp_uuid)
     await _sincronitzar_feina_disc(db, emp_uuid, f_resp, ordre.estat)
+    if prefactura_sincronitzada and prefactura_sincronitzada.get("id"):
+        try:
+            await SovereignStorageGateway.desar_entitat_json(
+                db=db,
+                empresa_id=emp_uuid,
+                categoria="factures_pdf",
+                item_id=str(prefactura_sincronitzada["id"]),
+                dades={
+                    "id": str(prefactura_sincronitzada["id"]),
+                    "serie": prefactura_sincronitzada.get("serie", "PRE"),
+                    "numero_factura": prefactura_sincronitzada.get("numero_factura"),
+                    "num_serie_verifactu": prefactura_sincronitzada.get("num_serie_verifactu"),
+                    "client_id": str(ordre.client_id) if ordre.client_id else None,
+                    "ordre_treball_id": str(ordre.id),
+                    "estat_document": "ESBORRANY_PREFACTURA",
+                    "base_imposable": float(prefactura_sincronitzada.get("base_imposable", 0.0)),
+                    "quota_iva": float(prefactura_sincronitzada.get("quota_iva", 0.0)),
+                    "liquid_exigible": float(prefactura_sincronitzada.get("liquid_exigible", 0.0)),
+                    "linies": prefactura_sincronitzada.get("linies", []),
+                },
+            )
+        except Exception as exc_sync_pref:
+            logger.warning(
+                "No s'ha pogut sincronitzar la pre-factura actualitzada %s al disc sobirà: %s",
+                prefactura_sincronitzada.get("id"),
+                exc_sync_pref,
+            )
     return _aplicar_veto_rol_feina(f_resp, claims)
 
 
@@ -2456,6 +2555,12 @@ async def passar_ot_a_prefacturacio(
             status_code=500, detail="No s'ha pogut generar la pre-factura des de la Fulla 360°."
         )
 
+    from sqlalchemy.orm.attributes import set_committed_value
+
+    ordre_client_id_snapshot = ordre.client_id
+    ordre_id_snapshot = ordre.id
+    set_committed_value(ordre, "factura_id", uuid.UUID(str(pref_json["id"])))
+    set_committed_value(ordre, "estat", "PREFACTURADA")
     await db.commit()
 
     # Sincronitzar la pre-factura generada al disc sobirà (coherent amb /wip-control/{id}/prefacturar)
@@ -2464,7 +2569,7 @@ async def passar_ot_a_prefacturacio(
         cli_nom = (
             await db.execute(
                 select(Client.rao_social).where(
-                    Client.id == ordre.client_id,
+                    Client.id == ordre_client_id_snapshot,
                     Client.empresa_id == emp_uuid,
                 )
             )
@@ -2481,9 +2586,9 @@ async def passar_ot_a_prefacturacio(
                 "serie": pref_json.get("serie", "PRE"),
                 "numero_factura": pref_json.get("numero_factura"),
                 "num_serie_verifactu": pref_json.get("num_serie_verifactu"),
-                "client_id": str(ordre.client_id),
+                "client_id": str(ordre_client_id_snapshot),
                 "client_nom": cli_nom,
-                "ordre_treball_id": str(ordre.id),
+                "ordre_treball_id": str(ordre_id_snapshot),
                 "data_emissio": pref_json.get("data_emissio"),
                 "data_venciment": pref_json.get("data_venciment"),
                 "base_imposable": float(pref_json.get("base_imposable") or 0.0),

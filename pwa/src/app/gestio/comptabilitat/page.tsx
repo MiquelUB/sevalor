@@ -380,6 +380,7 @@ function ComptabilitatContent() {
   const [modalDeclaracioSif, setModalDeclaracioSif] = useState(false);
   const [declaracioSif, setDeclaracioSif] = useState<Record<string, any> | null>(null);
   const [convertintWipId, setConvertintWipId] = useState<string | null>(null);
+  const [syncingPrefId, setSyncingPrefId] = useState<string | null>(null);
 
   // Editor de Pre-factures (ESBORRANY_PREFACTURA)
   const [editingPrefactura, setEditingPrefactura] = useState<Factura | null>(null);
@@ -845,6 +846,33 @@ function ComptabilitatContent() {
       setError(err instanceof Error ? err.message : "Error en desar la pre-factura");
     } finally {
       setSavingPrefactura(false);
+    }
+  };
+
+  const handleSincronitzarPrefacturaOT = async (facturaId: string) => {
+    setSyncingPrefId(facturaId);
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      const updated = await apiFetch<Factura>(
+        `/gestio/comptabilitat/prefactures/${facturaId}/sincronitzar-ot`,
+        { method: "POST" }
+      );
+      setFactures((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      if (editingPrefactura?.id === updated.id) {
+        obrirEditorPrefactura(updated);
+      }
+      setSuccessMsg(
+        "Pre-factura sincronitzada amb els valors actuals de l'Ordre de Treball (materials, eines, vehicles, hores i costos)."
+      );
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Error en sincronitzar la pre-factura des de l'Ordre de Treball."
+      );
+    } finally {
+      setSyncingPrefId(null);
     }
   };
 
@@ -1923,10 +1951,24 @@ function ComptabilitatContent() {
                           {Number(f.liquid_exigible).toFixed(2)} €
                         </td>
                         <td className="px-4 py-3 text-right whitespace-nowrap space-x-1.5">
+                          {f.ordres_treball_codis && f.ordres_treball_codis.length > 0 && (
+                            <button
+                              type="button"
+                              disabled={syncingPrefId === f.id}
+                              onClick={() => handleSincronitzarPrefacturaOT(f.id)}
+                              title="Recarregar línies i imports des de l'OT vinculada"
+                              className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-50 cursor-pointer"
+                            >
+                              <RefreshCw
+                                className={`h-3.5 w-3.5 ${syncingPrefId === f.id ? "animate-spin" : ""}`}
+                              />{" "}
+                              Sync OT
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => obrirEditorPrefactura(f)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-primary/30 bg-primary/10 px-2.5 py-1.5 text-[11px] font-semibold text-primary hover:bg-primary/20"
+                            className="inline-flex items-center gap-1 rounded-lg border border-primary/30 bg-primary/10 px-2.5 py-1.5 text-[11px] font-semibold text-primary hover:bg-primary/20 cursor-pointer"
                           >
                             <Edit3 className="h-3.5 w-3.5" /> Editar
                           </button>
@@ -2445,7 +2487,7 @@ function ComptabilitatContent() {
       {/* MODAL EMISSIÓ FACTURA VERI*FACTU */}
       {modalFactura && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
-          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
+          <div className="w-full max-w-md rounded-2xl bg-white text-slate-900 p-6 shadow-xl">
             <div className="mb-4 flex items-center justify-between">
               <h3 className="text-base font-bold text-slate-900">
                 Nova Factura Veri*factu (Sèrie F)
@@ -2547,8 +2589,8 @@ function ComptabilitatContent() {
       {/* MODAL EDITOR / CREADOR DE PRE-FACTURA (EDITAR ABANS D'EMETRE A VERI*FACTU) */}
       {(editingPrefactura || creatingPrefactura) && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 overflow-y-auto">
-          <div className="w-full max-w-5xl rounded-2xl bg-white p-6 shadow-2xl space-y-5 my-8">
-            <div className="flex items-start justify-between border-b border-slate-100 pb-3">
+          <div className="w-full max-w-5xl rounded-2xl bg-white text-slate-900 p-6 shadow-2xl space-y-5 my-8">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
               <div>
                 <span className="inline-block rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-bold text-amber-800">
                   ESBORRANY EDITABLE · HITL
@@ -2567,13 +2609,35 @@ function ComptabilitatContent() {
                     </p>
                   )}
               </div>
-              <button
-                type="button"
-                onClick={tancarModalPrefactura}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600 cursor-pointer"
-              >
-                <X className="h-5 w-5" />
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {!creatingPrefactura &&
+                  editingPrefactura &&
+                  editingPrefactura.ordres_treball_codis &&
+                  editingPrefactura.ordres_treball_codis.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={syncingPrefId === editingPrefactura.id}
+                      onClick={() => handleSincronitzarPrefacturaOT(editingPrefactura.id)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50 cursor-pointer"
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${
+                          syncingPrefId === editingPrefactura.id ? "animate-spin" : ""
+                        }`}
+                      />
+                      {syncingPrefId === editingPrefactura.id
+                        ? "Sincronitzant..."
+                        : "Actualitzar des de l'OT"}
+                    </button>
+                  )}
+                <button
+                  type="button"
+                  onClick={tancarModalPrefactura}
+                  className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600 cursor-pointer"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
             </div>
 
             {error && (
@@ -2591,7 +2655,7 @@ function ComptabilitatContent() {
                     required
                     value={prefClientId}
                     onChange={(e) => setPrefClientId(e.target.value)}
-                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2"
+                    className="w-full rounded-lg border border-slate-200 bg-white text-slate-900 px-2.5 py-2"
                   >
                     <option value="">Selecciona client...</option>
                     {clientsList.map((c) => (
@@ -2608,7 +2672,7 @@ function ComptabilitatContent() {
                   type="date"
                   value={prefDataEmissio}
                   onChange={(e) => setPrefDataEmissio(e.target.value)}
-                  className="w-full rounded-lg border border-slate-200 px-2.5 py-2"
+                  className="w-full rounded-lg border border-slate-200 bg-white text-slate-900 px-2.5 py-2"
                 />
               </div>
               <div>
@@ -2617,7 +2681,7 @@ function ComptabilitatContent() {
                   type="date"
                   value={prefDataVenciment}
                   onChange={(e) => setPrefDataVenciment(e.target.value)}
-                  className="w-full rounded-lg border border-slate-200 px-2.5 py-2"
+                  className="w-full rounded-lg border border-slate-200 bg-white text-slate-900 px-2.5 py-2"
                 />
               </div>
               <div>
@@ -2625,7 +2689,7 @@ function ComptabilitatContent() {
                 <select
                   value={prefMetodePagament}
                   onChange={(e) => setPrefMetodePagament(e.target.value)}
-                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2"
+                  className="w-full rounded-lg border border-slate-200 bg-white text-slate-900 px-2.5 py-2"
                 >
                   <option value="TRANSFERENCIA">Transferència</option>
                   <option value="REBUT_DOMICILIAT">Rebut Domiciliat SEPA</option>
@@ -2643,7 +2707,7 @@ function ComptabilitatContent() {
                   max="30"
                   value={prefRetIrpfPct}
                   onChange={(e) => setPrefRetIrpfPct(e.target.value)}
-                  className="w-full rounded-lg border border-slate-200 px-2.5 py-2 tabular-nums"
+                  className="w-full rounded-lg border border-slate-200 bg-white text-slate-900 px-2.5 py-2 tabular-nums"
                 />
               </div>
               {!creatingPrefactura && (
@@ -2658,7 +2722,7 @@ function ComptabilitatContent() {
                     max="20"
                     value={prefRetGarantiaPct}
                     onChange={(e) => setPrefRetGarantiaPct(e.target.value)}
-                    className="w-full rounded-lg border border-slate-200 px-2.5 py-2 tabular-nums"
+                    className="w-full rounded-lg border border-slate-200 bg-white text-slate-900 px-2.5 py-2 tabular-nums"
                   />
                 </div>
               )}
@@ -2771,7 +2835,7 @@ function ComptabilitatContent() {
                         setMaterialPrefDropdownOpen(true);
                       }}
                       placeholder="Cercar material del magatzem per referència o nom per afegir-lo a la factura..."
-                      className="w-full pl-8 pr-3 py-2 rounded-lg border border-slate-200 bg-white"
+                      className="w-full pl-8 pr-3 py-2 rounded-lg border border-slate-200 bg-white text-slate-900 placeholder:text-slate-400"
                     />
                     {materialPrefDropdownOpen && articlesPrefFiltrats.length > 0 && (
                       <div className="absolute left-0 right-0 top-full mt-1 z-30 max-h-52 overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-xl divide-y divide-slate-100">
@@ -2810,7 +2874,7 @@ function ComptabilitatContent() {
                       min="0.01"
                       value={materialPrefQt}
                       onChange={(e) => setMaterialPrefQt(e.target.value)}
-                      className="w-20 rounded-lg border border-slate-200 bg-white px-2.5 py-2 tabular-nums"
+                      className="w-20 rounded-lg border border-slate-200 bg-white text-slate-900 px-2.5 py-2 tabular-nums"
                     />
                   </div>
                 </div>
@@ -2868,7 +2932,7 @@ function ComptabilitatContent() {
                                   )
                                 );
                               }}
-                              className="w-full rounded border border-slate-200 bg-white px-1.5 py-1 text-[11px]"
+                              className="w-full rounded border border-slate-200 bg-white text-slate-900 px-1.5 py-1 text-[11px]"
                             >
                               <option value="700000">Material (700)</option>
                               <option value="705000">Servei / M.O. (705)</option>
@@ -2888,7 +2952,7 @@ function ComptabilitatContent() {
                                   )
                                 }
                                 placeholder="Descripció del treball, concepte o material"
-                                className="w-full rounded border border-slate-200 px-2 py-1"
+                                className="w-full rounded border border-slate-200 bg-white text-slate-900 placeholder:text-slate-400 px-2 py-1"
                               />
                               {lin.article_id && (
                                 <span className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-[9px] font-bold text-primary">
@@ -2912,7 +2976,7 @@ function ComptabilitatContent() {
                                   )
                                 )
                               }
-                              className="w-full rounded border border-slate-200 px-2 py-1 tabular-nums"
+                              className="w-full rounded border border-slate-200 bg-white text-slate-900 px-2 py-1 tabular-nums"
                             />
                           </td>
                           <td className="px-2 py-2">
@@ -2929,7 +2993,7 @@ function ComptabilitatContent() {
                                   )
                                 )
                               }
-                              className="w-full rounded border border-slate-200 px-2 py-1 tabular-nums"
+                              className="w-full rounded border border-slate-200 bg-white text-slate-900 px-2 py-1 tabular-nums"
                             />
                           </td>
                           <td className="px-2 py-2">
@@ -2948,7 +3012,7 @@ function ComptabilitatContent() {
                                   )
                                 )
                               }
-                              className="w-full rounded border border-slate-200 px-2 py-1 tabular-nums"
+                              className="w-full rounded border border-slate-200 bg-white text-slate-900 px-2 py-1 tabular-nums"
                             />
                           </td>
                           <td className="px-2 py-2">
@@ -2964,7 +3028,7 @@ function ComptabilitatContent() {
                                   )
                                 )
                               }
-                              className="w-full rounded border border-slate-200 bg-white px-1.5 py-1 tabular-nums disabled:opacity-50"
+                              className="w-full rounded border border-slate-200 bg-white text-slate-900 px-1.5 py-1 tabular-nums disabled:opacity-50"
                             >
                               <option value={21}>21%</option>
                               <option value={10}>10%</option>
@@ -2972,7 +3036,7 @@ function ComptabilitatContent() {
                               <option value={0}>0%</option>
                             </select>
                           </td>
-                          <td className="px-2 py-2 text-right font-semibold tabular-nums">
+                          <td className="px-2 py-2 text-right font-semibold tabular-nums text-slate-900">
                             {sub.toFixed(2)} €
                           </td>
                           <td className="px-2 py-2 text-center">
@@ -3077,7 +3141,7 @@ function ComptabilitatContent() {
       {/* MODAL RECTIFICATIVA SÈRIE R (Spec 007 RF-14 i Ordre HAC/1177/2024) */}
       {facturaRectificar && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
-          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
+          <div className="w-full max-w-md rounded-2xl bg-white text-slate-900 p-6 shadow-xl">
             <div className="mb-4 flex items-center justify-between">
               <h3 className="text-base font-bold text-slate-900">
                 Emetre Rectificativa Sèrie R ({facturaRectificar.num_serie_verifactu || `${facturaRectificar.serie}-${facturaRectificar.numero_factura}`})
@@ -3157,7 +3221,7 @@ function ComptabilitatContent() {
       {/* MODAL ANUL·LACIÓ DE FACTURA (RegistroAnulacion Art. 13.2 Ordre HAC/1177/2024) */}
       {facturaAnular && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
-          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
+          <div className="w-full max-w-md rounded-2xl bg-white text-slate-900 p-6 shadow-xl">
             <div className="mb-4 flex items-center justify-between">
               <h3 className="text-base font-bold text-rose-800">
                 Anul·lar Factura a Veri*factu ({facturaAnular.num_serie_verifactu || `${facturaAnular.serie}-${facturaAnular.numero_factura}`})
@@ -3206,7 +3270,7 @@ function ComptabilitatContent() {
       {/* MODAL REGISTRAR COBRAMENT MANUAL */}
       {facturaCobrament && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
-          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
+          <div className="w-full max-w-md rounded-2xl bg-white text-slate-900 p-6 shadow-xl">
             <div className="flex items-center justify-between mb-4">
               <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
                 <Banknote className="h-5 w-5 text-emerald-600" />
@@ -3307,7 +3371,7 @@ function ComptabilitatContent() {
       {/* MODAL ALTA / EDICIÓ DESPESA FIXA D'ESTRUCTURA */}
       {modalDespesaFixa && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
-          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
+          <div className="w-full max-w-md rounded-2xl bg-white text-slate-900 p-6 shadow-xl">
             <div className="flex items-center justify-between mb-4">
               <h3 className="text-base font-bold text-slate-900">
                 {editingDespesaFixa ? "Editar Despesa Fixa" : "Nova Despesa Fixa d'Estructura"}
@@ -3420,7 +3484,7 @@ function ComptabilitatContent() {
       {/* MODAL DECLARACIÓ RESPONSABLE DEL SIF (Art. 15 Ordre HAC/1177/2024) */}
       {modalDeclaracioSif && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
-          <div className="w-full max-w-lg rounded-2xl bg-white p-6 shadow-xl space-y-4 text-xs">
+          <div className="w-full max-w-lg rounded-2xl bg-white text-slate-900 p-6 shadow-xl space-y-4 text-xs">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
                 <ShieldCheck className="h-5 w-5 text-primary" />
