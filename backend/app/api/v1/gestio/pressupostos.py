@@ -2325,10 +2325,17 @@ async def convertir_pressupost_a_ordre_treball(
         await db.rollback()
         raise
 
-    # Sincronitzar OT i picking al disc sobirà (coherent amb alta_feina)
+    # Sincronitzar OT i picking al disc sobirà (coherent amb alta_feina, restaurant context RLS post-commit)
     from app.api.v1.gestio.feines import _sincronitzar_feina_disc, build_feina_response
+    from app.core.db import set_tenant_context
 
     try:
+        await set_tenant_context(
+            db,
+            str(empresa_id),
+            is_superadmin=False,
+            role=str(claims.get("rol") or "BOSS"),
+        )
         f_resp = await build_feina_response(nova_ot, db, empresa_id)
         await _sincronitzar_feina_disc(db, empresa_id, f_resp, nova_ot.estat)
     except Exception as exc:

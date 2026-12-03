@@ -767,7 +767,7 @@ function ComptabilitatContent() {
           compte_pgc: compte,
           quantitat: Math.max(0.001, Number(l.quantitat || 0)),
           quantitat_merma: Number(l.quantitat_merma || 0),
-          preu_venda_unitari: Math.max(0, Number(l.preu_venda_unitari || 0)),
+          preu_venda_unitari: Number(l.preu_venda_unitari || 0),
           descompte_aplicat_pct: Math.min(100, Math.max(0, Number(l.descompte_aplicat_pct || 0))),
           tipus_iva_pct: prefEsIsp || esSuplert ? 0 : Number(l.tipus_iva ?? 21),
         };
@@ -2919,7 +2919,6 @@ function ComptabilitatContent() {
                             <input
                               type="number"
                               step="any"
-                              min="0"
                               value={lin.preu_venda_unitari}
                               onChange={(e) =>
                                 setPrefLinies((prev) =>

@@ -710,7 +710,7 @@ class EconomicSuiteService:
         ).scalars().all()
         for ot in ots_vinculades:
             ot.factura_id = None
-            ot.estat = "COMPLERT"
+            ot.estat = "VALIDADA_PER_FACTURAR" if ot.validada_per_id is not None else "COMPLERT"
 
         await cls.registrar_esdeveniment_sif(
             db,
@@ -1195,33 +1195,53 @@ class EconomicSuiteService:
         total_cost = Decimal("0.00")
         envellides = 0
 
+        from app.services.reconciliacio_ot_service import ReconciliacioOTService
+
         barema_empresa = await obtenir_barema_empresa(db, empresa_id)
         cap_ids = [ot.cap_de_colla_id for ot in ots if ot.cap_de_colla_id is not None]
         costs_map = await obtenir_cost_hora_operaris_map(db, empresa_id, cap_ids)
-        picking_mat_map = await cls.obtenir_materials_consumits_ots(
-            db, empresa_id, [ot.id for ot in ots]
-        )
 
         for ot, client_nom in rows:
             data_ref = ot.data_finalitzacio_camp or ot.data_planificacio or avui
             dies_wip = max(0, (avui - data_ref).days)
             es_envellit = dies_wip > 7
 
-            hores = Decimal(str(ot.hores_imputades_facturables or 0))
-            preu_hora_real = await resoldre_preu_hora_control_panel(
-                db,
-                empresa_id,
-                ot,
-                barema_cache=barema_empresa,
-                barema_fetched=True,
+            proposta = await ReconciliacioOTService.construir_proposta_prefactura_ot(
+                db=db,
+                empresa_id=empresa_id,
+                ot=ot,
+                incloure_tiquets_camp=True,
+                preloaded={"barema_empresa": barema_empresa},
             )
-            pvp_h = Decimal(str(preu_hora_real))
-            pvp_mat = Decimal(str(ot.pvp_materials_aplicat or 0))
-            if pvp_mat <= 0 and ot.id in picking_mat_map:
-                pvp_mat = q2(sum((m["subtotal"] for m in picking_mat_map[ot.id]), Decimal("0.00")))
+            prop_linies = proposta.get("linies") or []
+            mo_line = next((lin for lin in prop_linies if lin.get("origen") == "MA_OBRA"), None)
+            if mo_line is not None:
+                hores = Decimal(str(mo_line.get("quantitat") or 0))
+                pvp_h = Decimal(str(mo_line.get("preu_venda_unitari") or 0))
+            else:
+                hores = Decimal(str(ot.hores_imputades_facturables or 0))
+                preu_hora_real = await resoldre_preu_hora_control_panel(
+                    db,
+                    empresa_id,
+                    ot,
+                    barema_cache=barema_empresa,
+                    barema_fetched=True,
+                )
+                pvp_h = Decimal(str(preu_hora_real))
+
+            pvp_mat = q2(
+                sum(
+                    (
+                        Decimal(str(lin.get("subtotal") or 0))
+                        for lin in prop_linies
+                        if lin.get("origen") in ("MATERIAL_PICKING", "MATERIAL_PRESSUPOST")
+                    ),
+                    Decimal("0.00"),
+                )
+            )
             cost_mat = Decimal(str(ot.cost_materials_pmp or 0))
 
-            valor_pvp = q2((hores * pvp_h) + pvp_mat)
+            valor_pvp = q2(Decimal(str(proposta.get("base_imposable") or 0)))
             if ot.cost_ma_obra_real and float(ot.cost_ma_obra_real) > 0:
                 cost_mo = Decimal(str(ot.cost_ma_obra_real))
             elif ot.cap_de_colla_id and ot.cap_de_colla_id in costs_map:

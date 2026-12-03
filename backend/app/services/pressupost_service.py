@@ -429,6 +429,10 @@ async def desar_detalls_pressupost_disc(
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
     try:
+        if db is not None:
+            from app.core.db import set_tenant_context
+
+            await set_tenant_context(db, str(empresa_id), is_superadmin=False, role="BOSS")
         ruta = await SovereignStorageGateway.desar_entitat_json(
             db=db,
             empresa_id=empresa_id,

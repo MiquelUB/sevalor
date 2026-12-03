@@ -2062,6 +2062,7 @@ class AjustPickingValidacioItem(BaseModel):
 
 class ValidarConciliacioRequest(BaseModel):
     hores_imputades_facturables: Optional[float] = Field(None, ge=0)
+    preu_venda_hora_aplicat: Optional[float] = Field(None, ge=0)
     km_imputats: Optional[int] = Field(None, ge=0)
     ajustos_picking: Optional[List[AjustPickingValidacioItem]] = None
     checklist_conciliacio: Dict[str, bool] = Field(default_factory=dict)
@@ -2262,25 +2263,46 @@ async def validar_conciliacio_ot(
                 auto_commit=False,
             )
 
-    # 2. Aplicar ajust d'hores facturables si s'ha especificat
+    # 2. Aplicar ajust d'hores facturables (o consolidar hores efectives si encara eren 0)
+    trams_finals = list(
+        (
+            await db.execute(
+                select(OrdreTreballTramTemps).where(
+                    OrdreTreballTramTemps.empresa_id == emp_uuid,
+                    OrdreTreballTramTemps.ordre_treball_id == ordre.id,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
     if payload.hores_imputades_facturables is not None:
         hores_noves = round(float(payload.hores_imputades_facturables), 2)
         ordre.hores_imputades_facturables = hores_noves
-        trams_finals = list(
-            (
-                await db.execute(
-                    select(OrdreTreballTramTemps).where(
-                        OrdreTreballTramTemps.empresa_id == emp_uuid,
-                        OrdreTreballTramTemps.ordre_treball_id == ordre.id,
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
         ordre.cost_ma_obra_real = await calcular_cost_ma_obra_real(
             db, emp_uuid, ordre, trams_finals, hores_noves
         )
+    elif float(ordre.hores_imputades_facturables or 0.0) <= 0.0:
+        temps_seg = sum(int(t.durada_segons or 0) for t in trams_finals if t.hora_fi is not None)
+        hores_auto = round(temps_seg / 3600.0, 2) if temps_seg > 0 else 0.0
+        if (
+            hores_auto <= 0.0
+            and ordre.hora_inici_real
+            and ordre.hora_fi_real
+            and ordre.hora_fi_real > ordre.hora_inici_real
+        ):
+            hores_auto = round((ordre.hora_fi_real - ordre.hora_inici_real).total_seconds() / 3600.0, 2)
+        if hores_auto <= 0.0:
+            hores_auto = _calcular_hores_previstes(ordre)
+        if hores_auto > 0.0:
+            ordre.hores_imputades_facturables = hores_auto
+            ordre.cost_ma_obra_real = await calcular_cost_ma_obra_real(
+                db, emp_uuid, ordre, trams_finals, hores_auto
+            )
+
+    # 2a. Aplicar ajust de tarifa PVP horària si s'ha especificat a la Fulla 360°
+    if payload.preu_venda_hora_aplicat is not None:
+        ordre.preu_venda_hora_aplicat = round(float(payload.preu_venda_hora_aplicat), 2)
 
     # 2b. Aplicar ajust de km facturables si s'ha especificat
     if payload.km_imputats is not None:
@@ -2398,6 +2420,7 @@ async def passar_ot_a_prefacturacio(
             "preu_venda_unitari": float(item["preu_venda_unitari"]),
             "tipus_iva": float(item.get("tipus_iva", 21.0)),
             "article_id": item.get("article_id"),
+            "compte_pgc": str(item.get("compte_pgc") or "700000"),
         }
         for item in proposta["linies"]
     ]
@@ -2434,4 +2457,54 @@ async def passar_ot_a_prefacturacio(
         )
 
     await db.commit()
+
+    # Sincronitzar la pre-factura generada al disc sobirà (coherent amb /wip-control/{id}/prefacturar)
+    try:
+        await set_tenant_context(db, str(emp_uuid), is_superadmin=False, role="BOSS")
+        cli_nom = (
+            await db.execute(
+                select(Client.rao_social).where(
+                    Client.id == ordre.client_id,
+                    Client.empresa_id == emp_uuid,
+                )
+            )
+        ).scalar_one_or_none()
+        liquid_val = float(pref_json.get("liquid_exigible") or 0.0)
+        await SovereignStorageGateway.desar_entitat_json(
+            db=db,
+            empresa_id=emp_uuid,
+            categoria="factures_pdf",
+            item_id=str(pref_json["id"]),
+            dades={
+                "id": str(pref_json["id"]),
+                "empresa_id": str(emp_uuid),
+                "serie": pref_json.get("serie", "PRE"),
+                "numero_factura": pref_json.get("numero_factura"),
+                "num_serie_verifactu": pref_json.get("num_serie_verifactu"),
+                "client_id": str(ordre.client_id),
+                "client_nom": cli_nom,
+                "ordre_treball_id": str(ordre.id),
+                "data_emissio": pref_json.get("data_emissio"),
+                "data_venciment": pref_json.get("data_venciment"),
+                "base_imposable": float(pref_json.get("base_imposable") or 0.0),
+                "quota_iva": float(pref_json.get("quota_iva") or 0.0),
+                "liquid_exigible": liquid_val,
+                "total": liquid_val,
+                "import_cobrat": 0.0,
+                "import_pendent_cobrament": liquid_val,
+                "estat_cobrament": "PENDENT",
+                "estat_document": "ESBORRANY_PREFACTURA",
+                "estat_enviament": "ESBORRANY",
+                "hash_sha256": "ESBORRANY_PREFACTURA",
+                "linies": pref_json.get("linies") or [],
+                "synced_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+    except Exception as exc:
+        logger.warning(
+            "No s'ha pogut sincronitzar la pre-factura %s al disc sobirà: %s",
+            pref_json.get("id"),
+            exc,
+        )
+
     return pref_json

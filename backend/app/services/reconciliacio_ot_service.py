@@ -169,6 +169,32 @@ def _tipus_iva_linia_pressupost(lin: Dict[str, Any]) -> Decimal:
     return _q2(max(Decimal("0.00"), Decimal(str(raw))))
 
 
+def _resum_ma_obra_pressupost(
+    pres_ma_obra_lines: List[Dict[str, Any]],
+) -> Tuple[Decimal, Decimal]:
+    """Retorna (hores_totals, preu_hora_mig_net) de les partides de mà d'obra del pressupost."""
+    h_total = Decimal("0.00")
+    h_amb_preu = Decimal("0.00")
+    imp_amb_preu = Decimal("0.00")
+    for p_mo in pres_ma_obra_lines:
+        q_mo = max(Decimal("0.00"), Decimal(str(p_mo.get("quantitat") or 0)))
+        u_mo = _preu_unitari_net_linia_pressupost(p_mo)
+        if q_mo > 0:
+            h_total += q_mo
+            if u_mo > 0:
+                h_amb_preu += q_mo
+                imp_amb_preu += _q2(q_mo * u_mo)
+    rate_mig = _q2(imp_amb_preu / h_amb_preu) if h_amb_preu > 0 and imp_amb_preu > 0 else Decimal("0.00")
+    return _q2(h_total), rate_mig
+
+
+def _compte_pgc_per_origen(origen: str) -> str:
+    """Assigna el compte comptable PGC canònic segons l'origen de la partida de pre-factura."""
+    if str(origen or "").upper() in ("MATERIAL_PICKING", "MATERIAL_PRESSUPOST"):
+        return "700000"
+    return "705000"
+
+
 def _indexar_materials_pressupost(
     pressupost_linies: List[Dict[str, Any]],
 ) -> Tuple[Dict[str, List[int]], Dict[str, List[int]], Dict[str, List[int]]]:
@@ -700,11 +726,28 @@ class ReconciliacioOTService:
         hores_reals = _q2(ot.hores_imputades_facturables or 0)
         if hores_reals <= Decimal("0.00") and temps_segons > 0:
             hores_reals = _q2(Decimal(temps_segons) / Decimal("3600"))
+        if (
+            hores_reals <= Decimal("0.00")
+            and ot.hora_inici_real
+            and ot.hora_fi_real
+            and ot.hora_fi_real > ot.hora_inici_real
+        ):
+            hores_reals = _q2(
+                Decimal(str((ot.hora_fi_real - ot.hora_inici_real).total_seconds()))
+                / Decimal("3600")
+            )
+
+        pres_ma_obra_lines_conc = [
+            pl_item for pl_item in pressupost_linies_raw if _es_linia_pressupost_ma_obra(pl_item)
+        ]
+        hores_pres_mo, preu_hora_pres_mo = _resum_ma_obra_pressupost(pres_ma_obra_lines_conc)
 
         hores_previstes = Decimal("0.00")
         if ot.hora_inici_prevista and ot.hora_fi_prevista and ot.hora_fi_prevista > ot.hora_inici_prevista:
             diff_sec = (ot.hora_fi_prevista - ot.hora_inici_prevista).total_seconds()
             hores_previstes = _q2(Decimal(str(diff_sec)) / Decimal("3600"))
+        if hores_previstes <= Decimal("0.00") and hores_pres_mo > Decimal("0.00"):
+            hores_previstes = hores_pres_mo
         desviacio_hores = _q2(hores_reals - hores_previstes)
 
         # Càlcul de format humà sexagesimal per a conciliació exacta (ex: 1.43h -> 1h 26m)
@@ -1126,27 +1169,23 @@ class ReconciliacioOTService:
 
         # 11. Valoració comercial (tots 3 rols) vs. Costos i Marges interns (només BOSS / SECRETARIA)
         barema_empresa = await obtenir_barema_empresa(db, empresa_id)
-        preu_hora_pvp = _q2(
-            await resoldre_preu_hora_control_panel(
-                db,
-                empresa_id,
-                ot,
-                barema_cache=barema_empresa,
-                barema_fetched=True,
+        ot_rate_explicit = _q2(ot.preu_venda_hora_aplicat or 0)
+        if preu_hora_pres_mo > Decimal("0.00") and (
+            ot_rate_explicit <= Decimal("0.00") or ot_rate_explicit == preu_hora_pres_mo
+        ):
+            preu_hora_pvp = preu_hora_pres_mo
+        else:
+            preu_hora_pvp = _q2(
+                await resoldre_preu_hora_control_panel(
+                    db,
+                    empresa_id,
+                    ot,
+                    barema_cache=barema_empresa,
+                    barema_fetched=True,
+                )
             )
-        )
-        if preu_hora_pvp <= 0 and pressupost_linies_raw:
-            h_mo = Decimal("0.00")
-            imp_mo = Decimal("0.00")
-            for pl_item in pressupost_linies_raw:
-                if _es_linia_pressupost_ma_obra(pl_item):
-                    q_l = max(Decimal("0.00"), Decimal(str(pl_item.get("quantitat") or 0)))
-                    p_l = _preu_unitari_net_linia_pressupost(pl_item)
-                    if q_l > 0 and p_l > 0:
-                        h_mo += q_l
-                        imp_mo += _q2(q_l * p_l)
-            if h_mo > 0 and imp_mo > 0:
-                preu_hora_pvp = _q2(imp_mo / h_mo)
+            if preu_hora_pvp <= Decimal("0.00") and preu_hora_pres_mo > Decimal("0.00"):
+                preu_hora_pvp = preu_hora_pres_mo
 
         valor_ma_obra_previst_pvp = _q2(hores_previstes * preu_hora_pvp)
         valor_ma_obra_pvp = _q2(hores_reals * preu_hora_pvp)
@@ -1458,6 +1497,7 @@ class ReconciliacioOTService:
             hores_previstes = _q2(Decimal(str(diff_sec)) / Decimal("3600"))
 
         pres_ma_obra_lines = [p for p in pres_linies if _es_linia_pressupost_ma_obra(p)]
+        hores_pres_mo, preu_hora_pres_mo = _resum_ma_obra_pressupost(pres_ma_obra_lines)
         pres_maq_lines = [
             p for p in pres_linies if str(p.get("tipus_linia") or "").strip().upper() == "MAQUINARIA"
         ]
@@ -1467,39 +1507,48 @@ class ReconciliacioOTService:
             hores_fact = _q2(Decimal(temps_segons) / Decimal("3600"))
         if (
             hores_fact <= Decimal("0.00")
+            and ot.hora_inici_real
+            and ot.hora_fi_real
+            and ot.hora_fi_real > ot.hora_inici_real
+        ):
+            hores_fact = _q2(
+                Decimal(str((ot.hora_fi_real - ot.hora_inici_real).total_seconds()))
+                / Decimal("3600")
+            )
+        if (
+            hores_fact <= Decimal("0.00")
             and hores_previstes > Decimal("0.00")
             and not (not pres_ma_obra_lines and pres_maq_lines)
         ):
             hores_fact = hores_previstes
+        if hores_fact <= Decimal("0.00") and hores_pres_mo > Decimal("0.00"):
+            hores_fact = hores_pres_mo
 
         if "preu_hora_pvp" in pl_data:
             preu_hora = _q2(pl_data["preu_hora_pvp"])
         else:
-            barema_emp = (
-                pl_data["barema_empresa"]
-                if "barema_empresa" in pl_data
-                else await obtenir_barema_empresa(db, empresa_id)
-            )
-            preu_hora = _q2(
-                await resoldre_preu_hora_control_panel(
-                    db,
-                    empresa_id,
-                    ot,
-                    barema_cache=barema_emp,
-                    barema_fetched=True,
+            ot_rate_explicit = _q2(ot.preu_venda_hora_aplicat or 0)
+            if preu_hora_pres_mo > Decimal("0.00") and (
+                ot_rate_explicit <= Decimal("0.00") or ot_rate_explicit == preu_hora_pres_mo
+            ):
+                preu_hora = preu_hora_pres_mo
+            else:
+                barema_emp = (
+                    pl_data["barema_empresa"]
+                    if "barema_empresa" in pl_data
+                    else await obtenir_barema_empresa(db, empresa_id)
                 )
-            )
-        if preu_hora <= Decimal("0.00") and pres_ma_obra_lines:
-            h_mo = Decimal("0.00")
-            imp_mo = Decimal("0.00")
-            for p_mo in pres_ma_obra_lines:
-                q_mo = max(Decimal("0.00"), Decimal(str(p_mo.get("quantitat") or 0)))
-                u_mo = _preu_unitari_net_linia_pressupost(p_mo)
-                if q_mo > 0 and u_mo > 0:
-                    h_mo += q_mo
-                    imp_mo += _q2(q_mo * u_mo)
-            if h_mo > 0 and imp_mo > 0:
-                preu_hora = _q2(imp_mo / h_mo)
+                preu_hora = _q2(
+                    await resoldre_preu_hora_control_panel(
+                        db,
+                        empresa_id,
+                        ot,
+                        barema_cache=barema_emp,
+                        barema_fetched=True,
+                    )
+                )
+                if preu_hora <= Decimal("0.00") and preu_hora_pres_mo > Decimal("0.00"):
+                    preu_hora = preu_hora_pres_mo
 
         iva_ma_obra = (
             _tipus_iva_linia_pressupost(pres_ma_obra_lines[0])
@@ -1604,6 +1653,7 @@ class ReconciliacioOTService:
                     "preu_venda_unitari": float(p_norm),
                     "tipus_iva": float(iva_norm),
                     "article_id": article_id,
+                    "compte_pgc": _compte_pgc_per_origen(origen),
                     "subtotal": float(sub_norm),
                     "origen": origen,
                 }
@@ -1767,9 +1817,26 @@ class ReconciliacioOTService:
                         origen="PARTIDA_PRESSUPOST",
                     )
 
-        # SECCIÓ D: Fallback materials OT si no hi havia línies de picking ni de pressupost
+        # SECCIÓ D: Fallback materials OT si no hi havia línies de picking ni de pressupost amb import
         pvp_mat_ot = _q2(ot.pvp_materials_aplicat or 0)
-        if not afegit_material and pvp_mat_ot > Decimal("0.00"):
+        valor_materials_afegits = sum(
+            (
+                _q2(l_it["subtotal"])
+                for l_it in linies
+                if str(l_it.get("origen") or "") in ("MATERIAL_PICKING", "MATERIAL_PRESSUPOST")
+            ),
+            Decimal("0.00"),
+        )
+        if (not afegit_material or valor_materials_afegits <= Decimal("0.00")) and pvp_mat_ot > Decimal("0.00"):
+            if afegit_material and valor_materials_afegits <= Decimal("0.00"):
+                linies[:] = [
+                    l_it
+                    for l_it in linies
+                    if not (
+                        str(l_it.get("origen") or "") in ("MATERIAL_PICKING", "MATERIAL_PRESSUPOST")
+                        and _q2(l_it["subtotal"]) <= Decimal("0.00")
+                    )
+                ]
             _afegir_linia(
                 concepte=f"Subministrament i materials OT {ot.codi}",
                 quantitat=Decimal("1.000"),
@@ -1864,14 +1931,17 @@ class ReconciliacioOTService:
                 origen="FALLBACK",
             )
 
-        # Càlcul exacte de totals (idèntic a public.crear_prefactura_ot_autoritzada)
-        base_total = Decimal("0.00")
-        iva_total = Decimal("0.00")
+        # Càlcul exacte de totals per cub d'IVA (Spec 007 RF-07, idèntic a EconomicSuiteService i crear_prefactura_ot_autoritzada)
+        bases_iva_totals: Dict[Decimal, Decimal] = {}
         for l_it in linies:
             sub_l = _q2(Decimal(str(l_it["quantitat"])) * Decimal(str(l_it["preu_venda_unitari"])))
-            iva_l = _q2(sub_l * (Decimal(str(l_it["tipus_iva"])) / Decimal("100.00")))
-            base_total += sub_l
-            iva_total += iva_l
+            iva_pct_l = _q2(l_it["tipus_iva"])
+            bases_iva_totals[iva_pct_l] = bases_iva_totals.get(iva_pct_l, Decimal("0.00")) + sub_l
+        base_total = _q2(sum(bases_iva_totals.values(), Decimal("0.00")))
+        iva_total = Decimal("0.00")
+        for iva_pct_k, base_k in bases_iva_totals.items():
+            iva_total += _q2(base_k * (iva_pct_k / Decimal("100.00")))
+        iva_total = _q2(iva_total)
         liquid_total = _q2(base_total + iva_total)
 
         return {

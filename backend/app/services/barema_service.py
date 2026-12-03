@@ -69,9 +69,13 @@ async def resoldre_preu_hora_control_panel(
 
     if barema is not None and barema.get("preu_hora_standard_eur") is not None:
         barema_rate = float(barema["preu_hora_standard_eur"])
-        if ot_val is None or ot_val == _LEGACY_DEFAULT_PREU_HORA:
+        if barema_rate > 0 and (
+            ot_val is None or ot_val <= 0 or ot_val == _LEGACY_DEFAULT_PREU_HORA
+        ):
             return barema_rate
-        return ot_val
+        if ot_val is not None and ot_val > 0:
+            return ot_val
+        return barema_rate
 
     return ot_val if ot_val is not None else 0.0
 

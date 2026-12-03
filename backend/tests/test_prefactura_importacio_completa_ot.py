@@ -520,3 +520,322 @@ async def test_02_wip_prefacturar_importa_trams_odometre_picking_parcial_i_tique
             headers=tb["headers_boss"],
         )
         assert r_rls.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_03_ot_validada_tarifa_barema_zero_wip_i_prefactura_coherent(
+    setup_pref_complet: Dict[str, Any],
+    admin_session,
+):
+    """Regressió: una OT validada amb preu_venda_hora_aplicat=0 (defecte BD) ha d'agafar
+    la tarifa del Barema (55 €/h), mostrar tots els valors reals a /wip-control (hores,
+    materials sense pick-in, km i tiquets), permetre ajustar tarifa en validar-conciliacio,
+    i generar la pre-factura amb compte_pgc correcte (705000 vs 700000) i metadades completes.
+    """
+    ta = setup_pref_complet["a"]
+    tb = setup_pref_complet["b"]
+    emp_id = ta["emp_id"]
+
+    # OT amb preu_venda_hora_aplicat=0.00 (defecte SQL), hores_imputades=0 (fallback a previstes=3h),
+    # km_imputats=25 (0.60 €/km = 15 €), 1 material sense pick-in (2u * 15 € = 30 €) i 1 tiquet (10 €)
+    ot = OrdreTreball(
+        id=uuid.uuid4(),
+        empresa_id=emp_id,
+        client_id=ta["cli_id"],
+        cap_de_colla_id=ta["op_id"],
+        vehicle_id=ta["veh_id"],
+        codi=f"OT-BAR0-{emp_id.hex[:4].upper()}",
+        titol="Manteniment bomba pou",
+        adreca="Finca Oest",
+        estat="COMPLERT",
+        data_planificacio=date.today(),
+        data_finalitzacio_camp=date.today(),
+        hora_inici_prevista=datetime(2026, 6, 2, 8, 0, tzinfo=timezone.utc),
+        hora_fi_prevista=datetime(2026, 6, 2, 11, 0, tzinfo=timezone.utc),
+        hores_imputades_facturables=0.0,
+        preu_venda_hora_aplicat=0.0,
+        km_imputats=25,
+    )
+    admin_session.add(ot)
+    await admin_session.flush()
+
+    fp = FullaPicking(
+        id=uuid.uuid4(),
+        empresa_id=emp_id,
+        ordre_treball_id=ot.id,
+        vehicle_id=ta["veh_id"],
+        estat_picking="PENDENT",
+    )
+    admin_session.add(fp)
+    await admin_session.flush()
+
+    admin_session.add(
+        LiniaPicking(
+            id=uuid.uuid4(),
+            empresa_id=emp_id,
+            picking_id=fp.id,
+            article_id=ta["art_unpicked_id"],
+            magatzem_id=ta["mag_id"],
+            quantitat_prevista=2.0,
+            quantitat_carregada_pick_in=0.0,
+            quantitat_retornada_pick_out=0.0,
+            quantitat_mermada=0.0,
+            origen_estoc="NAU",
+        )
+    )
+    admin_session.add(
+        TiquetDespesa(
+            id=uuid.uuid4(),
+            empresa_id=emp_id,
+            categoria="FERRETERIA",
+            usuari_id=ta["op_id"],
+            ordre_treball_id=ot.id,
+            data_tiquet=date.today(),
+            base_imposable=10.00,
+            iva_pct=21.0,
+            quota_iva=2.10,
+            import_total=12.10,
+            estat_aprovacio="APROVAT",
+            estat_fiscal="PROCESSAT",
+            nom_fitxer_visible="tiquet_bar0.webp",
+            foto_tiquet_path="08_tiquets/tiquet_bar0.webp",
+        )
+    )
+    await admin_session.commit()
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test/api/v1") as ac:
+        # 1. Configurar barema real a 55 €/h
+        r_bar = await ac.put(
+            "/gestio/configuracio/barema",
+            json={"preu_hora_standard_eur": 55.0},
+            headers=ta["headers_boss"],
+        )
+        assert r_bar.status_code == 200, r_bar.text
+
+        # 2. Conciliació ha de resoldre 55 €/h (NO 0 €/h!) i 3.0 h previstes
+        r_conc = await ac.get(f"/gestio/feines/{ot.id}/conciliacio", headers=ta["headers_boss"])
+        assert r_conc.status_code == 200, r_conc.text
+        c_data = r_conc.json()
+        assert c_data["resum_comercial"]["preu_venda_hora_aplicat"] == pytest.approx(55.0, abs=0.01)
+        # Base = 3h*55 (165) + 2u*15 (30) + 25km*0.60 (15) + tiquet (10) = 220.00
+        assert c_data["proposta_prefactura"]["base_imposable"] == pytest.approx(220.00, abs=0.02)
+
+        # 3. Validar conciliació ajustant la tarifa a 60 €/h sense passar hores explícites
+        r_val = await ac.put(
+            f"/gestio/feines/{ot.id}/validar-conciliacio",
+            json={
+                "preu_venda_hora_aplicat": 60.0,
+                "km_imputats": 25,
+                "checklist_conciliacio": {"hores_revisades": True, "materials_conciliats": True},
+            },
+            headers=ta["headers_boss"],
+        )
+        assert r_val.status_code == 200, r_val.text
+        v_data = r_val.json()
+        assert v_data["estat"] == "VALIDADA_PER_FACTURAR"
+        assert v_data["resum_comercial"]["preu_venda_hora_aplicat"] == pytest.approx(60.0, abs=0.01)
+        # Base nova = 3h*60 (180) + 2u*15 (30) + 25km*0.60 (15) + tiquet (10) = 235.00
+        assert v_data["proposta_prefactura"]["base_imposable"] == pytest.approx(235.00, abs=0.02)
+
+        # 4. /wip-control ha de reflectir exactament els valors de l'OT validada (235.00 €)
+        r_wip = await ac.get("/gestio/comptabilitat/wip-control", headers=ta["headers_boss"])
+        assert r_wip.status_code == 200, r_wip.text
+        wip_item = next(
+            i for i in r_wip.json()["items"] if i["ordre_treball_id"] == str(ot.id)
+        )
+        assert float(wip_item["hores_imputades"]) == pytest.approx(3.0, abs=0.01)
+        assert float(wip_item["preu_hora_aplicat"]) == pytest.approx(60.0, abs=0.01)
+        assert float(wip_item["pvp_materials"]) == pytest.approx(30.0, abs=0.01)
+        assert float(wip_item["valor_wip_pvp"]) == pytest.approx(235.00, abs=0.02)
+
+        # 5. Passar a pre-facturació des de Fulla 360° -> ha d'importar els 235.00 € (284.35 € IVA incl.)
+        r_pref = await ac.post(
+            f"/gestio/feines/{ot.id}/passar-a-prefacturacio",
+            json={"incloure_tiquets_camp": True},
+            headers=ta["headers_boss"],
+        )
+        assert r_pref.status_code == 201, r_pref.text
+        pref = r_pref.json()
+        assert float(pref["base_imposable"]) == pytest.approx(235.00, abs=0.02)
+        assert float(pref["liquid_exigible"]) == pytest.approx(284.35, abs=0.02)
+
+        # 6. Verificar a /gestio/comptabilitat/factures/{id} els comptes PGC i metadades completes
+        r_fac = await ac.get(
+            f"/gestio/comptabilitat/factures/{pref['id']}", headers=ta["headers_boss"]
+        )
+        assert r_fac.status_code == 200, r_fac.text
+        fac = r_fac.json()
+        assert fac["referencia_client"] == ot.codi
+        assert fac["num_serie_verifactu"].startswith("PRE-")
+        assert float(fac["import_total_verifactu"]) == pytest.approx(284.35, abs=0.02)
+        pgc_by_concepte = {lin["concepte"]: lin["compte_pgc"] for lin in fac["linies"]}
+        assert any("Mà d'obra" in c and pgc == "705000" for c, pgc in pgc_by_concepte.items())
+        assert any("Material" in c and pgc == "700000" for c, pgc in pgc_by_concepte.items())
+
+        # 7. Descartar esborrany retorna una OT prèviament validada a VALIDADA_PER_FACTURAR (no COMPLERT)
+        r_del = await ac.delete(
+            f"/gestio/comptabilitat/prefactures/{pref['id']}", headers=ta["headers_boss"]
+        )
+        assert r_del.status_code == 200, r_del.text
+        r_ot_after = await ac.get(f"/gestio/feines/{ot.id}", headers=ta["headers_boss"])
+        assert r_ot_after.status_code == 200
+        assert r_ot_after.json()["estat"] == "VALIDADA_PER_FACTURAR"
+
+        # 8. RLS: Tenant B no pot veure WIP ni OT del Tenant A
+        r_wip_b = await ac.get("/gestio/comptabilitat/wip-control", headers=tb["headers_boss"])
+        assert r_wip_b.status_code == 200
+        assert all(i["ordre_treball_id"] != str(ot.id) for i in r_wip_b.json()["items"])
+
+
+@pytest.mark.asyncio
+async def test_04_barema_zero_no_trepitja_tarifa_45_i_pressupost_ma_obra_sense_franja(
+    setup_pref_complet: Dict[str, Any],
+    admin_session,
+):
+    """Regressió:
+    1. Si el barema de l'empresa és 0.00 € (sense configurar), una OT sense pressupost amb
+       tarifa explícita de 45.00 €/h NO pot quedar a 0.00 €/h.
+    2. Si el barema és 55.00 €/h i una OT nova té preu_venda_hora_aplicat=0.00 (defecte SQL),
+       ha d'agafar 55.00 €/h del barema (no 0.00 €!).
+    3. Si una OT vinculada a un Pressupost (amb MA_OBRA + MATERIAL) no té franja horària
+       prevista ni hores imputades, la partida de MA_OBRA del pressupost NO pot desaparèixer.
+    """
+    ta = setup_pref_complet["a"]
+    emp_id = ta["emp_id"]
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test/api/v1") as ac:
+        # Escenari A: Barema a 0.00 € i OT creada després amb 45.00 €/h (sense pressupost)
+        r_bar0 = await ac.put(
+            "/gestio/configuracio/barema",
+            json={"preu_hora_standard_eur": 0.0},
+            headers=ta["headers_boss"],
+        )
+        assert r_bar0.status_code == 200, r_bar0.text
+
+        ot_45 = OrdreTreball(
+            id=uuid.uuid4(),
+            empresa_id=emp_id,
+            client_id=ta["cli_id"],
+            cap_de_colla_id=ta["op_id"],
+            codi=f"OT-45B0-{emp_id.hex[:4].upper()}",
+            titol="Servei amb tarifa 45 i barema 0",
+            adreca="Finca Est",
+            estat="COMPLERT",
+            data_planificacio=date.today(),
+            data_finalitzacio_camp=date.today(),
+            hores_imputades_facturables=2.0,
+            preu_venda_hora_aplicat=45.00,
+        )
+        admin_session.add(ot_45)
+        await admin_session.commit()
+
+        r_c45 = await ac.get(f"/gestio/feines/{ot_45.id}/conciliacio", headers=ta["headers_boss"])
+        assert r_c45.status_code == 200, r_c45.text
+        assert r_c45.json()["resum_comercial"]["preu_venda_hora_aplicat"] == pytest.approx(45.00, abs=0.01)
+        assert r_c45.json()["proposta_prefactura"]["base_imposable"] == pytest.approx(90.00, abs=0.02)
+
+        # Escenari B: Barema a 55.00 € i OT creada després amb preu_venda_hora_aplicat=0.00
+        r_bar55 = await ac.put(
+            "/gestio/configuracio/barema",
+            json={"preu_hora_standard_eur": 55.0},
+            headers=ta["headers_boss"],
+        )
+        assert r_bar55.status_code == 200, r_bar55.text
+
+        ot_0 = OrdreTreball(
+            id=uuid.uuid4(),
+            empresa_id=emp_id,
+            client_id=ta["cli_id"],
+            cap_de_colla_id=ta["op_id"],
+            codi=f"OT-0B55-{emp_id.hex[:4].upper()}",
+            titol="Servei amb tarifa 0 i barema 55",
+            adreca="Finca Est",
+            estat="COMPLERT",
+            data_planificacio=date.today(),
+            data_finalitzacio_camp=date.today(),
+            hores_imputades_facturables=2.0,
+            preu_venda_hora_aplicat=0.00,
+        )
+        admin_session.add(ot_0)
+        await admin_session.commit()
+
+        r_c0 = await ac.get(f"/gestio/feines/{ot_0.id}/conciliacio", headers=ta["headers_boss"])
+        assert r_c0.status_code == 200, r_c0.text
+        assert r_c0.json()["resum_comercial"]["preu_venda_hora_aplicat"] == pytest.approx(55.00, abs=0.01)
+        assert r_c0.json()["proposta_prefactura"]["base_imposable"] == pytest.approx(110.00, abs=0.02)
+
+        # Escenari C: OT vinculada a Pressupost (MA_OBRA 4h*45€ + MATERIAL 30€) sense franja horària ni hores imputades
+        pres = Pressupost(
+            id=uuid.uuid4(),
+            empresa_id=emp_id,
+            client_id=ta["cli_id"],
+            numero=f"PRE-NF-{emp_id.hex[:4].upper()}",
+            total=254.10,
+            estat="APROVAT",
+        )
+        ot_nf = OrdreTreball(
+            id=uuid.uuid4(),
+            empresa_id=emp_id,
+            client_id=ta["cli_id"],
+            cap_de_colla_id=ta["op_id"],
+            codi=f"OT-NF-{emp_id.hex[:4].upper()}",
+            titol="Revisió quadre elèctric",
+            adreca="Finca Est",
+            estat="COMPLERT",
+            data_planificacio=date.today(),
+            data_finalitzacio_camp=date.today(),
+            hora_inici_prevista=None,
+            hora_fi_prevista=None,
+            hores_imputades_facturables=0.0,
+            preu_venda_hora_aplicat=45.00,
+            import_pressupostat=254.10,
+            import_pressupostat_net=210.00,
+        )
+        admin_session.add_all([pres, ot_nf])
+        await admin_session.commit()
+
+        await desar_detalls_pressupost_disc(
+            admin_session,
+            emp_id,
+            pres,
+            {
+                "ordre_treball_id": str(ot_nf.id),
+                "base_imposable": 210.00,
+                "quota_iva": 44.10,
+                "linies": [
+                    {
+                        "tipus_linia": "MA_OBRA",
+                        "seccio": "Mà d'obra",
+                        "concepte": "Mà d'obra electricista",
+                        "quantitat": 4.0,
+                        "preu_unitari": 45.00,
+                        "descompte_pct": 0.0,
+                        "tipus_iva": 21.0,
+                        "subtotal": 180.00,
+                    },
+                    {
+                        "tipus_linia": "MATERIAL",
+                        "seccio": "Materials",
+                        "concepte": "Magnetotèrmic 25A",
+                        "quantitat": 1.0,
+                        "preu_unitari": 30.00,
+                        "descompte_pct": 0.0,
+                        "tipus_iva": 21.0,
+                        "subtotal": 30.00,
+                    },
+                ],
+            },
+        )
+
+        r_cnf = await ac.get(f"/gestio/feines/{ot_nf.id}/conciliacio", headers=ta["headers_boss"])
+        assert r_cnf.status_code == 200, r_cnf.text
+        c_nf = r_cnf.json()
+        prop_nf = c_nf["proposta_prefactura"]
+        # Ha d'incloure la mà d'obra del pressupost (4h * 45€ = 180€) + material (30€) = 210€!
+        # (Tot i que el barema estigui a 55€, el pressupost pactat era a 45 €/h!)
+        mo_lines = [lin for lin in prop_nf["linies"] if lin["origen"] == "MA_OBRA"]
+        assert len(mo_lines) == 1
+        assert mo_lines[0]["quantitat"] == pytest.approx(4.0, abs=0.01)
+        assert mo_lines[0]["preu_venda_unitari"] == pytest.approx(45.0, abs=0.01)
+        assert prop_nf["base_imposable"] == pytest.approx(210.00, abs=0.02)
+        assert prop_nf["liquid_exigible"] == pytest.approx(254.10, abs=0.02)

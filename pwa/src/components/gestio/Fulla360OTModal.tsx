@@ -662,14 +662,38 @@ export function Fulla360OTModal({
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
 
+  const resoldreHoresConciliacio = useCallback((data: ConciliacioCompleta): number => {
+    const reals = Number(data.temps_i_gps?.hores_reals ?? 0);
+    if (reals > 0) return reals;
+    const maObraLinia = (data.proposta_prefactura?.linies || []).find(
+      (l) => l.origen === "MA_OBRA" && Number(l.quantitat) > 0
+    );
+    if (maObraLinia) return Number(maObraLinia.quantitat);
+    const prev = Number(data.temps_i_gps?.hores_previstes ?? 0);
+    return prev > 0 ? prev : 0;
+  }, []);
+
   const carregarConciliacio = useCallback(async (otId: string) => {
     setLoadingConc(true);
     try {
       const data = await apiFetch<ConciliacioCompleta>(`/gestio/feines/${otId}/conciliacio`);
       setConc(data);
+      setFormData((prev) => ({
+        ...prev,
+        estat: data.estat || prev.estat,
+        versio: data.versio || prev.versio,
+      }));
       setChecklist(data.validacio?.checklist_conciliacio || {});
-      setHoresConcEdit(String(data.temps_i_gps?.hores_reals ?? 0));
-      setKmConcEdit(String(data.vehicle?.km_imputats ?? data.resum_comercial?.km_imputats ?? 0));
+      setHoresConcEdit(String(resoldreHoresConciliacio(data)));
+      const kmVal = Number(data.vehicle?.km_imputats ?? data.resum_comercial?.km_imputats ?? 0);
+      setKmConcEdit(String(kmVal));
+      setKmImputatsInput(String(kmVal));
+      if (
+        data.resum_comercial?.preu_venda_hora_aplicat != null &&
+        Number(data.resum_comercial.preu_venda_hora_aplicat) > 0
+      ) {
+        setPreuHoraInput(String(Number(data.resum_comercial.preu_venda_hora_aplicat)));
+      }
       setNotesValidacio(data.validacio?.notes_validacio_tecnica || "");
       const drafts: Record<string, AjustPickingDraft> = {};
       for (const lin of data.materials?.linies || []) {
@@ -685,7 +709,7 @@ export function Fulla360OTModal({
     } finally {
       setLoadingConc(false);
     }
-  }, []);
+  }, [resoldreHoresConciliacio]);
 
   const formScrollRef = useRef<HTMLFormElement>(null);
 
@@ -831,12 +855,15 @@ export function Fulla360OTModal({
                 );
               }
             }
+            const otRateInit = Number(feinaData.preu_venda_hora_aplicat || 0);
             setPreuHoraInput(
-              feinaData.preu_venda_hora_aplicat != null
-                ? String(Number(feinaData.preu_venda_hora_aplicat))
+              otRateInit > 0
+                ? String(otRateInit)
                 : baremaRate > 0
                   ? String(baremaRate)
-                  : ""
+                  : feinaData.preu_venda_hora_aplicat != null
+                    ? String(otRateInit)
+                    : ""
             );
             setKmImputatsInput(String(Number(feinaData.km_imputats || 0)));
             setImportPressupostatBrut(Number(feinaData.import_pressupostat || 0));
@@ -1901,6 +1928,111 @@ export function Fulla360OTModal({
     }
   };
 
+  const buildValidacioConcPayload = () => {
+    const horesNum = parseFloat(horesConcEdit);
+    const kmNum = parseInt(kmConcEdit, 10);
+    const rateNum = parseFloat(preuHoraInput);
+    const ajustosPayload = (conc?.materials?.linies || [])
+      .map((lin) => {
+        const d = ajustosPicking[lin.linia_id];
+        if (!d) return null;
+        const qIn = parseFloat(d.carregat);
+        const qOut = parseFloat(d.retornat);
+        const qMerma = parseFloat(d.merma);
+        const canviat =
+          (!Number.isNaN(qIn) && qIn !== lin.quantitat_carregada_pick_in) ||
+          (!Number.isNaN(qOut) && qOut !== lin.quantitat_retornada_pick_out) ||
+          (!Number.isNaN(qMerma) && qMerma !== lin.quantitat_mermada);
+        if (!canviat) return null;
+        return {
+          linia_id: lin.linia_id,
+          quantitat_carregada_pick_in: Number.isNaN(qIn) ? undefined : qIn,
+          quantitat_retornada_pick_out: Number.isNaN(qOut) ? undefined : qOut,
+          quantitat_mermada: Number.isNaN(qMerma) ? undefined : qMerma,
+        };
+      })
+      .filter(Boolean);
+
+    return {
+      hores_imputades_facturables: Number.isNaN(horesNum) ? undefined : horesNum,
+      preu_venda_hora_aplicat: !Number.isNaN(rateNum) && rateNum >= 0 ? rateNum : undefined,
+      km_imputats: !Number.isNaN(kmNum) && kmNum >= 0 ? kmNum : undefined,
+      ajustos_picking: ajustosPayload.length > 0 ? ajustosPayload : undefined,
+      checklist_conciliacio: checklist,
+      notes_validacio_tecnica: notesValidacio.trim() || undefined,
+    };
+  };
+
+  const sincronitzarPickingOVehicleSiCal = async () => {
+    if (!resolvedFeinaId || !loadedFeina || isLockedByInvoice) return;
+    const origPicking = Array.isArray(loadedFeina.linies_picking) ? loadedFeina.linies_picking : [];
+    const pickingCanviat =
+      origPicking.length !== liniesPicking.length ||
+      liniesPicking.some((l, idx) => {
+        const orig = origPicking[idx];
+        return (
+          !orig ||
+          orig.article_id !== l.article_id ||
+          Number(orig.quantitat_prevista) !== Number(l.quantitat_prevista) ||
+          (orig.magatzem_id || "") !== (l.magatzem_id || "")
+        );
+      });
+    const vehicleCanviat = (formData.vehicle_id || "") !== (loadedFeina.vehicle_id || "");
+    if (!pickingCanviat && !vehicleCanviat) return;
+
+    const rateNum = parseFloat(preuHoraInput);
+    const kmNum = Math.max(0, parseInt(kmConcEdit || kmImputatsInput || "0", 10) || 0);
+    const hPrevNum = parseFloat(horesPrevistes);
+    const updatedFeina = await apiFetch<Feina>(`/gestio/feines/${resolvedFeinaId}`, {
+      method: "PUT",
+      body: JSON.stringify({
+        vehicle_id: formData.vehicle_id || null,
+        km_imputats: kmNum,
+        hores_previstes: !Number.isNaN(hPrevNum) && hPrevNum > 0 ? hPrevNum : null,
+        preu_venda_hora_aplicat: !Number.isNaN(rateNum) && rateNum >= 0 ? rateNum : null,
+        versio: formData.versio,
+        linies_picking: liniesPicking.map((l) => ({
+          article_id: l.article_id,
+          quantitat_prevista: Number(l.quantitat_prevista),
+          magatzem_id: l.magatzem_id || selectedMagatzemId || null,
+        })),
+      }),
+    });
+    setLoadedFeina(updatedFeina);
+    setFormData((prev) => ({
+      ...prev,
+      versio: updatedFeina.versio || prev.versio + 1,
+    }));
+  };
+
+  const aplicarResultatConciliacio = (updated: ConciliacioCompleta) => {
+    setConc(updated);
+    setFormData((prev) => ({
+      ...prev,
+      estat: updated.estat || prev.estat,
+      versio: updated.versio || prev.versio,
+    }));
+    setHoresConcEdit(String(resoldreHoresConciliacio(updated)));
+    const kmUpdated = Number(updated.vehicle?.km_imputats ?? updated.resum_comercial?.km_imputats ?? 0);
+    setKmConcEdit(String(kmUpdated));
+    setKmImputatsInput(String(kmUpdated));
+    if (
+      updated.resum_comercial?.preu_venda_hora_aplicat != null &&
+      Number(updated.resum_comercial.preu_venda_hora_aplicat) > 0
+    ) {
+      setPreuHoraInput(String(Number(updated.resum_comercial.preu_venda_hora_aplicat)));
+    }
+    const drafts: Record<string, AjustPickingDraft> = {};
+    for (const lin of updated.materials?.linies || []) {
+      drafts[lin.linia_id] = {
+        carregat: String(lin.quantitat_carregada_pick_in ?? 0),
+        retornat: String(lin.quantitat_retornada_pick_out ?? 0),
+        merma: String(lin.quantitat_mermada ?? 0),
+      };
+    }
+    setAjustosPicking(drafts);
+  };
+
   // Conciliation validation & Pre-invoicing (3 Rols)
   const handleValidarConciliacio = async () => {
     if (!resolvedFeinaId) return;
@@ -1908,48 +2040,15 @@ export function Fulla360OTModal({
     setActionError(null);
     setActionSuccess(null);
     try {
-      const horesNum = parseFloat(horesConcEdit);
-      const kmNum = parseInt(kmConcEdit, 10);
-      const ajustosPayload = (conc?.materials?.linies || [])
-        .map((lin) => {
-          const d = ajustosPicking[lin.linia_id];
-          if (!d) return null;
-          const qIn = parseFloat(d.carregat);
-          const qOut = parseFloat(d.retornat);
-          const qMerma = parseFloat(d.merma);
-          const canviat =
-            (!Number.isNaN(qIn) && qIn !== lin.quantitat_carregada_pick_in) ||
-            (!Number.isNaN(qOut) && qOut !== lin.quantitat_retornada_pick_out) ||
-            (!Number.isNaN(qMerma) && qMerma !== lin.quantitat_mermada);
-          if (!canviat) return null;
-          return {
-            linia_id: lin.linia_id,
-            quantitat_carregada_pick_in: Number.isNaN(qIn) ? undefined : qIn,
-            quantitat_retornada_pick_out: Number.isNaN(qOut) ? undefined : qOut,
-            quantitat_mermada: Number.isNaN(qMerma) ? undefined : qMerma,
-          };
-        })
-        .filter(Boolean);
-
+      await sincronitzarPickingOVehicleSiCal();
       const updated = await apiFetch<ConciliacioCompleta>(
         `/gestio/feines/${resolvedFeinaId}/validar-conciliacio`,
         {
           method: "PUT",
-          body: JSON.stringify({
-            hores_imputades_facturables: Number.isNaN(horesNum) ? undefined : horesNum,
-            km_imputats: !Number.isNaN(kmNum) && kmNum >= 0 ? kmNum : undefined,
-            ajustos_picking: ajustosPayload.length > 0 ? ajustosPayload : undefined,
-            checklist_conciliacio: checklist,
-            notes_validacio_tecnica: notesValidacio.trim() || undefined,
-          }),
+          body: JSON.stringify(buildValidacioConcPayload()),
         }
       );
-      setConc(updated);
-      setHoresConcEdit(String(updated.temps_i_gps?.hores_reals ?? 0));
-      setKmConcEdit(String(updated.vehicle?.km_imputats ?? updated.resum_comercial?.km_imputats ?? 0));
-      if (updated.resum_comercial?.km_imputats != null) {
-        setKmImputatsInput(String(updated.resum_comercial.km_imputats));
-      }
+      aplicarResultatConciliacio(updated);
       setActionSuccess(
         "Conciliació tècnica validada correctament. La tasca ja està llesta per passar a pre-facturació."
       );
@@ -1968,6 +2067,30 @@ export function Fulla360OTModal({
     setActionError(null);
     setActionSuccess(null);
     try {
+      await sincronitzarPickingOVehicleSiCal();
+      if (conc?.disclaimer?.pot_validar) {
+        const payload = buildValidacioConcPayload();
+        const curHores = resoldreHoresConciliacio(conc);
+        const curKm = Number(conc.vehicle?.km_imputats ?? conc.resum_comercial?.km_imputats ?? 0);
+        const curRate = Number(conc.resum_comercial?.preu_venda_hora_aplicat ?? 0);
+        const teCanvisPendents =
+          (payload.hores_imputades_facturables != null &&
+            Math.abs(payload.hores_imputades_facturables - curHores) > 0.001) ||
+          (payload.km_imputats != null && payload.km_imputats !== curKm) ||
+          (payload.preu_venda_hora_aplicat != null &&
+            Math.abs(payload.preu_venda_hora_aplicat - curRate) > 0.001) ||
+          Boolean(payload.ajustos_picking && payload.ajustos_picking.length > 0);
+        if (teCanvisPendents) {
+          const synced = await apiFetch<ConciliacioCompleta>(
+            `/gestio/feines/${resolvedFeinaId}/validar-conciliacio`,
+            {
+              method: "PUT",
+              body: JSON.stringify(payload),
+            }
+          );
+          aplicarResultatConciliacio(synced);
+        }
+      }
       const pref = await apiFetch<{
         id: string;
         serie: string;
@@ -2334,6 +2457,13 @@ export function Fulla360OTModal({
                             <option value="EN_OBRA">EN OBRA</option>
                             <option value="EN_CURS">EN CURS</option>
                             <option value="COMPLETADA">COMPLETADA</option>
+                            <option value="COMPLERT">COMPLERT</option>
+                            <option value="FINALITZADA">FINALITZADA</option>
+                            <option value="EXECUTADA_PENDENT_VALIDACIO">EXECUTADA (PENDENT VALIDACIÓ)</option>
+                            <option value="ALBARA_SIGNAT">ALBARÀ SIGNAT</option>
+                            <option value="VALIDADA_PER_FACTURAR">VALIDADA PER FACTURAR</option>
+                            <option value="PREFACTURADA">PREFACTURADA</option>
+                            <option value="FACTURADA">FACTURADA</option>
                             <option value="TANCADA">TANCADA</option>
                             <option value="BLOQUEJADA">BLOQUEJADA</option>
                           </select>
@@ -3374,7 +3504,10 @@ export function Fulla360OTModal({
                                 min="0"
                                 disabled={!disclaimer.pot_validar}
                                 value={kmConcEdit}
-                                onChange={(e) => setKmConcEdit(e.target.value)}
+                                onChange={(e) => {
+                                  setKmConcEdit(e.target.value);
+                                  setKmImputatsInput(e.target.value);
+                                }}
                                 className="w-full px-2.5 py-1.5 text-xs font-mono font-bold rounded-lg border border-outline-variant bg-surface-container-lowest disabled:opacity-50"
                               />
                               {conc?.vehicle?.preu_km_facturable != null && (
@@ -3788,7 +3921,10 @@ export function Fulla360OTModal({
                           step="1"
                           disabled={isLockedByInvoice}
                           value={kmImputatsInput}
-                          onChange={(e) => setKmImputatsInput(e.target.value)}
+                          onChange={(e) => {
+                            setKmImputatsInput(e.target.value);
+                            setKmConcEdit(e.target.value);
+                          }}
                           className="w-full px-2.5 py-2 bg-surface-container-low rounded-lg border border-outline-variant focus:border-primary outline-none text-xs font-mono font-bold disabled:opacity-60"
                         />
                       </div>

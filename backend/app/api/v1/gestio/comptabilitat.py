@@ -969,6 +969,7 @@ async def convertir_wip_a_prefactura(
             concepte=str(item["concepte"])[:200],
             obra_id=ot.id,
             article_id=uuid.UUID(str(item["article_id"])) if item.get("article_id") else None,
+            compte_pgc=str(item.get("compte_pgc") or "700000"),
             quantitat=Decimal(str(item["quantitat"])),
             preu_venda_unitari=Decimal(str(item["preu_venda_unitari"])),
             tipus_iva_pct=Decimal(str(item.get("tipus_iva", 21.0))),
@@ -981,7 +982,9 @@ async def convertir_wip_a_prefactura(
         client_id=ot.client_id,
         serie="PRE",
         data_emissio=avui,
+        data_operacio=ot.data_finalitzacio_camp or ot.data_planificacio,
         data_venciment=avui,
+        referencia_client=ot.codi,
         linies=linies,
     )
     prefactura = await EconomicSuiteService.crear_prefactura_esborrany(
