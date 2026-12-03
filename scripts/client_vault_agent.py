@@ -32,6 +32,7 @@ import random
 import re
 import shutil
 import signal
+import socket
 import sys
 import uuid
 import zipfile
@@ -45,7 +46,7 @@ from urllib.parse import urlparse
 import httpx
 import websockets
 
-AGENT_VERSION = "sevalor-wss-agent/3.2.0"
+AGENT_VERSION = "sevalor-wss-agent/3.3.0"
 DEFAULT_SERVER_URL = "https://sevalor-sevalor-backend.80opze.easypanel.host"
 DEFAULT_LOCAL_LLM_URL = "http://127.0.0.1:1234"
 DEFAULT_LOCAL_LLM_CONCURRENCY = 1
@@ -58,6 +59,10 @@ MAX_WS_FRAME_BYTES = int(math.ceil(MAX_UPLOAD_BYTES * 4 / 3)) + 262144
 BACKOFF_INITIAL_SECONDS = 1.0
 BACKOFF_MAX_SECONDS = 30.0
 AUTH_FAIL_BACKOFF_SECONDS = 15.0
+WS_PING_INTERVAL_SECONDS = 20.0
+WS_PING_TIMEOUT_SECONDS = 15.0
+RECV_IDLE_TIMEOUT_MIN_SECONDS = 45.0
+RECV_IDLE_GRACE_SECONDS = 15.0
 
 logger = logging.getLogger("sevalor_vault_agent")
 
@@ -322,6 +327,24 @@ def _write_atomic(dest_path: Path, data: bytes) -> None:
     finally:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
+
+
+def _enable_tcp_keepalive(ws: Any) -> None:
+    """Activa TCP Keepalive al socket subjacent per detectar connexions half-open (NAT/suspensió)."""
+    try:
+        transport = getattr(ws, "transport", None)
+        sock = transport.get_extra_info("socket") if transport is not None else None
+        if sock is None:
+            return
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 30)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
+        if hasattr(socket, "TCP_KEEPCNT"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+    except Exception:
+        pass
 
 
 def inicialitzar_estructura_disc(
@@ -1044,6 +1067,12 @@ class SovereignWssAgent:
         if not dest.is_relative_to(prompt_dir):
             raise AgentActionError("Ruta Copilot.md invàlida.", code="PATH_TRAVERSAL", status_code=400)
         _write_atomic(dest, raw)
+        try:
+            mirror_dest = (self.config.disk_b / "09_copilot_ia" / "prompt_sistema" / "Copilot.md").resolve()
+            if mirror_dest.is_relative_to(self.config.disk_b):
+                _write_atomic(mirror_dest, raw)
+        except Exception:
+            pass
         return {
             "status": "OK",
             "rel_path": "09_copilot_ia/prompt_sistema/Copilot.md",
@@ -1076,6 +1105,12 @@ class SovereignWssAgent:
         if not dest.is_relative_to(skill_dir_resolved):
             raise AgentActionError("Ruta SKILL.md invàlida.", code="PATH_TRAVERSAL", status_code=400)
         _write_atomic(dest, raw)
+        try:
+            mirror_skill = (self.config.disk_b / "09_copilot_ia" / "skills" / sid / "SKILL.md").resolve()
+            if mirror_skill.is_relative_to(self.config.disk_b):
+                _write_atomic(mirror_skill, raw)
+        except Exception:
+            pass
 
         written_assets: List[str] = []
         assets = payload.get("assets")
@@ -1091,6 +1126,14 @@ class SovereignWssAgent:
                 clean_rel, asset_dest = self._resolve_safe_asset_path(skill_dir_resolved, rel_key)
                 asset_dest.parent.mkdir(parents=True, exist_ok=True)
                 _write_atomic(asset_dest, asset_raw)
+                try:
+                    mirror_asset = (
+                        self.config.disk_b / "09_copilot_ia" / "skills" / sid / clean_rel
+                    ).resolve()
+                    if mirror_asset.is_relative_to(self.config.disk_b):
+                        _write_atomic(mirror_asset, asset_raw)
+                except Exception:
+                    pass
                 written_assets.append(clean_rel)
 
         return {
@@ -1129,10 +1172,12 @@ class SovereignWssAgent:
             ws_url,
             additional_headers=headers,
             max_size=MAX_WS_FRAME_BYTES,
-            ping_interval=None,
+            ping_interval=WS_PING_INTERVAL_SECONDS,
+            ping_timeout=WS_PING_TIMEOUT_SECONDS,
             open_timeout=15.0,
             close_timeout=5.0,
         ) as ws:
+            _enable_tcp_keepalive(ws)
             # 1. Rebre trama inicial `welcome` (sense descartar mai trames `request`/`ping` anticipades)
             early_messages: List[Dict[str, Any]] = []
             raw_welcome = await asyncio.wait_for(ws.recv(), timeout=10.0)
@@ -1228,14 +1273,39 @@ class SovereignWssAgent:
             for early_msg in early_messages:
                 await _dispatch_incoming(early_msg)
 
+            try:
+                hb_s = float(self.welcome.get("heartbeat_interval_s") or 25.0)
+            except (TypeError, ValueError):
+                hb_s = 25.0
+            idle_timeout_s = max(
+                RECV_IDLE_TIMEOUT_MIN_SECONDS, hb_s * 2.5 + RECV_IDLE_GRACE_SECONDS
+            )
+
             stop_waiter = asyncio.create_task(stop_event.wait())
             try:
                 while not stop_event.is_set():
                     recv_task = asyncio.create_task(ws.recv())
                     done, _ = await asyncio.wait(
                         {recv_task, stop_waiter},
+                        timeout=idle_timeout_s,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
+                    if not done:
+                        recv_task.cancel()
+                        await asyncio.gather(recv_task, return_exceptions=True)
+                        logger.warning(
+                            "Sense activitat ni heartbeat del servidor durant %.0fs (socket half-open). Forçant reconnexió WSS...",
+                            idle_timeout_s,
+                        )
+                        self.last_close_code = 4008
+                        try:
+                            await asyncio.wait_for(
+                                ws.close(code=4008, reason="Client watchdog timeout"),
+                                timeout=2.0,
+                            )
+                        except Exception:
+                            pass
+                        return 4008
                     if stop_waiter in done:
                         recv_task.cancel()
                         try:

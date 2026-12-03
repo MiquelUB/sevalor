@@ -201,6 +201,8 @@ export default function CopilotIAPage() {
   const [proposantSkill, setProposantSkill] = useState(false);
   const [feedbackConfig, setFeedbackConfig] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [feedbackSkill, setFeedbackSkill] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+  const [discInaccessibleError, setDiscInaccessibleError] = useState<string | null>(null);
+  const [harnessCarregatDelDisc, setHarnessCarregatDelDisc] = useState(false);
   const filesInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const harnessFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -261,10 +263,17 @@ export default function CopilotIAPage() {
   const carregarDades = async () => {
     setCarregantInicial(true);
     try {
+      let harnessErr: string | null = null;
       const [st, node, hResp, sResp, docs, clis, ots, memoList, alList] = await Promise.all([
         apiFetch<IaStatusResp>("/gestio/copilot/ia-status").catch(() => null),
         apiFetch<EstatNodeResp>("/gestio/copilot/estat-node").catch(() => null),
-        apiFetch<CopilotHarnessState>("/gestio/copilot/harness").catch(() => null),
+        apiFetch<CopilotHarnessState>("/gestio/copilot/harness").catch((err: unknown) => {
+          harnessErr =
+            err instanceof Error
+              ? err.message
+              : "No s'ha pogut contactar amb el disc sobirà a través del túnel WSS.";
+          return null;
+        }),
         apiFetch<CopilotSkillsListResp>("/gestio/copilot/skills").catch(() => null),
         apiFetch<RagDoc[]>("/gestio/copilot/rag/document").catch(() => []),
         apiFetch<ClientOpt[]>("/gestio/clients?limit=200").catch(() => []),
@@ -275,6 +284,8 @@ export default function CopilotIAPage() {
       setIaStatus(st);
       setEstatNode(node);
       if (hResp) {
+        setDiscInaccessibleError(null);
+        setHarnessCarregatDelDisc(true);
         const hw: "32GB" | "16GB" = hResp.hardware_profile === "16GB" ? "16GB" : "32GB";
         setHarness({
           exists: Boolean(hResp.exists),
@@ -291,6 +302,13 @@ export default function CopilotIAPage() {
           body: hResp.body || "",
         });
         setHarnessDirty(false);
+      } else {
+        setHarnessCarregatDelDisc(false);
+        setDiscInaccessibleError(
+          harnessErr ||
+            st?.error ||
+            "El túnel WSS de l'empresa està desconnectat i no s'ha pogut llegir el disc sobirà."
+        );
       }
       if (sResp) {
         const list = Array.isArray(sResp.skills) ? sResp.skills : [];
@@ -1042,8 +1060,36 @@ export default function CopilotIAPage() {
         </div>
       </div>
 
-      {/* Avís accionable si falta configurar el Prompt de l'Agent */}
-      {!carregantInicial && !copilotConfigurat && (
+      {/* Avís clar quan el túnel WSS està caigut (NO confondre amb Copilot desconfigurat!) */}
+      {!carregantInicial && (discInaccessibleError || estatNode?.estat === "TUNEL_OFFLINE") && (
+        <div className="p-4 rounded-2xl bg-rose-50 border border-rose-300 text-rose-950 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-rose-700 shrink-0 mt-0.5" />
+            <div>
+              <div className="text-sm font-bold">
+                Túnel WSS desconnectat — Disc sobirà i LM Studio temporalment inaccessibles
+              </div>
+              <p className="text-xs text-rose-900/90 mt-0.5">
+                El teu <span className="font-mono font-semibold">Copilot.md</span> i les teves skills{" "}
+                <span className="font-bold">NO s&apos;han perdut</span>: continuen desats al disc dur local de l&apos;empresa i es carregaran automàticament en reconnectar l&apos;agent WSS.
+                {discInaccessibleError ? ` (${discInaccessibleError})` : ""}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={carregarDades}
+            disabled={carregantInicial}
+            className="px-4 py-2 rounded-xl bg-rose-700 text-white text-xs font-bold hover:opacity-90 shrink-0 inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${carregantInicial ? "animate-spin" : ""}`} />
+            <span>Reintentar Connexió</span>
+          </button>
+        </div>
+      )}
+
+      {/* Avís accionable NOMÉS si el disc sobirà ha respost i realment falta Copilot.md */}
+      {!carregantInicial && harnessCarregatDelDisc && !discInaccessibleError && !copilotConfigurat && (
         <div className="p-4 rounded-2xl bg-amber-50 border border-amber-300 text-amber-950 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-start gap-3">
             <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
@@ -1076,7 +1122,10 @@ export default function CopilotIAPage() {
             { id: "XAT", label: "Xat Multi-Agent", icon: Bot },
             {
               id: "CONFIG",
-              label: copilotConfigurat ? "Configuració Agent" : "Configuració Agent (Pendent)",
+              label:
+                harnessCarregatDelDisc && !copilotConfigurat
+                  ? "Configuració Agent (Pendent)"
+                  : "Configuració Agent",
               icon: Settings2,
             },
             { id: "RAG", label: `Base Coneixement RAG (${ragDocs.length})`, icon: Layers },

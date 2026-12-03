@@ -527,3 +527,84 @@ async def test_fase2_zero_cursa_welcome_i_rpc_concurrent_en_connectar(
                     task.cancel()
     finally:
         await _cleanup_empresa(emp_id)
+
+
+@pytest.mark.asyncio
+async def test_f2_10_client_watchdog_detecta_socket_half_open_i_mirall_copilot_disc_b(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verifica el watchdog de socket half-open (retorna 4008 sense penjar-se) i el mirall Disc B de Copilot.md/skills."""
+    import websockets
+
+    disk_a = tmp_path / "disc_a"
+    disk_b = tmp_path / "disc_b"
+    emp_id = str(uuid.uuid4())
+    cfg = cva.AgentConfig(
+        server_url="http://127.0.0.1:9999",
+        role="EMPRESA",
+        empresa_id=emp_id,
+        vault_token="svlt_watchdog_test",
+        disk_a=disk_a,
+        disk_b=disk_b,
+        local_llm_url="http://127.0.0.1:1234",
+    )
+    agent = cva.SovereignWssAgent(cfg)
+    agent.init_folders()
+
+    # 1. Mirall automàtic a Disc B en escriure Copilot.md i SKILL.md
+    res_h = agent.action_copilot_write_harness({"content": "---\nversion: 4\n---\n# Harness test\n"})
+    assert res_h["status"] == "OK"
+    assert (disk_a / "09_copilot_ia" / "prompt_sistema" / "Copilot.md").is_file()
+    assert (disk_b / "09_copilot_ia" / "prompt_sistema" / "Copilot.md").is_file()
+
+    res_s = agent.action_copilot_write_skill(
+        {
+            "skill_id": "planificacio_equip",
+            "content": "---\nid: planificacio_equip\ntipus: operativa\n---\n# Skill\n",
+            "assets": {"exemples/resum.md": "# Exemple\n"},
+        }
+    )
+    assert res_s["status"] == "OK"
+    assert (disk_b / "09_copilot_ia" / "skills" / "planificacio_equip" / "SKILL.md").is_file()
+    assert (
+        disk_b / "09_copilot_ia" / "skills" / "planificacio_equip" / "exemples" / "resum.md"
+    ).is_file()
+
+    # 2. Servidor WSS silenciós (simula NAT/sleep half-open sense enviar heartbeats): el watchdog talla amb 4008
+    monkeypatch.setattr(cva, "RECV_IDLE_TIMEOUT_MIN_SECONDS", 0.35)
+    monkeypatch.setattr(cva, "RECV_IDLE_GRACE_SECONDS", 0.2)
+    monkeypatch.setattr(cva, "WS_PING_INTERVAL_SECONDS", 60.0)
+
+    async def _silent_server(ws):
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "welcome",
+                    "target_key": f"empresa:{emp_id}",
+                    "role": "EMPRESA",
+                    "heartbeat_interval_s": 0.05,
+                }
+            )
+        )
+        # Consumir `hello` i quedar-se mut sense enviar pings ni tancar el TCP fins que el client tanqui
+        await ws.recv()
+        await ws.wait_closed()
+
+    async with websockets.serve(_silent_server, "127.0.0.1", 0) as srv:
+        port = srv.sockets[0].getsockname()[1]
+        cfg_live = cva.AgentConfig(
+            server_url=f"http://127.0.0.1:{port}",
+            role="EMPRESA",
+            empresa_id=emp_id,
+            vault_token="svlt_watchdog_test",
+            disk_a=disk_a,
+            disk_b=disk_b,
+            local_llm_url="http://127.0.0.1:1234",
+        )
+        agent_live = cva.SovereignWssAgent(cfg_live)
+        stop_ev = asyncio.Event()
+        code = await asyncio.wait_for(agent_live._run_single_session(stop_ev), timeout=3.0)
+        assert code == 4008
+        assert agent_live.last_close_code == 4008
+
