@@ -465,6 +465,46 @@ function fmtHMS(seg: number): string {
   return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
 }
 
+interface BaremaCfgOT {
+  preu_hora_standard_eur?: number | null;
+  tarifa_urgencia_eur?: number | null;
+  suplement_desplacament_eur?: number | null;
+  marge_materials_defecte_pct?: number | null;
+}
+
+interface EinaTarifaDraft {
+  quantitat: string;
+  unitat: "h" | "dia" | "ut";
+  cost_eur: string;
+}
+
+function r2OT(val: number): number {
+  return Math.round((val + Number.EPSILON) * 100) / 100;
+}
+
+function resoldrePvpArticleOT(art: any, baremaCfg?: BaremaCfgOT | null): number {
+  if (!art) return 0;
+  const pvp = Number(art.preu_venda || 0);
+  if (pvp > 0) return r2OT(pvp);
+  const cost = Number(art.pmp_actual ?? art.preu_cost_mitja ?? art.preu_cost ?? 0);
+  if (cost > 0) {
+    const margeArt = Number(art.marge_guanys || 0);
+    const margeBarema = Number(baremaCfg?.marge_materials_defecte_pct || 0);
+    const margeEff = margeArt > 0 ? margeArt : margeBarema;
+    return r2OT(cost * (1 + margeEff / 100));
+  }
+  return 0;
+}
+
+function resoldrePreuKmVehicleOT(veh: any): number {
+  if (!veh) return 0.45;
+  const pExces = Number(veh.preu_km_exces_eur || 0);
+  if (pExces > 0) return r2OT(pExces);
+  const cKm = Number(veh.cost_per_km_eur || 0);
+  if (cKm > 0) return r2OT(cKm);
+  return 0.45;
+}
+
 export function Fulla360OTModal({
   mode,
   isOpen = true,
@@ -591,6 +631,8 @@ export function Fulla360OTModal({
   const [kmImputatsInput, setKmImputatsInput] = useState<string>(
     initialFeina?.km_imputats ? String(initialFeina.km_imputats) : "0"
   );
+  const [preuKmInput, setPreuKmInput] = useState<string>("");
+  const [baremaConfig, setBaremaConfig] = useState<BaremaCfgOT | null>(null);
   const [importPressupostatNet, setImportPressupostatNet] = useState<number>(
     Number(initialFeina?.import_pressupostat_net ?? initialPressupost?.base_imposable ?? 0)
   );
@@ -616,6 +658,7 @@ export function Fulla360OTModal({
 
   // Eines en Custòdia
   const [selectedEinaIds, setSelectedEinaIds] = useState<string[]>([]);
+  const [einaTarifes, setEinaTarifes] = useState<Record<string, EinaTarifaDraft>>({});
   const [unmatchedPressupostEines, setUnmatchedPressupostEines] = useState<string[]>([]);
   const [cercaEina, setCercaEina] = useState<string>("");
   const [selectedEina, setSelectedEina] = useState<any | null>(null);
@@ -688,6 +731,9 @@ export function Fulla360OTModal({
       const kmVal = Number(data.vehicle?.km_imputats ?? data.resum_comercial?.km_imputats ?? 0);
       setKmConcEdit(String(kmVal));
       setKmImputatsInput(String(kmVal));
+      if (data.vehicle?.preu_km_facturable != null && Number(data.vehicle.preu_km_facturable) > 0) {
+        setPreuKmInput((prev) => prev.trim() ? prev : String(Number(data.vehicle?.preu_km_facturable)));
+      }
       if (
         data.resum_comercial?.preu_venda_hora_aplicat != null &&
         Number(data.resum_comercial.preu_venda_hora_aplicat) > 0
@@ -806,6 +852,7 @@ export function Fulla360OTModal({
             Boolean(empresaCfg?.feature_copilot_ia === true && empresaCfg?.node_ia_actiu === true)
           );
 
+          setBaremaConfig(baremaCfg || null);
           const baremaRate =
             baremaCfg?.preu_hora_standard_eur != null
               ? Number(baremaCfg.preu_hora_standard_eur)
@@ -885,7 +932,9 @@ export function Fulla360OTModal({
                     quantitat_prevista: Number(lp.quantitat_prevista) || 1,
                     unitat_mesura: lp.unitat_mesura || artDef?.unitat_mesura || "UNITAT",
                     preu_venda_unitari: Number(
-                      lp.preu_venda_unitari ?? artDef?.preu_venda ?? 0
+                      lp.preu_venda_unitari && Number(lp.preu_venda_unitari) > 0
+                        ? lp.preu_venda_unitari
+                        : resoldrePvpArticleOT(artDef, baremaCfg)
                     ),
                     preu_cost_pmp: pmp,
                     estoc_disponible: Number(
@@ -1030,7 +1079,9 @@ export function Fulla360OTModal({
                     quantitat_prevista: qt,
                     unitat_mesura: matchedArt.unitat_mesura || "UNITAT",
                     preu_venda_unitari: Number(
-                      lin.preu_unitari > 0 ? lin.preu_unitari : matchedArt.preu_venda ?? 0
+                      lin.preu_unitari > 0
+                        ? lin.preu_unitari
+                        : resoldrePvpArticleOT(matchedArt, baremaCfg)
                     ),
                     preu_cost_pmp: Number(
                       matchedArt.preu_cost_mitja || matchedArt.preu_cost || 0
@@ -1124,6 +1175,27 @@ export function Fulla360OTModal({
             }
             setPreuHoraInput(rateFinal > 0 ? String(rateFinal) : "");
             setKmImputatsInput(String(Math.round(kmSum)));
+            const preuKmPres =
+              slots.length > 0 && slots[0].preu_km != null && Number(slots[0].preu_km) > 0
+                ? Number(slots[0].preu_km)
+                : presFull.desplacament_preu_km != null && Number(presFull.desplacament_preu_km) > 0
+                  ? Number(presFull.desplacament_preu_km)
+                  : 0;
+            if (preuKmPres > 0) {
+              setPreuKmInput(String(preuKmPres));
+            }
+            const nextEinaTarifes: Record<string, EinaTarifaDraft> = {};
+            for (const er of presFull.eines_resum || []) {
+              if (er.id && resolvedEinaIds.includes(er.id)) {
+                const u = er.unitat === "h" || er.unitat === "dia" || er.unitat === "ut" ? er.unitat : "ut";
+                nextEinaTarifes[er.id] = {
+                  quantitat: er.quantitat != null ? String(er.quantitat) : "1",
+                  unitat: u,
+                  cost_eur: er.cost_eur != null ? String(er.cost_eur) : "",
+                };
+              }
+            }
+            setEinaTarifes(nextEinaTarifes);
             setImportPressupostatNet(Number(presFull.base_imposable || presFull.total || 0));
             setImportPressupostatBrut(Number(presFull.total || 0));
             setLiniesPicking(Array.from(pickingAgg.values()));
@@ -1349,8 +1421,39 @@ export function Fulla360OTModal({
         ? Number(conc.resum_intern.cost_flota_real)
         : Math.round(km * costKmVeh * 100) / 100;
 
+    const preuKmEfectiu = Math.max(
+      0,
+      preuKmInput.trim() !== ""
+        ? parseFloat(preuKmInput.replace(",", ".")) || 0
+        : conc?.vehicle?.preu_km_facturable != null && Number(conc.vehicle.preu_km_facturable) > 0
+          ? Number(conc.vehicle.preu_km_facturable)
+          : resoldrePreuKmVehicleOT(selectedVehicleObj)
+    );
+    const tarifaDiariaVeh = Number(selectedVehicleObj?.tarifa_diaria_eur || 0);
+    const suplementDespBarema = Number(baremaConfig?.suplement_desplacament_eur || 0);
+    const desplacamentPvp =
+      isExistingOT && conc?.resum_comercial?.valor_desplacament_pvp != null
+        ? Number(conc.resum_comercial.valor_desplacament_pvp)
+        : km > 0
+          ? r2OT(km * preuKmEfectiu)
+          : formData.vehicle_id && tarifaDiariaVeh > 0
+            ? r2OT(tarifaDiariaVeh)
+            : (formData.vehicle_id || km > 0) && suplementDespBarema > 0
+              ? r2OT(suplementDespBarema)
+              : 0;
+
+    const einesPvp = r2OT(
+      selectedEinaIds.reduce((sum, eid) => {
+        const t = einaTarifes[eid];
+        if (!t) return sum;
+        const q = Math.max(0, parseFloat((t.quantitat || "1").replace(",", ".")) || 0);
+        const p = Math.max(0, parseFloat((t.cost_eur || "0").replace(",", ".")) || 0);
+        return sum + q * p;
+      }, 0)
+    );
+
     const tiquetsCamp = Number(conc?.tiquets?.import_total ?? 0);
-    const totalPrevistPvp = Math.round((maObraPrevPvp + materialsPvp) * 100) / 100;
+    const totalPrevistPvp = r2OT(maObraPrevPvp + materialsPvp + desplacamentPvp + einesPvp);
     const baseIngressos =
       importPressupostatNet > 0
         ? importPressupostatNet
@@ -1366,6 +1469,9 @@ export function Fulla360OTModal({
       hReal,
       ratePvp,
       km,
+      preuKmEfectiu,
+      desplacamentPvp,
+      einesPvp,
       maObraPrevPvp,
       maObraRealPvp,
       materialsPvp,
@@ -1383,10 +1489,16 @@ export function Fulla360OTModal({
     horesPrevistes,
     preuHoraInput,
     kmImputatsInput,
+    preuKmInput,
     liniesPicking,
+    selectedEinaIds,
+    einaTarifes,
     selectedCapObj,
     selectedVehicleObj,
+    formData.vehicle_id,
+    baremaConfig,
     importPressupostatNet,
+    isExistingOT,
     conc,
     loadedFeina,
   ]);
@@ -1456,11 +1568,18 @@ export function Fulla360OTModal({
     const estocDisp = Number(
       selectedArticle.estoc_disponible ?? selectedArticle.estoc_real ?? 0
     );
+    const pvpUnit = resoldrePvpArticleOT(selectedArticle, baremaConfig);
     const existingIdx = liniesPicking.findIndex((l) => l.article_id === selectedArticle.id);
     if (existingIdx >= 0) {
       setLiniesPicking((prev) =>
         prev.map((l, i) =>
-          i === existingIdx ? { ...l, quantitat_prevista: l.quantitat_prevista + currentQty } : l
+          i === existingIdx
+            ? {
+                ...l,
+                quantitat_prevista: l.quantitat_prevista + currentQty,
+                preu_venda_unitari: l.preu_venda_unitari > 0 ? l.preu_venda_unitari : pvpUnit,
+              }
+            : l
         )
       );
     } else {
@@ -1472,8 +1591,8 @@ export function Fulla360OTModal({
           referencia_inventari: selectedArticle.referencia_inventari || "S/REF",
           quantitat_prevista: currentQty,
           unitat_mesura: selectedArticle.unitat_mesura || "UNITAT",
-          preu_venda_unitari: Number(selectedArticle.preu_venda || 0),
-          preu_cost_pmp: Number(selectedArticle.preu_cost_mitja || selectedArticle.preu_cost || 0),
+          preu_venda_unitari: pvpUnit,
+          preu_cost_pmp: Number(selectedArticle.pmp_actual ?? selectedArticle.preu_cost_mitja ?? selectedArticle.preu_cost ?? 0),
           estoc_disponible: estocDisp,
           magatzem_id: selectedMagatzemId || null,
         },
@@ -1487,6 +1606,13 @@ export function Fulla360OTModal({
     if (novaQ <= 0) return;
     setLiniesPicking((prev) =>
       prev.map((l) => (l.article_id === articleId ? { ...l, quantitat_prevista: novaQ } : l))
+    );
+  };
+
+  const updatePreuPicking = (articleId: string, nouPreu: number) => {
+    if (Number.isNaN(nouPreu) || nouPreu < 0) return;
+    setLiniesPicking((prev) =>
+      prev.map((l) => (l.article_id === articleId ? { ...l, preu_venda_unitari: nouPreu } : l))
     );
   };
 
@@ -1504,12 +1630,75 @@ export function Fulla360OTModal({
   const addEina = () => {
     if (!selectedEina || selectedEinaIds.includes(selectedEina.id)) return;
     setSelectedEinaIds((prev) => [...prev, selectedEina.id]);
+    setEinaTarifes((prev) => ({
+      ...prev,
+      [selectedEina.id]: prev[selectedEina.id] || { quantitat: "1", unitat: "ut", cost_eur: "" },
+    }));
     setSelectedEina(null);
     setCercaEina("");
   };
 
+  const updateEinaTarifa = (einaId: string, patch: Partial<EinaTarifaDraft>) => {
+    setEinaTarifes((prev) => {
+      const cur = prev[einaId] || { quantitat: "1", unitat: "ut", cost_eur: "" };
+      return { ...prev, [einaId]: { ...cur, ...patch } };
+    });
+  };
+
   const removeEina = (einaId: string) => {
     setSelectedEinaIds((prev) => prev.filter((id) => id !== einaId));
+    setEinaTarifes((prev) => {
+      const next = { ...prev };
+      delete next[einaId];
+      return next;
+    });
+  };
+
+  const recollirMaterialsOT = (): PickingLiniaForm[] => {
+    const map = new Map<string, PickingLiniaForm>();
+    for (const l of liniesPicking) {
+      const artDef = articles.find((a) => a.id === l.article_id);
+      const pvp =
+        l.preu_venda_unitari > 0
+          ? l.preu_venda_unitari
+          : resoldrePvpArticleOT(artDef, baremaConfig);
+      map.set(l.article_id, { ...l, preu_venda_unitari: pvp });
+    }
+    if (selectedArticle && currentQty > 0) {
+      const prev = map.get(selectedArticle.id);
+      const pvp = resoldrePvpArticleOT(selectedArticle, baremaConfig);
+      if (prev) {
+        map.set(selectedArticle.id, {
+          ...prev,
+          quantitat_prevista: prev.quantitat_prevista + currentQty,
+          preu_venda_unitari: prev.preu_venda_unitari > 0 ? prev.preu_venda_unitari : pvp,
+        });
+      } else {
+        map.set(selectedArticle.id, {
+          article_id: selectedArticle.id,
+          article_nom: selectedArticle.nom,
+          referencia_inventari: selectedArticle.referencia_inventari || "S/REF",
+          quantitat_prevista: currentQty,
+          unitat_mesura: selectedArticle.unitat_mesura || "UNITAT",
+          preu_venda_unitari: pvp,
+          preu_cost_pmp: Number(
+            selectedArticle.pmp_actual ?? selectedArticle.preu_cost_mitja ?? selectedArticle.preu_cost ?? 0
+          ),
+          estoc_disponible: Number(
+            selectedArticle.estoc_disponible ?? selectedArticle.estoc_real ?? 0
+          ),
+          magatzem_id: selectedMagatzemId || null,
+        });
+      }
+    }
+    return Array.from(map.values());
+  };
+
+  const recollirEinesOT = (): string[] => {
+    if (selectedEina && !selectedEinaIds.includes(selectedEina.id)) {
+      return [...selectedEinaIds, selectedEina.id];
+    }
+    return [...selectedEinaIds];
   };
 
   // Main form submission (handles CREATE, FROM_PRESSUPOST, and EDIT/VIEW_360 save!)
@@ -1677,6 +1866,9 @@ export function Fulla360OTModal({
         return;
       }
 
+      const materialsOT = recollirMaterialsOT();
+      const einesOT = recollirEinesOT();
+
       // CREATE new OT
       const createPayload = {
         codi: formData.codi.trim(),
@@ -1701,11 +1893,11 @@ export function Fulla360OTModal({
         operaris_ids: allOperarisIds.length > 0 ? allOperarisIds : null,
         latitud: geo.lat,
         longitud: geo.lng,
-        eina_ids: selectedEinaIds.length > 0 ? selectedEinaIds : null,
+        eina_ids: einesOT.length > 0 ? einesOT : null,
         magatzem_id: selectedMagatzemId || null,
         linies_picking:
-          liniesPicking.length > 0
-            ? liniesPicking.map((l) => ({
+          materialsOT.length > 0
+            ? materialsOT.map((l) => ({
                 article_id: l.article_id,
                 quantitat_prevista: Number(l.quantitat_prevista),
                 magatzem_id: l.magatzem_id || selectedMagatzemId || null,
@@ -1733,6 +1925,199 @@ export function Fulla360OTModal({
     }
   };
 
+  const buildPayloadPressupostDesDeOT = (
+    baseLinies?: any[],
+    extraEinaIds?: string[],
+    overrideVehicleId?: string
+  ) => {
+    const liniesOut: any[] = baseLinies ? [...baseLinies] : [];
+    const materialsOT = recollirMaterialsOT();
+    const einesOT = Array.from(new Set([...recollirEinesOT(), ...(extraEinaIds || [])])).filter(
+      Boolean
+    );
+
+    const teMaObra = liniesOut.some(
+      (l) => String(l.tipus_linia || "").toUpperCase() === "MA_OBRA" || Boolean(l.operari_id)
+    );
+    const hPrev = parseFloat(horesPrevistes);
+    const rate = parseFloat(preuHoraInput);
+    if (!teMaObra && !Number.isNaN(hPrev) && hPrev > 0) {
+      const capNom = selectedCapObj
+        ? `${selectedCapObj.nom || ""} ${selectedCapObj.cognoms || ""}`.trim()
+        : "";
+      liniesOut.push({
+        operari_id: formData.cap_de_colla_id || undefined,
+        seccio: "Mà d'obra i instal·lació",
+        tipus_linia: "MA_OBRA",
+        concepte: capNom ? `Mà d'obra — ${capNom}` : "Mà d'obra tècnica especialitzada",
+        detall: `${hPrev} h de servei tècnic`,
+        quantitat: hPrev,
+        preu_unitari: !Number.isNaN(rate) && rate >= 0 ? rate : 0,
+        descompte_pct: 0,
+        tipus_iva: 21,
+      });
+    }
+
+    const existingArtIds = new Set(
+      liniesOut.map((l) => (l.article_id ? String(l.article_id) : "")).filter(Boolean)
+    );
+    for (const l of materialsOT) {
+      if (existingArtIds.has(l.article_id)) continue;
+      liniesOut.push({
+        article_id: l.article_id,
+        seccio: "Materials i subministraments",
+        tipus_linia: "MATERIAL",
+        concepte: `[${l.referencia_inventari}] ${l.article_nom}`.slice(0, 200),
+        detall: l.unitat_mesura ? `Unitat: ${l.unitat_mesura}` : undefined,
+        quantitat: l.quantitat_prevista,
+        preu_unitari: l.preu_venda_unitari,
+        descompte_pct: 0,
+        tipus_iva: 21,
+      });
+    }
+
+    const effVehId = overrideVehicleId || formData.vehicle_id || "";
+    const vehObj = vehicles.find((v) => v.id === effVehId) || null;
+    const vehLabel = vehObj
+      ? [vehObj.matricula, vehObj.marca, vehObj.model].filter(Boolean).join(" · ")
+      : "";
+    const kmVal = Math.max(0, parseFloat((kmImputatsInput || "0").replace(",", ".")) || 0);
+    const preuKmEff =
+      preuKmInput.trim() !== ""
+        ? Math.max(0, parseFloat(preuKmInput.replace(",", ".")) || 0)
+        : resoldrePreuKmVehicleOT(vehObj);
+    const tarifaDiariaVeh = Number(vehObj?.tarifa_diaria_eur || 0);
+    const suplementDespBarema = Number(baremaConfig?.suplement_desplacament_eur || 0);
+
+    const teDesplacament = liniesOut.some((l) => {
+      const t = String(l.tipus_linia || "").toUpperCase();
+      return t === "DESPLACAMENT" || t === "MAQUINARIA";
+    });
+    let impFixFinal: number | undefined;
+    if (!teDesplacament) {
+      if (kmVal > 0) {
+        liniesOut.push({
+          vehicle_id: effVehId || undefined,
+          seccio: "Desplaçament i vehicle",
+          tipus_linia: "DESPLACAMENT",
+          concepte: vehLabel ? `Desplaçament (${vehLabel})` : "Desplaçament i transport",
+          detall: `${kmVal} km a ${preuKmEff.toFixed(2)} €/km`,
+          quantitat: kmVal,
+          preu_unitari: preuKmEff,
+          descompte_pct: 0,
+          tipus_iva: 21,
+        });
+      } else if (effVehId && (tarifaDiariaVeh > 0 || suplementDespBarema > 0)) {
+        const impVeh = r2OT(tarifaDiariaVeh > 0 ? tarifaDiariaVeh : suplementDespBarema);
+        impFixFinal = impVeh;
+        const tipusVeh =
+          String(vehObj?.tipus || "").toUpperCase() === "MAQUINARIA"
+            ? "MAQUINARIA"
+            : "DESPLACAMENT";
+        liniesOut.push({
+          vehicle_id: effVehId,
+          seccio: "Desplaçament i vehicle",
+          tipus_linia: tipusVeh,
+          concepte: vehLabel
+            ? `Ús de vehicle / maquinària (${vehLabel})`
+            : "Desplaçament tècnic",
+          quantitat: 1,
+          preu_unitari: impVeh,
+          descompte_pct: 0,
+          tipus_iva: 21,
+        });
+      }
+    }
+
+    const existingEinaIds = new Set(
+      liniesOut.map((l) => (l.eina_id ? String(l.eina_id) : "")).filter(Boolean)
+    );
+    const einesAssignadesPayload: Array<{
+      id: string;
+      nom: string;
+      model?: string | null;
+      numero_serie?: string | null;
+      quantitat: number;
+      unitat: string;
+      cost_eur: number | null;
+    }> = [];
+    for (const eid of einesOT) {
+      const eDef =
+        eines.find((e) => e.id === eid) ||
+        conc?.eines?.find((e) => e.id === eid) ||
+        loadedFeina?.eines?.find((e) => e.id === eid);
+      const t = einaTarifes[eid];
+      const qtE = Math.max(0.01, parseFloat((t?.quantitat || "1").replace(",", ".")) || 1);
+      const unitE = t?.unitat || "ut";
+      const costNum =
+        t?.cost_eur && t.cost_eur.trim() !== ""
+          ? Math.max(0, parseFloat(t.cost_eur.replace(",", ".")) || 0)
+          : 0;
+      const nomE = eDef?.nom || "Eina en custòdia";
+      einesAssignadesPayload.push({
+        id: eid,
+        nom: nomE,
+        model: eDef?.model || null,
+        numero_serie: eDef?.numero_serie || null,
+        quantitat: qtE,
+        unitat: unitE,
+        cost_eur: costNum > 0 ? costNum : null,
+      });
+      if (!existingEinaIds.has(eid)) {
+        const detParts = [
+          eDef?.model || null,
+          eDef?.numero_serie ? `S/N ${eDef.numero_serie}` : null,
+          `Unitat: ${unitE}`,
+        ].filter(Boolean);
+        liniesOut.push({
+          eina_id: eid,
+          seccio: "Eines i maquinària",
+          tipus_linia: "EINA",
+          concepte: `Ús d'eina / maquinària: ${nomE}`.slice(0, 200),
+          detall: detParts.join(" · "),
+          quantitat: qtE,
+          preu_unitari: costNum,
+          descompte_pct: 0,
+          tipus_iva: 21,
+        });
+      }
+    }
+
+    const vehiclesSlotsPayload =
+      effVehId || kmVal > 0 || impFixFinal
+        ? [
+            {
+              vehicle_id: effVehId || undefined,
+              vehicle_nom: vehLabel || undefined,
+              km: kmVal > 0 ? kmVal : undefined,
+              preu_km: kmVal > 0 ? preuKmEff : undefined,
+              import_fix: impFixFinal,
+            },
+          ]
+        : undefined;
+
+    const totalCalc = liniesOut.reduce(
+      (acc, l) =>
+        acc +
+        Number(l.preu_unitari || 0) *
+          Number(l.quantitat || 1) *
+          (1 + Number(l.tipus_iva ?? 21) / 100),
+      0
+    );
+
+    return {
+      liniesOut,
+      einesOT,
+      einesAssignadesPayload,
+      effVehId,
+      kmVal,
+      preuKmEff,
+      impFixFinal,
+      vehiclesSlotsPayload,
+      totalCalc: r2OT(totalCalc),
+    };
+  };
+
   // Constitutional Triple Button: Create manual budget from current OT sheet
   const handleGenerarPressupost = async () => {
     setModalFeedback(null);
@@ -1740,41 +2125,22 @@ export function Fulla360OTModal({
       setModalFeedback({ type: "err", text: "Selecciona un client abans de generar el pressupost." });
       return;
     }
-    const liniesPayload: any[] = [];
-    const hPrev = parseFloat(horesPrevistes);
-    const rate = parseFloat(preuHoraInput);
-    if (!Number.isNaN(hPrev) && hPrev > 0) {
-      liniesPayload.push({
-        seccio: "Mà d'obra i instal·lació",
-        tipus_linia: "MA_OBRA",
-        concepte: "Mà d'obra tècnica especialitzada",
-        quantitat: hPrev,
-        preu_unitari: !Number.isNaN(rate) && rate >= 0 ? rate : 0,
-        descompte_pct: 0,
-        tipus_iva: 21,
-      });
-    }
-    for (const l of liniesPicking) {
-      liniesPayload.push({
-        article_id: l.article_id,
-        seccio: "Materials i subministraments",
-        tipus_linia: "MATERIAL",
-        concepte: `[${l.referencia_inventari}] ${l.article_nom}`,
-        quantitat: l.quantitat_prevista,
-        preu_unitari: l.preu_venda_unitari,
-        descompte_pct: 0,
-        tipus_iva: 21,
-      });
-    }
-    const totalCalc = liniesPayload.reduce(
-      (acc, l) => acc + l.preu_unitari * l.quantitat * (1 + l.tipus_iva / 100),
-      0
-    );
+    const {
+      liniesOut,
+      einesOT,
+      einesAssignadesPayload,
+      effVehId,
+      kmVal,
+      preuKmEff,
+      impFixFinal,
+      vehiclesSlotsPayload,
+      totalCalc,
+    } = buildPayloadPressupostDesDeOT();
+
     setPressupostLoading(true);
     try {
       const suffix = Date.now().toString().slice(-4);
       const numero = `PRE-${formData.codi}-${suffix}`.slice(0, 30);
-      const kmVal = parseInt(kmImputatsInput || "0", 10) || 0;
       const created = await apiFetch<any>("/gestio/pressupostos", {
         method: "POST",
         body: JSON.stringify({
@@ -1784,11 +2150,16 @@ export function Fulla360OTModal({
           descripcio: formData.descripcio.trim() || undefined,
           finca_id: formData.finca_id || undefined,
           adreca_obra: formData.adreca.trim() || undefined,
-          vehicle_id: formData.vehicle_id || undefined,
+          vehicle_id: effVehId || undefined,
           desplacament_km: kmVal > 0 ? kmVal : undefined,
-          eines_ids: selectedEinaIds.length > 0 ? selectedEinaIds : undefined,
-          total: Number(totalCalc.toFixed(2)),
-          linies: liniesPayload.length > 0 ? liniesPayload : undefined,
+          desplacament_preu_km: kmVal > 0 ? preuKmEff : undefined,
+          desplacament_import_fix: impFixFinal,
+          vehicles_desplacaments: vehiclesSlotsPayload,
+          eines_ids: einesOT.length > 0 ? einesOT : undefined,
+          eines_assignades: einesAssignadesPayload.length > 0 ? einesAssignadesPayload : undefined,
+          total: totalCalc,
+          linies: liniesOut.length > 0 ? liniesOut : undefined,
+          autocompletar_tarifes_ot: true,
         }),
       });
       setModalFeedback({
@@ -1859,6 +2230,35 @@ export function Fulla360OTModal({
           setHoresPrevistes(String(d.hores_proposades));
         }
         if (
+          liniesPicking.length === 0 &&
+          Array.isArray(d.linies) &&
+          d.linies.length > 0
+        ) {
+          const matLines: PickingLiniaForm[] = [];
+          for (const dl of d.linies) {
+            if (!dl?.article_id) continue;
+            const artDef = articles.find((a) => a.id === dl.article_id);
+            if (!artDef) continue;
+            matLines.push({
+              article_id: artDef.id,
+              article_nom: artDef.nom,
+              referencia_inventari: artDef.referencia_inventari || "S/REF",
+              quantitat_prevista: Math.max(0.001, Number(dl.quantitat || 1)),
+              unitat_mesura: artDef.unitat_mesura || "UNITAT",
+              preu_venda_unitari:
+                dl.preu_unitari != null && Number(dl.preu_unitari) > 0
+                  ? Number(dl.preu_unitari)
+                  : resoldrePvpArticleOT(artDef, baremaConfig),
+              preu_cost_pmp: Number(artDef.pmp_actual ?? artDef.preu_cost_mitja ?? artDef.preu_cost ?? 0),
+              estoc_disponible: Number(artDef.estoc_disponible ?? artDef.estoc_real ?? 0),
+              magatzem_id: selectedMagatzemId || null,
+            });
+          }
+          if (matLines.length > 0) {
+            setLiniesPicking(matLines);
+          }
+        }
+        if (
           selectedEinaIds.length === 0 &&
           Array.isArray(d.eines_proposades) &&
           d.eines_proposades.length > 0
@@ -1904,10 +2304,22 @@ export function Fulla360OTModal({
         descompte_pct: 0,
         tipus_iva: 21,
       }));
-      const einesFinals =
-        selectedEinaIds.length > 0
-          ? selectedEinaIds
-          : (iaDraft.eines_proposades || []).map((e) => e.id).filter(Boolean);
+      const extraEines = (iaDraft.eines_proposades || []).map((e) => e.id).filter(Boolean);
+      const {
+        liniesOut,
+        einesOT,
+        einesAssignadesPayload,
+        effVehId,
+        kmVal,
+        preuKmEff,
+        impFixFinal,
+        vehiclesSlotsPayload,
+        totalCalc,
+      } = buildPayloadPressupostDesDeOT(
+        liniesIa,
+        extraEines,
+        formData.vehicle_id || iaDraft.vehicle_proposat?.id || ""
+      );
       const created = await apiFetch<any>("/gestio/pressupostos", {
         method: "POST",
         body: JSON.stringify({
@@ -1917,12 +2329,18 @@ export function Fulla360OTModal({
           descripcio: iaDraft.resum_tecnic || formData.descripcio.trim() || undefined,
           finca_id: formData.finca_id || undefined,
           adreca_obra: formData.adreca.trim() || undefined,
-          vehicle_id: formData.vehicle_id || iaDraft.vehicle_proposat?.id || undefined,
-          eines_ids: einesFinals.length > 0 ? einesFinals : undefined,
+          vehicle_id: effVehId || undefined,
+          desplacament_km: kmVal > 0 ? kmVal : undefined,
+          desplacament_preu_km: kmVal > 0 ? preuKmEff : undefined,
+          desplacament_import_fix: impFixFinal,
+          vehicles_desplacaments: vehiclesSlotsPayload,
+          eines_ids: einesOT.length > 0 ? einesOT : undefined,
+          eines_assignades: einesAssignadesPayload.length > 0 ? einesAssignadesPayload : undefined,
           termini_execucio: iaDraft.termini_execucio || undefined,
           notes_exclusions: iaDraft.notes_exclusions || undefined,
-          total: Number(iaDraft.total_estimat ?? 0),
-          linies: liniesIa.length > 0 ? liniesIa : undefined,
+          total: totalCalc > 0 ? totalCalc : Number(iaDraft.total_estimat ?? 0),
+          linies: liniesOut.length > 0 ? liniesOut : undefined,
+          autocompletar_tarifes_ot: true,
         }),
       });
       setModalFeedback({
@@ -2657,7 +3075,7 @@ export function Fulla360OTModal({
                                       </div>
                                       <div className="text-right shrink-0 font-mono text-[11px]">
                                         <span className="text-secondary font-bold">
-                                          {Number(art.preu_venda || 0).toFixed(2)} €
+                                          {resoldrePvpArticleOT(art, baremaConfig).toFixed(2)} €
                                         </span>
                                         <span className="block text-[10px] text-on-surface-variant">
                                           Disp: {Number(art.estoc_disponible ?? art.estoc_real ?? 0)}{" "}
@@ -2684,7 +3102,7 @@ export function Fulla360OTModal({
                               [{selectedArticle.referencia_inventari}] {selectedArticle.nom}
                             </p>
                             <p className="text-[10px] font-mono text-on-surface-variant">
-                              PVP: {Number(selectedArticle.preu_venda || 0).toFixed(2)} €/{selectedArticle.unitat_mesura} · Estoc:{" "}
+                              PVP: {resoldrePvpArticleOT(selectedArticle, baremaConfig).toFixed(2)} €/{selectedArticle.unitat_mesura} · Estoc:{" "}
                               {Number(selectedArticle.estoc_disponible ?? selectedArticle.estoc_real ?? 0)}
                             </p>
                           </div>
@@ -2760,7 +3178,23 @@ export function Fulla360OTModal({
                                     )}
                                   </td>
                                   <td className="py-2 px-2 text-right font-mono text-on-surface-variant">
-                                    {lin.preu_venda_unitari.toFixed(2)} €
+                                    {!isLockedByInvoice && mode === "CREATE" ? (
+                                      <input
+                                        type="number"
+                                        step="any"
+                                        min="0"
+                                        value={lin.preu_venda_unitari}
+                                        onChange={(e) =>
+                                          updatePreuPicking(
+                                            lin.article_id,
+                                            parseFloat(e.target.value) || 0
+                                          )
+                                        }
+                                        className="w-20 px-1.5 py-1 rounded border border-outline-variant bg-surface-container-low text-xs font-mono font-bold text-right"
+                                      />
+                                    ) : (
+                                      <>{lin.preu_venda_unitari.toFixed(2)} €</>
+                                    )}
                                   </td>
                                   <td className="py-2 px-3 text-right font-mono font-bold text-primary">
                                     {(lin.quantitat_prevista * lin.preu_venda_unitari).toFixed(2)} €
@@ -2889,13 +3323,13 @@ export function Fulla360OTModal({
                             return (
                               <li
                                 key={eid}
-                                className={`flex items-center justify-between px-3 py-2 rounded-lg border text-xs ${
+                                className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border text-xs ${
                                   isAvariada
                                     ? "bg-amber-50/50 dark:bg-amber-950/20 border-amber-300 dark:border-amber-700"
                                     : "bg-surface-container-lowest dark:bg-slate-900 border-outline-variant/30"
                                 }`}
                               >
-                                <div className="flex items-center gap-2 min-w-0">
+                                <div className="flex items-center gap-2 min-w-0 flex-1">
                                   <Wrench className={`w-3.5 h-3.5 shrink-0 ${isAvariada ? "text-amber-600" : "text-secondary"}`} />
                                   <span className="font-bold text-primary truncate">
                                     {eDef?.nom || "Eina"}
@@ -2915,6 +3349,49 @@ export function Fulla360OTModal({
                                     {isAvariada ? "AVARIADA (En custòdia - Pendent Pick-Out)" : estatEina}
                                   </span>
                                 </div>
+                                {!isLockedByInvoice && mode === "CREATE" && (
+                                  <div className="flex items-center gap-1.5 font-mono text-[11px]">
+                                    <input
+                                      type="number"
+                                      min="0.01"
+                                      step="any"
+                                      aria-label={`Quantitat ${eDef?.nom || "eina"}`}
+                                      value={einaTarifes[eid]?.quantitat ?? "1"}
+                                      onChange={(e) =>
+                                        updateEinaTarifa(eid, { quantitat: e.target.value })
+                                      }
+                                      className="w-14 px-1.5 py-1 rounded border border-outline-variant bg-surface-container-low text-center font-bold"
+                                      title="Quantitat d'ús"
+                                    />
+                                    <select
+                                      aria-label={`Unitat ${eDef?.nom || "eina"}`}
+                                      value={einaTarifes[eid]?.unitat ?? "ut"}
+                                      onChange={(e) =>
+                                        updateEinaTarifa(eid, {
+                                          unitat: e.target.value as "h" | "dia" | "ut",
+                                        })
+                                      }
+                                      className="px-1.5 py-1 rounded border border-outline-variant bg-surface-container-low text-[11px]"
+                                    >
+                                      <option value="ut">ut</option>
+                                      <option value="h">h</option>
+                                      <option value="dia">dia</option>
+                                    </select>
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      step="any"
+                                      placeholder="0.00 €/u"
+                                      aria-label={`Preu unitari ${eDef?.nom || "eina"}`}
+                                      value={einaTarifes[eid]?.cost_eur ?? ""}
+                                      onChange={(e) =>
+                                        updateEinaTarifa(eid, { cost_eur: e.target.value })
+                                      }
+                                      className="w-20 px-1.5 py-1 rounded border border-outline-variant bg-surface-container-low text-right font-bold"
+                                      title="Preu unitari d'ús (€) per pressupost"
+                                    />
+                                  </div>
+                                )}
                                 {!isLockedByInvoice && (
                                   <button
                                     type="button"
@@ -3899,7 +4376,7 @@ export function Fulla360OTModal({
                     )}
 
                     {/* Vehicle Assignat & Km Previstos */}
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2 border-t border-outline-variant/20">
+                    <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 pt-2 border-t border-outline-variant/20">
                       <div className="sm:col-span-2">
                         <label className="block text-[11px] font-semibold text-on-surface-variant mb-1 flex items-center gap-1">
                           <Truck className="w-3.5 h-3.5 text-primary" /> Vehicle Assignat (Flota)
@@ -3934,6 +4411,22 @@ export function Fulla360OTModal({
                             setKmImputatsInput(e.target.value);
                             setKmConcEdit(e.target.value);
                           }}
+                          className="w-full px-2.5 py-2 bg-surface-container-low rounded-lg border border-outline-variant focus:border-primary outline-none text-xs font-mono font-bold disabled:opacity-60"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-semibold text-on-surface-variant mb-1">
+                          Preu €/km
+                        </label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          disabled={isLockedByInvoice}
+                          placeholder={resoldrePreuKmVehicleOT(selectedVehicleObj).toFixed(2)}
+                          value={preuKmInput}
+                          onChange={(e) => setPreuKmInput(e.target.value)}
                           className="w-full px-2.5 py-2 bg-surface-container-low rounded-lg border border-outline-variant focus:border-primary outline-none text-xs font-mono font-bold disabled:opacity-60"
                         />
                       </div>
@@ -4032,9 +4525,15 @@ export function Fulla360OTModal({
                         <span className="font-mono font-bold text-xs truncate block">
                           {selectedVehicleObj?.matricula || "Sense vehicle"} · {conc?.resum_comercial?.km_imputats ?? economiaLive.km} km
                         </span>
-                        {isExistingOT && Number(conc?.resum_comercial?.valor_desplacament_pvp || 0) > 0 && (
+                        {(economiaLive.desplacamentPvp > 0 || economiaLive.einesPvp > 0) && (
                           <span className="block text-[10px] font-mono opacity-85">
-                            Desplaç.: {Number(conc?.resum_comercial?.valor_desplacament_pvp).toFixed(2)} €
+                            {economiaLive.desplacamentPvp > 0
+                              ? `Desplaç.: ${economiaLive.desplacamentPvp.toFixed(2)} €`
+                              : ""}
+                            {economiaLive.desplacamentPvp > 0 && economiaLive.einesPvp > 0 ? " · " : ""}
+                            {economiaLive.einesPvp > 0
+                              ? `Eines: ${economiaLive.einesPvp.toFixed(2)} €`
+                              : ""}
                           </span>
                         )}
                       </div>

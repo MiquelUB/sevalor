@@ -197,6 +197,7 @@ class PressupostCreate(BaseModel):
     nom_signant_client: Optional[str] = Field(None, max_length=150)
 
     linies: Optional[List[PressupostLiniaIn]] = None
+    autocompletar_tarifes_ot: bool = False
 
 
 class PressupostUpdate(BaseModel):
@@ -244,6 +245,7 @@ class PressupostUpdate(BaseModel):
 
     total: Optional[float] = Field(None, ge=0.0)
     linies: Optional[List[PressupostLiniaIn]] = None
+    autocompletar_tarifes_ot: bool = False
 
 
 class PressupostEnviarEmailRequest(BaseModel):
@@ -916,6 +918,251 @@ async def llistar_pressupostos(
     ]
 
 
+async def _autocompletar_linies_i_tarifes_ot(
+    *,
+    db: AsyncSession,
+    empresa_id: uuid.UUID,
+    linies_dicts: List[Dict[str, Any]],
+    eff_vehicle_id: Optional[uuid.UUID],
+    vehicle_nom: Optional[str],
+    eff_desp_km: Optional[float],
+    eff_desp_pkm: Optional[float],
+    eff_desp_fix: Optional[float],
+    vehicles_slots: List[Dict[str, Any]],
+    eines_resum: List[Dict[str, Any]],
+) -> tuple[
+    List[Dict[str, Any]],
+    Optional[float],
+    Optional[float],
+    List[Dict[str, Any]],
+]:
+    """Completa tarifes comercials (barema, PVP/marge article, vehicle km/tarifa diària i eines) quan es crea un pressupost des d'una OT."""
+    barema = await obtenir_barema_empresa(db, empresa_id)
+    preu_hora_std = float((barema or {}).get("preu_hora_standard_eur") or 0.0)
+    suplement_desp = float((barema or {}).get("suplement_desplacament_eur") or 0.0)
+    marge_mat_barema = float((barema or {}).get("marge_materials_defecte_pct") or 0.0)
+
+    # Carregar articles i vehicles implicats en bloc
+    art_ids: List[uuid.UUID] = []
+    veh_ids: List[uuid.UUID] = []
+    if eff_vehicle_id:
+        veh_ids.append(eff_vehicle_id)
+    for lin in linies_dicts:
+        aid = _parse_uuid_safe(lin.get("article_id"))
+        if aid and aid not in art_ids:
+            art_ids.append(aid)
+        vid = _parse_uuid_safe(lin.get("vehicle_id"))
+        if vid and vid not in veh_ids:
+            veh_ids.append(vid)
+
+    arts_by_id: Dict[uuid.UUID, Article] = {}
+    if art_ids:
+        art_rows = (
+            await db.execute(
+                select(Article).where(Article.empresa_id == empresa_id, Article.id.in_(art_ids))
+            )
+        ).scalars().all()
+        arts_by_id = {a.id: a for a in art_rows}
+
+    vehs_by_id: Dict[uuid.UUID, Vehicle] = {}
+    if veh_ids:
+        veh_rows = (
+            await db.execute(
+                select(Vehicle).where(Vehicle.empresa_id == empresa_id, Vehicle.id.in_(veh_ids))
+            )
+        ).scalars().all()
+        vehs_by_id = {v.id: v for v in veh_rows}
+
+    def _pvp_article(art: Article) -> float:
+        pvp = float(art.preu_venda or 0.0)
+        if pvp > 0.0:
+            return round(pvp, 2)
+        cost = float(
+            getattr(art, "pmp_actual", None)
+            or getattr(art, "preu_cost_mitja", None)
+            or art.preu_cost
+            or 0.0
+        )
+        if cost > 0.0:
+            marge = float(getattr(art, "marge_guanys", 0.0) or 0.0)
+            marge_eff = marge if marge > 0.0 else marge_mat_barema
+            return round(cost * (1.0 + marge_eff / 100.0), 2)
+        return 0.0
+
+    def _preu_km_vehicle(veh: Optional[Vehicle]) -> float:
+        if eff_desp_pkm is not None and float(eff_desp_pkm) > 0.0:
+            return round(float(eff_desp_pkm), 2)
+        if veh is not None:
+            p_exces = float(getattr(veh, "preu_km_exces_eur", 0.0) or 0.0)
+            if p_exces > 0.0:
+                return round(p_exces, 2)
+        return 0.45
+
+    has_desp_km_line = False
+    has_desp_or_maq_line = False
+    existing_eina_ids: set[str] = set()
+    existing_eina_noms: set[str] = set()
+
+    for lin in linies_dicts:
+        tipus = str(lin.get("tipus_linia") or "").strip().upper()
+        preu_u = float(lin.get("preu_unitari") or 0.0)
+
+        if tipus == "MA_OBRA" and preu_u <= 0.0 and preu_hora_std > 0.0:
+            lin["preu_unitari"] = preu_hora_std
+
+        elif tipus == "MATERIAL":
+            aid = _parse_uuid_safe(lin.get("article_id"))
+            if aid and aid in arts_by_id and preu_u <= 0.0:
+                pvp_res = _pvp_article(arts_by_id[aid])
+                if pvp_res > 0.0:
+                    lin["preu_unitari"] = pvp_res
+
+        elif tipus in ("DESPLACAMENT", "MAQUINARIA"):
+            has_desp_or_maq_line = True
+            concepte_l = str(lin.get("concepte") or "").lower()
+            vid = _parse_uuid_safe(lin.get("vehicle_id")) or eff_vehicle_id
+            veh_lin = vehs_by_id.get(vid) if vid else None
+            if tipus == "DESPLACAMENT" and (eff_desp_km or 0.0) > 0.0 and "suplement" not in concepte_l:
+                has_desp_km_line = True
+                if preu_u <= 0.0:
+                    p_km = _preu_km_vehicle(veh_lin)
+                    lin["preu_unitari"] = p_km
+                    if eff_desp_pkm is None or float(eff_desp_pkm) <= 0.0:
+                        eff_desp_pkm = p_km
+            elif preu_u <= 0.0:
+                tarifa_dia = float(getattr(veh_lin, "tarifa_diaria_eur", 0.0) or 0.0) if veh_lin else 0.0
+                if tarifa_dia > 0.0:
+                    lin["preu_unitari"] = round(tarifa_dia, 2)
+                elif suplement_desp > 0.0:
+                    lin["preu_unitari"] = round(suplement_desp, 2)
+
+        elif tipus == "EINA":
+            eid = str(lin.get("eina_id") or "").strip()
+            if eid:
+                existing_eina_ids.add(eid)
+            c_nom = str(lin.get("concepte") or "").strip().lower()
+            if c_nom:
+                existing_eina_noms.add(c_nom)
+
+    veh_main = vehs_by_id.get(eff_vehicle_id) if eff_vehicle_id else None
+    km_val = float(eff_desp_km or 0.0)
+    if km_val > 0.0 and not has_desp_km_line:
+        p_km_eff = _preu_km_vehicle(veh_main)
+        eff_desp_pkm = p_km_eff
+        linies_dicts.append(
+            {
+                "vehicle_id": eff_vehicle_id,
+                "seccio": "Desplaçament i vehicle",
+                "tipus_linia": "DESPLACAMENT",
+                "concepte": f"Desplaçament ({vehicle_nom})" if vehicle_nom else "Desplaçament i transport",
+                "detall": f"{km_val:g} km a {p_km_eff:.2f} €/km",
+                "quantitat": km_val,
+                "preu_unitari": p_km_eff,
+                "descompte_pct": 0.0,
+                "tipus_iva": 21.0,
+            }
+        )
+        has_desp_or_maq_line = True
+        if eff_desp_fix is not None and float(eff_desp_fix) > 0.0:
+            linies_dicts.append(
+                {
+                    "vehicle_id": eff_vehicle_id,
+                    "seccio": "Desplaçament i vehicle",
+                    "tipus_linia": "DESPLACAMENT",
+                    "concepte": (
+                        f"Suplement desplaçament ({vehicle_nom})"
+                        if vehicle_nom
+                        else "Suplement de desplaçament"
+                    ),
+                    "quantitat": 1.0,
+                    "preu_unitari": round(float(eff_desp_fix), 2),
+                    "descompte_pct": 0.0,
+                    "tipus_iva": 21.0,
+                }
+            )
+    elif km_val <= 0.0 and not has_desp_or_maq_line and (eff_vehicle_id is not None or suplement_desp > 0.0):
+        tarifa_dia = float(getattr(veh_main, "tarifa_diaria_eur", 0.0) or 0.0) if veh_main else 0.0
+        imp_veh = (
+            round(float(eff_desp_fix), 2)
+            if (eff_desp_fix is not None and float(eff_desp_fix) > 0.0)
+            else (round(tarifa_dia, 2) if tarifa_dia > 0.0 else round(suplement_desp, 2))
+        )
+        if imp_veh > 0.0:
+            eff_desp_fix = imp_veh
+            tipus_veh_lin = (
+                "MAQUINARIA"
+                if veh_main is not None and str(getattr(veh_main, "tipus", "") or "").upper() == "MAQUINARIA"
+                else "DESPLACAMENT"
+            )
+            linies_dicts.append(
+                {
+                    "vehicle_id": eff_vehicle_id,
+                    "seccio": "Desplaçament i vehicle",
+                    "tipus_linia": tipus_veh_lin,
+                    "concepte": (
+                        f"Ús de vehicle / maquinària ({vehicle_nom})"
+                        if vehicle_nom
+                        else "Desplaçament tècnic"
+                    ),
+                    "quantitat": 1.0,
+                    "preu_unitari": imp_veh,
+                    "descompte_pct": 0.0,
+                    "tipus_iva": 21.0,
+                }
+            )
+
+    for e_item in eines_resum:
+        e_id_str = str(e_item.get("id") or "").strip()
+        e_nom = str(e_item.get("nom") or "").strip()
+        if not e_nom:
+            continue
+        if e_id_str and e_id_str in existing_eina_ids:
+            continue
+        if any(e_nom.lower() in n for n in existing_eina_noms):
+            continue
+        e_uid = _parse_uuid_safe(e_id_str)
+        e_qt = max(0.01, float(e_item.get("quantitat") or 1.0))
+        e_cost = max(0.0, float(e_item.get("cost_eur") or 0.0))
+        det_parts = [
+            e_item.get("model"),
+            f"S/N {e_item['numero_serie']}" if e_item.get("numero_serie") else None,
+            f"Unitat: {e_item.get('unitat') or 'ut'}",
+        ]
+        linies_dicts.append(
+            {
+                "eina_id": e_uid,
+                "seccio": "Eines i maquinària",
+                "tipus_linia": "EINA",
+                "concepte": f"Ús d'eina / maquinària: {e_nom}",
+                "detall": " · ".join(str(p) for p in det_parts if p),
+                "quantitat": e_qt,
+                "preu_unitari": e_cost,
+                "descompte_pct": 0.0,
+                "tipus_iva": 21.0,
+            }
+        )
+
+    if vehicles_slots:
+        if eff_desp_pkm is not None and vehicles_slots[0].get("preu_km") is None and (vehicles_slots[0].get("km") or 0) > 0:
+            vehicles_slots[0]["preu_km"] = eff_desp_pkm
+        if eff_desp_fix is not None and vehicles_slots[0].get("import_fix") is None:
+            vehicles_slots[0]["import_fix"] = eff_desp_fix
+    elif eff_vehicle_id is not None or km_val > 0.0 or (eff_desp_fix is not None and float(eff_desp_fix) > 0.0):
+        vehicles_slots = [
+            {
+                "vehicle_id": str(eff_vehicle_id) if eff_vehicle_id else None,
+                "vehicle_nom": vehicle_nom,
+                "km": km_val if km_val > 0.0 else None,
+                "preu_km": eff_desp_pkm if km_val > 0.0 else None,
+                "import_fix": eff_desp_fix,
+                "hores": None,
+                "preu_hora": None,
+            }
+        ]
+
+    return linies_dicts, eff_desp_pkm, eff_desp_fix, vehicles_slots
+
+
 @router.post("", response_model=PressupostResponse, status_code=status.HTTP_201_CREATED)
 async def crear_pressupost(
     request: Request,
@@ -950,27 +1197,6 @@ async def crear_pressupost(
             status_code=400,
             detail=f"Ja existeix un pressupost amb el número '{dades.numero.strip()}'.",
         )
-
-    linies_norm: List[Dict[str, Any]] = []
-    subtotal_brut = float(dades.total)
-    dto_global_pct = float(dades.descompte_global_pct or 0.0)
-    dto_global_imp = 0.0
-    base_imp = float(dades.total)
-    quota_iva = 0.0
-    total_final = float(dades.total)
-
-    if dades.linies:
-        calc = calcular_totals_pressupost_complet(
-            [lin.model_dump() for lin in dades.linies],
-            descompte_global_pct=dto_global_pct,
-        )
-        linies_norm = calc["linies"]
-        subtotal_brut = calc["subtotal_brut"]
-        dto_global_pct = calc["descompte_global_pct"]
-        dto_global_imp = calc["descompte_global_import"]
-        base_imp = calc["base_imposable"]
-        quota_iva = calc["quota_iva"]
-        total_final = calc["total"]
 
     elaborat_per = (dades.elaborat_per or "").strip() or await _resoldre_nom_elaborador(
         db, empresa_id, claims
@@ -1018,6 +1244,46 @@ async def crear_pressupost(
     eines_ids_str, eines_resum = await _resoldre_eines_resum(
         db, empresa_id, dades.eines_ids, dades.eines_assignades
     )
+
+    linies_norm: List[Dict[str, Any]] = []
+    subtotal_brut = float(dades.total)
+    dto_global_pct = float(dades.descompte_global_pct or 0.0)
+    dto_global_imp = 0.0
+    base_imp = float(dades.total)
+    quota_iva = 0.0
+    total_final = float(dades.total)
+
+    linies_entrada: List[Dict[str, Any]] = (
+        [lin.model_dump() for lin in dades.linies] if dades.linies else []
+    )
+    if dades.autocompletar_tarifes_ot:
+        linies_entrada, eff_desp_pkm, eff_desp_fix, vehicles_slots = (
+            await _autocompletar_linies_i_tarifes_ot(
+                db=db,
+                empresa_id=empresa_id,
+                linies_dicts=linies_entrada,
+                eff_vehicle_id=eff_vehicle_id,
+                vehicle_nom=vehicle_nom,
+                eff_desp_km=eff_desp_km,
+                eff_desp_pkm=eff_desp_pkm,
+                eff_desp_fix=eff_desp_fix,
+                vehicles_slots=vehicles_slots,
+                eines_resum=eines_resum,
+            )
+        )
+
+    if linies_entrada:
+        calc = calcular_totals_pressupost_complet(
+            linies_entrada,
+            descompte_global_pct=dto_global_pct,
+        )
+        linies_norm = calc["linies"]
+        subtotal_brut = calc["subtotal_brut"]
+        dto_global_pct = calc["descompte_global_pct"]
+        dto_global_imp = calc["descompte_global_import"]
+        base_imp = calc["base_imposable"]
+        quota_iva = calc["quota_iva"]
+        total_final = calc["total"]
 
     nou_pressupost = Pressupost(
         id=uuid.uuid4(),

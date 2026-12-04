@@ -1242,3 +1242,276 @@ async def test_convertir_pressupost_a_ot_importacio_completa_materials_eines_hor
             # RLS: Segon tenant no pot llegir l'OT ni la seva conciliació
             res_rls_ot = await client.get(f"/api/v1/gestio/feines/{ot_id}", headers=other_headers)
             assert res_rls_ot.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_pressupost_des_de_ot_comptabilitza_ma_obra_km_materials_i_eines(
+    admin_session, headers, boss_token, tmp_path
+) -> None:
+    """Regressió: generar un pressupost a partir de l'OT ha de comptabilitzar mà d'obra, km/vehicle, materials (inclòs preu_venda=0 amb cost+marge) i eines."""
+    from app.core.security import create_access_token
+    from app.models.models import Article, Usuari
+    from app.services.sovereign_storage import SovereignStorageGateway
+    from tests.wss_test_helpers import live_empresa_wss_context
+
+    _, empresa_id = boss_token
+    emp_uuid = uuid.UUID(empresa_id)
+    vault_token = f"svlt_otpre_{uuid.uuid4().hex[:12]}"
+    disc_root = tmp_path / "disc_ot_pre"
+    inicialitzar_arbre_carpetes_disc(disc_root)
+
+    emp = Empresa(
+        id=emp_uuid,
+        nom="OT Pressupost Totals SL",
+        nif="B" + str(uuid.uuid4())[:8].upper(),
+        subdomini="otpre-" + str(uuid.uuid4())[:6],
+        pla_subscripcio="PRO",
+        estat_pagament="ACTIU",
+        disc_dur_url=f"wss-tunnel://{emp_uuid}",
+        node_ia_url=f"wss-tunnel://{emp_uuid}",
+        vault_token=vault_token,
+    )
+    admin_session.add(emp)
+    await admin_session.flush()
+
+    cli_id = uuid.uuid4()
+    art_pvp_id = uuid.uuid4()
+    art_marge_id = uuid.uuid4()
+    veh_km_id = uuid.uuid4()
+    veh_dia_id = uuid.uuid4()
+    eina_id = uuid.uuid4()
+    eng_id = uuid.uuid4()
+
+    admin_session.add_all(
+        [
+            Client(
+                id=cli_id,
+                empresa_id=emp_uuid,
+                codi="CLI-OTPRE",
+                rao_social="Client OT Pressupost SL",
+                nif="B11223344",
+                adreca_fiscal="C/ Major 1, 25001 Lleida",
+            ),
+            Article(
+                id=art_pvp_id,
+                empresa_id=emp_uuid,
+                referencia_inventari="MAT-PVP-1",
+                nom="Vàlvula Esfera 1\"",
+                unitat_mesura="UNITAT",
+                preu_cost=15.00,
+                preu_venda=30.00,
+            ),
+            Article(
+                id=art_marge_id,
+                empresa_id=emp_uuid,
+                referencia_inventari="MAT-MRG-2",
+                nom="Cable Blindat 4x2.5",
+                unitat_mesura="METRES",
+                preu_cost=20.00,
+                pmp_actual=20.00,
+                marge_guanys=25.00,
+                preu_venda=0.00,
+            ),
+            Vehicle(
+                id=veh_km_id,
+                empresa_id=emp_uuid,
+                matricula="4455-KMV",
+                marca="Renault",
+                model="Kangoo",
+                estat="OPERATIU",
+                preu_km_exces_eur=0.60,
+            ),
+            Vehicle(
+                id=veh_dia_id,
+                empresa_id=emp_uuid,
+                matricula="8899-DIA",
+                marca="Kubota",
+                model="U27",
+                tipus="MAQUINARIA",
+                estat="OPERATIU",
+                regim_adquisicio="LLOGUER",
+                tarifa_diaria_eur=70.00,
+                preu_km_exces_eur=0.00,
+            ),
+            EinaCustodia(
+                id=eina_id,
+                empresa_id=emp_uuid,
+                nom="Martell Demoledor SDS",
+                model="TE-1000",
+                numero_serie="SN-TE1000",
+                estat="DISPONIBLE",
+            ),
+            Usuari(
+                id=eng_id,
+                empresa_id=emp_uuid,
+                nif="44444444F",
+                nom="Marc",
+                cognoms="Enginyer",
+                rol="ENGINYER",
+                estat="ACTIU",
+            ),
+        ]
+    )
+    await admin_session.commit()
+
+    eng_headers = {
+        "Authorization": f"Bearer {create_access_token({'sub': str(eng_id), 'rol': 'ENGINYER', 'empresa_id': str(emp_uuid)})}",
+        "X-Empresa-ID": str(emp_uuid),
+    }
+
+    async with live_empresa_wss_context(emp_uuid, vault_token, disc_root):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            res_bar = await client.put(
+                "/api/v1/gestio/configuracio/barema",
+                json={
+                    "preu_hora_standard_eur": 50.0,
+                    "tarifa_urgencia_eur": 75.0,
+                    "suplement_desplacament_eur": 15.0,
+                    "marge_materials_defecte_pct": 25.0,
+                    "partides": [],
+                },
+                headers=headers,
+            )
+            assert res_bar.status_code == 200, res_bar.text
+
+            # 1. Payload complet generat des de l'OT (mà d'obra + materials + km vehicle + eina amb cost)
+            res1 = await client.post(
+                "/api/v1/gestio/pressupostos",
+                json={
+                    "client_id": str(cli_id),
+                    "numero": "PRE-OT-001",
+                    "titol": "Intervenció completa des d'OT",
+                    "vehicle_id": str(veh_km_id),
+                    "desplacament_km": 50,
+                    "desplacament_preu_km": 0.60,
+                    "eines_ids": [str(eina_id)],
+                    "eines_assignades": [
+                        {"id": str(eina_id), "quantitat": 2.0, "unitat": "h", "cost_eur": 18.0}
+                    ],
+                    "linies": [
+                        {
+                            "seccio": "Mà d'obra i instal·lació",
+                            "tipus_linia": "MA_OBRA",
+                            "concepte": "Mà d'obra tècnica especialitzada",
+                            "quantitat": 4.0,
+                            "preu_unitari": 50.0,
+                            "tipus_iva": 21.0,
+                        },
+                        {
+                            "article_id": str(art_pvp_id),
+                            "seccio": "Materials i subministraments",
+                            "tipus_linia": "MATERIAL",
+                            "concepte": "[MAT-PVP-1] Vàlvula Esfera 1\"",
+                            "quantitat": 2.0,
+                            "preu_unitari": 30.0,
+                            "tipus_iva": 21.0,
+                        },
+                        {
+                            "article_id": str(art_marge_id),
+                            "seccio": "Materials i subministraments",
+                            "tipus_linia": "MATERIAL",
+                            "concepte": "[MAT-MRG-2] Cable Blindat 4x2.5",
+                            "quantitat": 3.0,
+                            "preu_unitari": 0.0,
+                            "tipus_iva": 21.0,
+                        },
+                        {
+                            "vehicle_id": str(veh_km_id),
+                            "seccio": "Desplaçament i vehicle",
+                            "tipus_linia": "DESPLACAMENT",
+                            "concepte": "Desplaçament (4455-KMV · Renault Kangoo)",
+                            "quantitat": 50.0,
+                            "preu_unitari": 0.60,
+                            "tipus_iva": 21.0,
+                        },
+                        {
+                            "eina_id": str(eina_id),
+                            "seccio": "Eines i maquinària",
+                            "tipus_linia": "EINA",
+                            "concepte": "Ús d'eina / maquinària: Martell Demoledor SDS",
+                            "quantitat": 2.0,
+                            "preu_unitari": 18.0,
+                            "tipus_iva": 21.0,
+                        },
+                    ],
+                    "autocompletar_tarifes_ot": True,
+                },
+                headers=headers,
+            )
+            assert res1.status_code == 201, res1.text
+            p1 = res1.json()
+            # 200 (MA_OBRA) + 60 (MAT 1) + 75 (MAT 2 resolt via cost 20 + 25%) + 30 (50 km * 0.60) + 36 (2h * 18) = 401.00
+            assert p1["base_imposable"] == pytest.approx(401.00, abs=0.01)
+            assert p1["total"] == pytest.approx(485.21, abs=0.01)
+            assert len(p1["linies"]) == 5
+            assert len(p1["vehicles_desplacaments"]) == 1
+            assert p1["vehicles_desplacaments"][0]["km"] == 50.0
+            assert p1["vehicles_desplacaments"][0]["preu_km"] == 0.60
+
+            # 2. Rol ENGINYER (preus/barema ocults al frontend -> backend resol automàticament km, material, hores i sintetitza EINA/DESPLACAMENT)
+            res2 = await client.post(
+                "/api/v1/gestio/pressupostos",
+                json={
+                    "client_id": str(cli_id),
+                    "numero": "PRE-OT-ENG",
+                    "titol": "Pressupost OT creat per Enginyer",
+                    "vehicle_id": str(veh_km_id),
+                    "desplacament_km": 40,
+                    "eines_ids": [str(eina_id)],
+                    "linies": [
+                        {
+                            "seccio": "Mà d'obra i instal·lació",
+                            "tipus_linia": "MA_OBRA",
+                            "concepte": "Mà d'obra tècnica especialitzada",
+                            "quantitat": 2.0,
+                            "preu_unitari": 0.0,
+                            "tipus_iva": 21.0,
+                        },
+                        {
+                            "article_id": str(art_marge_id),
+                            "seccio": "Materials i subministraments",
+                            "tipus_linia": "MATERIAL",
+                            "concepte": "[MAT-MRG-2] Cable Blindat 4x2.5",
+                            "quantitat": 2.0,
+                            "preu_unitari": 0.0,
+                            "tipus_iva": 21.0,
+                        },
+                    ],
+                    "autocompletar_tarifes_ot": True,
+                },
+                headers=eng_headers,
+            )
+            assert res2.status_code == 201, res2.text
+            p2 = res2.json()
+            # 100 (2h * 50) + 50 (2 * 25) + 24 (40 km * 0.60) + 0 (EINA sintetitzada) = 174.00 base -> 210.54 IVA incl.
+            assert p2["base_imposable"] == pytest.approx(174.00, abs=0.01)
+            assert p2["total"] == pytest.approx(210.54, abs=0.01)
+            tipus_set2 = {l["tipus_linia"] for l in p2["linies"]}
+            assert {"MA_OBRA", "MATERIAL", "DESPLACAMENT", "EINA"}.issubset(tipus_set2)
+
+            # 3. Vehicle amb tarifa diària i 0 km -> sintetitza línia MAQUINARIA
+            res3 = await client.post(
+                "/api/v1/gestio/pressupostos",
+                json={
+                    "client_id": str(cli_id),
+                    "numero": "PRE-OT-DIA",
+                    "titol": "Excavació amb tarifa diària",
+                    "vehicle_id": str(veh_dia_id),
+                    "linies": [
+                        {
+                            "seccio": "Mà d'obra i instal·lació",
+                            "tipus_linia": "MA_OBRA",
+                            "concepte": "Mà d'obra",
+                            "quantitat": 1.0,
+                            "preu_unitari": 50.0,
+                            "tipus_iva": 21.0,
+                        }
+                    ],
+                    "autocompletar_tarifes_ot": True,
+                },
+                headers=headers,
+            )
+            assert res3.status_code == 201, res3.text
+            p3 = res3.json()
+            assert p3["base_imposable"] == pytest.approx(120.00, abs=0.01)
+            assert any(l["tipus_linia"] == "MAQUINARIA" and l["subtotal"] == pytest.approx(70.0) for l in p3["linies"])
