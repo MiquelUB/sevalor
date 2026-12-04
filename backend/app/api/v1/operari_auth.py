@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.db import get_db, set_tenant_context
+from app.core.operari_access import PWA_MODE_FULL, resolve_operari_pwa_access
 from app.core.redis import get_redis
 from app.core.security import blind_nif, blind_telefon
 from app.models.models import Empresa, Incidencia, Usuari
@@ -27,22 +28,29 @@ router = APIRouter(prefix="/operari_auth", tags=["Operari Auth"])
 enrolament_router = APIRouter(prefix="/operari", tags=["Operari Auth PWA"])
 limiter_login = Limiter(key_func=get_remote_address, enabled=os.getenv("TESTING") != "1")
 
+_PWA_ALLOWED_LOGIN_ROLES = ("OPERARI", "CAP_DE_COLLA", "BOSS", "ENGINYER")
+_DUMMY_PIN_HASH = bcrypt.hashpw(b"0000", bcrypt.gensalt()).decode("utf-8")
+
 
 class LoginRequest(BaseModel):
-    nif: str = Field(..., max_length=20)
-    pin: str = Field(..., min_length=4, max_length=4)
+    nif: str = Field(..., min_length=3, max_length=20)
+    pin: str = Field(..., min_length=4, max_length=4, pattern=r"^\d{4}$")
 
 
 class UsuariTokenResponse(BaseModel):
     id: uuid.UUID
     nom: str
     rol: str
+    pwa_mode: str = PWA_MODE_FULL
+    effective_role: str = "CAP_DE_COLLA"
 
 
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     usuari: UsuariTokenResponse
+    pwa_mode: str = PWA_MODE_FULL
+    effective_role: str = "CAP_DE_COLLA"
     requereix_rexifrat_idb: bool = False
     dispositiu_referencia: Optional[str] = None
 
@@ -175,7 +183,7 @@ async def login_operari(
         # Fallback exclusiu per a l'entorn de testing quan no s'envia X-Empresa-ID
         stmt_nif = select(Usuari.empresa_id).where(
             or_(func.upper(Usuari.nif) == nif_clean, Usuari.nif == nif_blind),
-            Usuari.rol.in_(["OPERARI", "CAPATAZ", "CAP_DE_COLLA", "ADMIN", "SUPERADMIN"]),
+            Usuari.rol.in_(_PWA_ALLOWED_LOGIN_ROLES),
         )
         res_nif = await db.execute(stmt_nif)
         empresa_uuid = res_nif.scalar()
@@ -192,14 +200,18 @@ async def login_operari(
     stmt = select(Usuari).where(
         Usuari.empresa_id == empresa_uuid,
         or_(func.upper(Usuari.nif) == nif_clean, Usuari.nif == nif_blind),
-        Usuari.rol.in_(["OPERARI", "CAPATAZ", "CAP_DE_COLLA", "ADMIN", "SUPERADMIN"]),
+        Usuari.rol.in_(_PWA_ALLOWED_LOGIN_ROLES),
     )
 
     result = await db.execute(stmt)
     usuari = result.scalars().first()
 
-    # Si no existeix, error opac (RF-23)
+    # Si no existeix, executem comprovació bcrypt dummy per evitar enumeració per temps (RF-23)
     if not usuari:
+        try:
+            bcrypt.checkpw(login_data.pin.encode("utf-8"), _DUMMY_PIN_HASH.encode("utf-8"))
+        except Exception:
+            pass
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Credencials invàlides"
         )
@@ -262,7 +274,7 @@ async def login_operari(
                     estat="OBERTA",
                     text_observacions=(
                         f"Alerta de Seguretat per Intents Fallits de PIN (3 intents consecutius) "
-                        f"per a l'operari {usuari.nif}."
+                        f"per a l'usuari ID {str(usuari.id)[:8]}."
                     ),
                 )
             )
@@ -276,6 +288,20 @@ async def login_operari(
         await db.commit()
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Credencials invàlides"
+        )
+
+    # 4b. Resoldre nivell d'accés dinàmic a la PWA de camp (BOSS/ENGINYER només amb OT activa)
+    pwa_access = await resolve_operari_pwa_access(
+        db=db,
+        empresa_id=empresa_uuid,
+        user_id=usuari.id,
+        rol=usuari.rol,
+    )
+    if not pwa_access.can_access_pwa:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=pwa_access.reason
+            or "Accés denegat a la PWA de camp: no tens cap Ordre de Treball activa assignada.",
         )
 
     # 5. Login correcte: reiniciar comptador d'intents, bloqueig i capturar flag de re-xifrat
@@ -296,9 +322,18 @@ async def login_operari(
         expires_delta=access_token_expires,
     )
 
+    eff_role = pwa_access.effective_role or "OPERARI_FITXATGE"
     return TokenResponse(
         access_token=token,
-        usuari=UsuariTokenResponse(id=usuari.id, nom=usuari.nom, rol=usuari.rol),
+        usuari=UsuariTokenResponse(
+            id=usuari.id,
+            nom=usuari.nom,
+            rol=usuari.rol,
+            pwa_mode=pwa_access.pwa_mode,
+            effective_role=eff_role,
+        ),
+        pwa_mode=pwa_access.pwa_mode,
+        effective_role=eff_role,
         requereix_rexifrat_idb=rexifrat_pendent,
         dispositiu_referencia=dispositiu_ref,
     )

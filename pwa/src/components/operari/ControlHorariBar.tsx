@@ -18,7 +18,11 @@ export interface JornadaActivaState {
 
 const STORAGE_KEY = "sevalor_jornada_activa";
 
-export default function ControlHorariBar() {
+interface ControlHorariBarProps {
+  fitxatgeOnly?: boolean;
+}
+
+export default function ControlHorariBar({ fitxatgeOnly = false }: ControlHorariBarProps) {
   const [jornada, setJornada] = useState<JornadaActivaState | null>(null);
   const [elapsed, setElapsed] = useState<string>("00:00:00");
   const [loading, setLoading] = useState<boolean>(false);
@@ -105,12 +109,101 @@ export default function ControlHorariBar() {
     });
   };
 
-  const handleIniciarJornada = () => {
-    setIsMorningOpen(true);
+  const handleIniciarJornada = async () => {
+    if (!fitxatgeOnly) {
+      setIsMorningOpen(true);
+      return;
+    }
+    // Mode només fitxatge (operari sota Cap de Colla): inici directe amb GPS silenciós
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      let lat = 0.0;
+      let lon = 0.0;
+      try {
+        const coords = await obtenirPosicioGPS();
+        lat = coords.latitud;
+        lon = coords.longitud;
+      } catch {
+        // GPS silenciós: no bloquegem ni disparem alarma a /operari
+      }
+      const nowIso = new Date().toISOString();
+      let novaId = crypto.randomUUID();
+      if (navigator.onLine) {
+        const res = await apiFetch<{ id: string; hora_inici?: string }>("/operari/jornada/inici", {
+          method: "POST",
+          body: JSON.stringify({ latitud: lat, longitud: lon, lat, lon }),
+        });
+        novaId = res.id;
+      } else {
+        await localDB.sync_queue.add({
+          id: crypto.randomUUID(),
+          bloc_uuid: crypto.randomUUID(),
+          acció: "FITXAR_JORNADA",
+          payload: { tipus: "INICI", latitud: lat, longitud: lon, timestamp: nowIso },
+          timestamp: Date.now(),
+          intents: 0,
+        });
+      }
+      const jState: JornadaActivaState = {
+        id: novaId,
+        data_inici: nowIso,
+        lat_inici: lat,
+        lon_inici: lon,
+      };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(jState));
+      setJornada(jState);
+      window.dispatchEvent(new Event("sevalor-jornada-updated"));
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : "No s'ha pogut iniciar la jornada.");
+    } finally {
+      setLoading(false);
+    }
   };
 
-  const handleFinalitzarJornada = () => {
-    setIsEveningOpen(true);
+  const handleFinalitzarJornada = async () => {
+    if (!fitxatgeOnly) {
+      setIsEveningOpen(true);
+      return;
+    }
+    if (!jornada?.id) return;
+    // Mode només fitxatge (operari sota Cap de Colla): tancament directe amb GPS silenciós
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      let lat = 0.0;
+      let lon = 0.0;
+      try {
+        const coords = await obtenirPosicioGPS();
+        lat = coords.latitud;
+        lon = coords.longitud;
+      } catch {
+        // GPS silenciós
+      }
+      const nowIso = new Date().toISOString();
+      if (navigator.onLine) {
+        await apiFetch(`/operari/jornada/${jornada.id}/fi`, {
+          method: "POST",
+          body: JSON.stringify({ latitud: lat, longitud: lon, lat, lon }),
+        });
+      } else {
+        await localDB.sync_queue.add({
+          id: crypto.randomUUID(),
+          bloc_uuid: crypto.randomUUID(),
+          acció: "FITXAR_JORNADA",
+          payload: { tipus: "FI", jornada_id: jornada.id, latitud: lat, longitud: lon, timestamp: nowIso },
+          timestamp: Date.now(),
+          intents: 0,
+        });
+      }
+      localStorage.removeItem(STORAGE_KEY);
+      setJornada(null);
+      window.dispatchEvent(new Event("sevalor-jornada-updated"));
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : "No s'ha pogut finalitzar la jornada.");
+    } finally {
+      setLoading(false);
+    }
   };
 
   return (

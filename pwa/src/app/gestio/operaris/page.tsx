@@ -247,8 +247,8 @@ export default function GestioOperarisPage() {
   const [regenerantPinEditor, setRegenerantPinEditor] = useState<boolean>(false);
 
   // Form Regularització
-  const [regHoraInici, setRegHoraInici] = useState<string>("08:00");
-  const [regHoraFi, setRegHoraFi] = useState<string>("17:00");
+  const [regHoraInici, setRegHoraInici] = useState<string>("");
+  const [regHoraFi, setRegHoraFi] = useState<string>("");
   const [regMotiu, setRegMotiu] = useState<string>("");
 
   // Notificació visual
@@ -595,30 +595,30 @@ export default function GestioOperarisPage() {
   // Regularitzar Jornada (RF-10, EDGE-09)
   const handleRegularitzarShift = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!operariSeleccionat || !shiftPerRegularitzar || !regMotiu) return;
+    if (!operariSeleccionat || !shiftPerRegularitzar || !regMotiu || !regHoraInici || !regHoraFi) return;
 
     try {
       const dataStr = shiftPerRegularitzar.data_jornada;
+      const iniciLocal = new Date(`${dataStr}T${regHoraInici}:00`);
+      const fiLocal = new Date(`${dataStr}T${regHoraFi}:00`);
       await apiFetch(`/gestio/operaris/${operariSeleccionat.id}/shifts/regularitzar`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           shift_id: shiftPerRegularitzar.id,
-          hora_inici: `${dataStr}T${regHoraInici}:00Z`,
-          hora_fi: `${dataStr}T${regHoraFi}:00Z`,
+          hora_inici: iniciLocal.toISOString(),
+          hora_fi: fiLocal.toISOString(),
           motiu_justificatiu: regMotiu,
           version_id: shiftPerRegularitzar.version_id,
         }),
       });
 
       setModalRegularitzarObert(false);
-      setShifts((prev) =>
-        prev.map((s) =>
-          s.id === shiftPerRegularitzar.id
-            ? { ...s, estat: "COMPLERT", hora_inici: `${dataStr}T${regHoraInici}:00Z`, hora_fi: `${dataStr}T${regHoraFi}:00Z` }
-            : s
-        )
-      );
+      // Recarregar els registres reals des del servidor (hores ordinàries/extres i version_id actualitzats)
+      const fresh = await apiFetch<any>(`/gestio/operaris/${operariSeleccionat.id}/shifts`).catch(() => null);
+      if (Array.isArray(fresh)) {
+        setShifts(fresh);
+      }
     } catch (err: any) {
       alert("Error regularitzant torn: " + (err.message || "Error desconegut"));
       setModalRegularitzarObert(false);
@@ -1210,17 +1210,26 @@ export default function GestioOperarisPage() {
                         </div>
                       ) : (
                         <div className="space-y-2">
-                          {shifts.map((s) => (
+                          {shifts.map((s) => {
+                            const fmtHora = (iso?: string | null) => {
+                              if (!iso) return null;
+                              const d = new Date(iso);
+                              if (Number.isNaN(d.getTime())) return iso.slice(11, 16);
+                              return d.toLocaleTimeString("ca-ES", { hour: "2-digit", minute: "2-digit" });
+                            };
+                            const hIniciFmt = fmtHora(s.hora_inici) || "--:--";
+                            const hFiFmt = fmtHora(s.hora_fi) || "En curs";
+                            return (
                             <div
                               key={s.id}
                               className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex items-center justify-between"
                             >
                               <div>
                                 <p className="font-bold text-slate-900 dark:text-white">
-                                  {s.data_jornada}: {s.hora_inici ? s.hora_inici.slice(11, 16) : "--:--"} - {s.hora_fi ? s.hora_fi.slice(11, 16) : "En curs"}
+                                  {s.data_jornada}: {hIniciFmt} - {hFiFmt}
                                 </p>
                                 <p className="text-[10px] text-slate-500">
-                                  Hores: {s.hores_ordinaries}h ord. | {s.hores_extraordinaries}h extres
+                                  Hores reals: {Number(s.hores_ordinaries || 0).toFixed(2)}h ord. | {Number(s.hores_extraordinaries || 0).toFixed(2)}h extres
                                 </p>
                                 {s.tancament_automatic && (
                                   <p className="text-[10px] text-amber-500 font-bold">
@@ -1231,6 +1240,8 @@ export default function GestioOperarisPage() {
                               <button
                                 onClick={() => {
                                   setShiftPerRegularitzar(s);
+                                  setRegHoraInici(fmtHora(s.hora_inici) || "");
+                                  setRegHoraFi(fmtHora(s.hora_fi) || "");
                                   setRegMotiu("");
                                   setModalRegularitzarObert(true);
                                 }}
@@ -1239,7 +1250,8 @@ export default function GestioOperarisPage() {
                                 Regularitzar
                               </button>
                             </div>
-                          ))}
+                          );
+                          })}
                         </div>
                       )}
                     </div>

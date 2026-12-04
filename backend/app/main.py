@@ -27,6 +27,7 @@ from app.api.v1.gestio.comptabilitat import router as comptabilitat_router
 from app.api.v1.gestio.configuracio import obtenir_dades_empresa, obtenir_marca_camaleonica
 from app.api.v1.gestio.configuracio import router as configuracio_router
 from app.api.v1.gestio.contractes import router as contractes_router
+from app.api.v1.gestio.control_horari import router as control_horari_router
 from app.api.v1.gestio.copilot import router as copilot_router
 from app.api.v1.gestio.dashboard import router as dashboard_router
 from app.api.v1.gestio.economia import router as economia_router
@@ -373,6 +374,7 @@ app.include_router(empreses_router, prefix=settings.API_V1_STR)
 app.include_router(crm_facturacio_router, prefix=settings.API_V1_STR)
 app.include_router(crm_prospeccio_router, prefix=settings.API_V1_STR)
 app.include_router(operaris_router, prefix=settings.API_V1_STR)
+app.include_router(control_horari_router, prefix=settings.API_V1_STR)
 app.include_router(clients_router, prefix=settings.API_V1_STR)
 app.include_router(proveidors_router, prefix=settings.API_V1_STR)
 app.include_router(flota_router, prefix=settings.API_V1_STR)

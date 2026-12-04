@@ -17,16 +17,15 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_db_with_tenant_context
-from app.core.security import get_current_user_id, require_roles
+from app.core.operari_access import PWA_MODE_FULL, OperariPwaAccess, require_operari_pwa_fitxatge
+from app.core.security import get_current_user_id
 from app.models.models import DocumentCAERC, Empresa, Usuari
 from app.services.sovereign_storage import SovereignStorageGateway
 
 router = APIRouter(
     prefix="/operari",
     tags=["Operari Identificació & CAE"],
-    dependencies=[
-        Depends(require_roles(["OPERARI", "CAPATAZ", "CAP_DE_COLLA", "BOSS", "ENGINYER"]))
-    ],
+    dependencies=[Depends(require_operari_pwa_fitxatge)],
 )
 
 _ETIQ_TIPUS_DOC: dict[str, str] = {
@@ -74,6 +73,10 @@ class IdentificacioOperariResponse(BaseModel):
     nom_complet: str
     nif: str
     rol: str
+    pwa_mode: str = PWA_MODE_FULL
+    effective_role: str = "CAP_DE_COLLA"
+    has_assigned_ot: bool = False
+    is_solo_on_ot: bool = False
     estat: str
     alta_seguretat_social: bool
     empresa: EmpresaCaeResponse
@@ -271,6 +274,8 @@ async def get_meva_identificacio(
     nom_complet = f"{operari.nom or ''} {operari.cognoms or ''}".strip()
     nif_operari = operari.nif or ""
 
+    access: Optional[OperariPwaAccess] = getattr(request.state, "operari_pwa_access", None)
+
     return IdentificacioOperariResponse(
         operari_id=operari.id,
         nom=operari.nom,
@@ -278,6 +283,10 @@ async def get_meva_identificacio(
         nom_complet=nom_complet,
         nif=nif_operari,
         rol=operari.rol,
+        pwa_mode=access.pwa_mode if access else PWA_MODE_FULL,
+        effective_role=(access.effective_role or "OPERARI_FITXATGE") if access else "CAP_DE_COLLA",
+        has_assigned_ot=access.has_assigned_ot if access else False,
+        is_solo_on_ot=access.is_solo_on_ot if access else False,
         estat=operari.estat or "ACTIU",
         alta_seguretat_social=te_alta_ss,
         empresa=EmpresaCaeResponse(

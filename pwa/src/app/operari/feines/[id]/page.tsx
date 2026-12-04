@@ -1157,35 +1157,7 @@ export default function LlistaMaquinesPage() {
                       </div>
                     )}
 
-                    {requereixJustificacioGPS && (
-                      <div
-                        data-testid="geofence-justification-box"
-                        className="p-3 rounded-lg bg-error-container/25 border border-error space-y-2"
-                      >
-                        <p className="text-[11px] font-bold text-error uppercase">
-                          Fora del radi de 50m de l&apos;obra (FR-005)
-                        </p>
-                        <textarea
-                          value={justificacioGps}
-                          onChange={(e) => setJustificacioGps(e.target.value)}
-                          placeholder="Motiu de la desviació (ex: accés bloquejat, aparcament a 100m...)"
-                          className="w-full p-2 text-xs rounded bg-surface-container-lowest border border-outline-variant text-on-surface"
-                          rows={2}
-                        />
-                        <button
-                          type="button"
-                          disabled={iniciantFeina || !justificacioGps.trim()}
-                          onClick={() => handleMarcarTempsGps(accioPendentGps)}
-                          className="w-full py-2 bg-error text-white font-bold text-xs uppercase rounded active:scale-95 transition-transform disabled:opacity-50"
-                        >
-                          {iniciantFeina
-                            ? "Registrant Excepció..."
-                            : accioPendentGps === "inici"
-                            ? "Confirmar Obertura amb Justificació"
-                            : "Confirmar Tancament amb Justificació"}
-                        </button>
-                      </div>
-                    )}
+                    {/* GPS silenciós: la desviació de geovalla es registra al backend per al dashboard sense alarmar l'operari */}
 
                     {gpsFeedback && (
                       <p className="text-xs font-semibold text-secondary bg-secondary-container/20 p-2 rounded">

@@ -33,6 +33,10 @@ from app.models.models import (
     Usuari,
     Vehicle,
 )
+from app.services.control_horari_service import (
+    calcular_hores_jornada,
+    resoldre_hores_reals_registre,
+)
 from app.services.flota_service import (
     sincronitzar_assignacio_des_de_operari,
     sincronitzar_operari_al_disc_empresa,
@@ -1507,6 +1511,9 @@ async def fitxar_operari_gestio(
         jornada.hora_fi = datetime.now(timezone.utc)
         jornada.geolocalitzacio_fi = f"{payload.latitud},{payload.longitud}"
         jornada.estat = "COMPLERT"
+        h_ord, h_ext = calcular_hores_jornada(jornada.hora_inici, jornada.hora_fi)
+        jornada.hores_ordinaries = h_ord
+        jornada.hores_extraordinaries = h_ext
         await actualitzar_posicio_usuari(
             db, uuid.UUID(empresa_id), operari_id, payload.latitud, payload.longitud, jornada.hora_fi
         )
@@ -1624,8 +1631,8 @@ async def get_shifts_operari(
     operari_id: uuid.UUID,
     db: AsyncSession = Depends(get_db_with_tenant_context),
     claims: Dict[str, Any] = Depends(veto_enginyer_finances),
-) -> Sequence[RegistreJornadaLaboral]:
-    """Llistat oficial de jornades segons RDL 8/2019 (Veto d'Enginyer HTTP 403)."""
+) -> List[ShiftResponse]:
+    """Llistat oficial de jornades segons RDL 8/2019 amb hores reals (Veto d'Enginyer HTTP 403)."""
     empresa_id = await verificar_permisos_boss(request)
     stmt = (
         select(RegistreJornadaLaboral)
@@ -1639,7 +1646,30 @@ async def get_shifts_operari(
         )
     )
     result = await db.execute(stmt)
-    return result.scalars().all()
+    shifts_db = result.scalars().all()
+    resp: List[ShiftResponse] = []
+    for s in shifts_db:
+        h_ord, h_ext = resoldre_hores_reals_registre(
+            s.hora_inici,
+            s.hora_fi,
+            float(s.hores_ordinaries or 0.0),
+            float(s.hores_extraordinaries or 0.0),
+        )
+        resp.append(
+            ShiftResponse(
+                id=s.id,
+                data_jornada=s.data_jornada,
+                hora_inici=s.hora_inici,
+                hora_fi=s.hora_fi,
+                estat=s.estat,
+                tancament_automatic=bool(s.tancament_automatic),
+                motiu_incidencia=s.motiu_incidencia,
+                hores_ordinaries=h_ord,
+                hores_extraordinaries=h_ext,
+                version_id=int(s.version_id or 1),
+            )
+        )
+    return resp
 
 
 @router.post("/{operari_id}/shifts/regularitzar")
@@ -1680,6 +1710,9 @@ async def regularitzar_shift_operari(
     shift.hora_inici = payload.hora_inici
     shift.hora_fi = payload.hora_fi
     shift.estat = "COMPLERT"
+    h_ord, h_ext = calcular_hores_jornada(payload.hora_inici, payload.hora_fi)
+    shift.hores_ordinaries = h_ord
+    shift.hores_extraordinaries = h_ext
     shift.tancament_automatic = False
     shift.auditoria_motiu = payload.motiu_justificatiu
     shift.auditoria_data = datetime.now(timezone.utc)

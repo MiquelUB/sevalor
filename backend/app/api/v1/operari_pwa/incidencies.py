@@ -7,14 +7,15 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_db_with_tenant_context
-from app.core.security import get_current_user_id, require_roles
+from app.core.operari_access import require_operari_pwa_full
+from app.core.security import get_current_user_id
 from app.models.models import Incidencia, OrdreTreball
 from app.services.sovereign_storage import SovereignStorageGateway
 
 router = APIRouter(
     prefix="/operari",
     tags=["Operari Incidències"],
-    dependencies=[Depends(require_roles(["OPERARI", "CAPATAZ", "CAP_DE_COLLA"]))],
+    dependencies=[Depends(require_operari_pwa_full)],
 )
 
 

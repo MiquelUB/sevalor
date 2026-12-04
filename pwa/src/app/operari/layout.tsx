@@ -53,8 +53,10 @@ export default function OperariLayout({
   const [ultimGps, setUltimGps] = useState<PosicioGPSCapturada | null>(null);
   const [forcantGps, setForcantGps] = useState<boolean>(false);
   const [nomOperari, setNomOperari] = useState<string>("");
+  const [pwaMode, setPwaMode] = useState<"FULL" | "FITXATGE_ONLY" | "DENIED">("FULL");
+  const [accesDenegatMotiu, setAccesDenegatMotiu] = useState<string | null>(null);
 
-  // Carregar nom real de l'operari associat a la sessió PWA (Zero Mock Data)
+  // Carregar nom real i mode d'accés PWA (FULL vs FITXATGE_ONLY vs DENIED)
   useEffect(() => {
     if (isLoginPage || typeof window === "undefined") return;
     try {
@@ -63,14 +65,35 @@ export default function OperariLayout({
         const parsed = JSON.parse(rawUser);
         const nomLocal = `${parsed?.nom || ""} ${parsed?.cognoms || ""}`.trim();
         if (nomLocal) setNomOperari(nomLocal);
+        const rolLocal = String(parsed?.rol || "").toUpperCase();
+        if (["SECRETARIA", "COMPTABILITAT"].includes(rolLocal)) {
+          setPwaMode("DENIED");
+          setAccesDenegatMotiu("El teu rol d'oficina no té accés a la PWA de camp (/operari).");
+          return;
+        }
+        if (parsed?.pwa_mode === "FITXATGE_ONLY") {
+          setPwaMode("FITXATGE_ONLY");
+        }
       }
     } catch {
       // Ignorar errors de parseig
     }
 
     if (navigator.onLine) {
-      apiFetch<{ nom?: string; cognoms?: string; nom_complet?: string; nif?: string; rol?: string; operari_id?: string }>("/operari/identificacio")
+      apiFetch<{
+        nom?: string;
+        cognoms?: string;
+        nom_complet?: string;
+        nif?: string;
+        rol?: string;
+        operari_id?: string;
+        pwa_mode?: "FULL" | "FITXATGE_ONLY";
+        effective_role?: string;
+      }>("/operari/identificacio")
         .then((info) => {
+          const mode = info?.pwa_mode === "FITXATGE_ONLY" ? "FITXATGE_ONLY" : "FULL";
+          setPwaMode(mode);
+          setAccesDenegatMotiu(null);
           const nomComplet =
             (info?.nom_complet || `${info?.nom || ""} ${info?.cognoms || ""}`).trim();
           if (nomComplet) {
@@ -86,6 +109,8 @@ export default function OperariLayout({
                   cognoms: info?.cognoms ?? prev?.cognoms,
                   nif: info?.nif || prev?.nif,
                   rol: info?.rol || prev?.rol,
+                  pwa_mode: mode,
+                  effective_role: info?.effective_role || prev?.effective_role,
                 })
               );
             } catch {
@@ -93,8 +118,12 @@ export default function OperariLayout({
             }
           }
         })
-        .catch(() => {
-          // Mode offline: mantenim el nom desat a sessió
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : "";
+          if (msg.includes("403") || msg.toLowerCase().includes("denegat") || msg.toLowerCase().includes("ordre de treball")) {
+            setPwaMode("DENIED");
+            setAccesDenegatMotiu(msg || "No tens permís per accedir a la PWA de camp.");
+          }
         });
     }
   }, [isLoginPage]);
@@ -437,19 +466,21 @@ export default function OperariLayout({
                 </span>
               </button>
 
-              <button
-                onClick={handleCampanaClick}
-                aria-label="Campana acústica d'incidències"
-                className={`p-1.5 rounded-lg flex items-center gap-0.5 transition-colors ${
-                  campanaActiva
-                    ? "bg-error text-white animate-pulse shadow-sm"
-                    : "bg-white/10 hover:bg-white/20 text-white/80"
-                }`}
-                title="Campana d'Incidències Acústica (Spec 013 RF-04 / Spec 016 RF-01)"
-              >
-                <Bell className="w-3.5 h-3.5" />
-                <Volume2 className="w-3 h-3 hidden sm:inline" />
-              </button>
+              {pwaMode === "FULL" && (
+                <button
+                  onClick={handleCampanaClick}
+                  aria-label="Campana acústica d'incidències"
+                  className={`p-1.5 rounded-lg flex items-center gap-0.5 transition-colors ${
+                    campanaActiva
+                      ? "bg-error text-white animate-pulse shadow-sm"
+                      : "bg-white/10 hover:bg-white/20 text-white/80"
+                  }`}
+                  title="Campana d'Incidències Acústica (Spec 013 RF-04 / Spec 016 RF-01)"
+                >
+                  <Bell className="w-3.5 h-3.5" />
+                  <Volume2 className="w-3 h-3 hidden sm:inline" />
+                </button>
+              )}
 
               <button
                 onClick={toggleTheme}
@@ -471,13 +502,62 @@ export default function OperariLayout({
         <NotificationCenter />
 
         {/* Barra de Control Horari en Viu (FR-004) */}
-        {!isLoginPage && <ControlHorariBar />}
+        {!isLoginPage && pwaMode !== "DENIED" && (
+          <ControlHorariBar fitxatgeOnly={pwaMode === "FITXATGE_ONLY"} />
+        )}
 
-        {/* Contingut de la Pàgina */}
-        <div className="flex-1 flex flex-col min-w-0 w-full">{children}</div>
+        {/* Contingut de la Pàgina amb control de rol/accés PWA */}
+        <div className="flex-1 flex flex-col min-w-0 w-full">
+          {!isLoginPage && pwaMode === "DENIED" ? (
+            <div className="flex-1 flex flex-col items-center justify-center p-6 text-center gap-4">
+              <div className="w-12 h-12 rounded-2xl bg-error/10 text-error flex items-center justify-center font-bold text-lg">
+                403
+              </div>
+              <div className="space-y-1 max-w-xs">
+                <h2 className="text-base font-bold text-on-surface">
+                  Accés restringit a la PWA de camp
+                </h2>
+                <p className="text-xs text-on-surface-variant">
+                  {accesDenegatMotiu ||
+                    "Només els operaris, caps de colla o usuaris amb una Ordre de Treball activa assignada poden accedir-hi."}
+                </p>
+              </div>
+              <Link
+                href="/operari/login"
+                className="px-4 py-2 rounded-lg bg-primary text-on-primary text-xs font-bold"
+              >
+                Tornar a l&apos;inici de sessió
+              </Link>
+            </div>
+          ) : !isLoginPage &&
+            pwaMode === "FITXATGE_ONLY" &&
+            pathname !== "/operari/identificacio" ? (
+            <div className="flex-1 flex flex-col items-center justify-center p-6 text-center gap-4">
+              <div className="p-5 rounded-2xl bg-surface-container-lowest dark:bg-slate-900 border border-outline-variant/25 dark:border-slate-800 shadow-sm max-w-sm w-full space-y-3">
+                <h2 className="text-base font-bold text-on-surface dark:text-white">
+                  Mode Fitxatge de Jornada
+                </h2>
+                <p className="text-xs text-on-surface-variant dark:text-slate-400 leading-relaxed">
+                  Estàs assignat sota la supervisió d&apos;un Cap de Colla. Des d&apos;aquesta pantalla pots registrar l&apos;inici i el final de la teva jornada laboral amb el botó superior.
+                </p>
+                <div className="pt-1 flex justify-center">
+                  <Link
+                    href="/operari/identificacio"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-surface-container-high dark:bg-slate-800 text-on-surface dark:text-slate-200 text-xs font-semibold"
+                  >
+                    <QrCode className="w-3.5 h-3.5" />
+                    <span>Veure el meu Carnet CAE</span>
+                  </Link>
+                </div>
+              </div>
+            </div>
+          ) : (
+            children
+          )}
+        </div>
 
-        {/* Barra de navegació inferior mòbil — NOMÉS ICONES (totes 8 opcions visibles incloent Tiquets) */}
-        {!isLoginPage && (
+        {/* Barra de navegació inferior mòbil — només en mode FULL (Cap de Colla / Operari sol / OT activa) */}
+        {!isLoginPage && pwaMode === "FULL" && (
           <nav
             aria-label="Navegació principal de l'operari"
             className="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-md h-16 bg-surface-container-lowest/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-outline-variant/25 dark:border-slate-800 px-1 pb-safe grid grid-cols-8 items-center z-40 shadow-[0_-4px_20px_rgba(2,36,72,0.06)]"
@@ -526,7 +606,7 @@ export default function OperariLayout({
         )}
       </main>
 
-      {!isLoginPage && <CopilotWidget isMobile={true} />}
+      {!isLoginPage && pwaMode === "FULL" && <CopilotWidget isMobile={true} />}
     </div>
   );
 }

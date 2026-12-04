@@ -209,10 +209,10 @@ async def login_oficina(
                     if current_role:
                         await db.execute(text(f'SET ROLE "{current_role}";'))
 
-        if usuari.rol.upper() == "OPERARI":
+        if usuari.rol.upper() in ("OPERARI", "CAP_DE_COLLA"):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Els operaris han d'accedir per la PWA amb PIN",
+                detail="Els operaris i caps de colla han d'accedir per la PWA amb PIN",
             )
 
         # Blindatge de domini per rol (Zero-Trust Domain Gate)

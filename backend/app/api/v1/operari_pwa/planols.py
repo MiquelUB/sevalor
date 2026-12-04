@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_db_with_tenant_context
-from app.core.security import require_roles
+from app.core.operari_access import require_operari_pwa_full
 from app.models.models import CapaAnotacio, CapaVectorial, Empresa, OrdreTreball, PlanolBase
 from app.services.sovereign_storage import SovereignStorageGateway
 from app.services.vault_tunnel import (
@@ -21,9 +21,7 @@ from app.services.vault_tunnel import (
 router = APIRouter(
     prefix="/operari/planols",
     tags=["Operari PWA Planols"],
-    dependencies=[
-        Depends(require_roles(["OPERARI", "CAPATAZ", "CAP_DE_COLLA", "BOSS", "SUPERADMIN"]))
-    ],
+    dependencies=[Depends(require_operari_pwa_full)],
 )
 
 
@@ -523,9 +521,7 @@ async def consultar_planol_arxiu_extern_empresa(
 planols_operari_router = APIRouter(
     prefix="/planols",
     tags=["Planols Operari Direct"],
-    dependencies=[
-        Depends(require_roles(["OPERARI", "CAPATAZ", "CAP_DE_COLLA", "BOSS", "SUPERADMIN"]))
-    ],
+    dependencies=[Depends(require_operari_pwa_full)],
 )
 
 

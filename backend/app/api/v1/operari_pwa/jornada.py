@@ -10,7 +10,8 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_db_with_tenant_context
-from app.core.security import get_current_user_id, require_roles
+from app.core.operari_access import require_operari_pwa_fitxatge
+from app.core.security import get_current_user_id
 from app.models.models import (
     EinaCustodia,
     FullaPicking,
@@ -26,7 +27,7 @@ from app.models.models import (
 router = APIRouter(
     prefix="/operari",
     tags=["Operari Jornada"],
-    dependencies=[Depends(require_roles(["OPERARI", "CAPATAZ", "CAP_DE_COLLA"]))],
+    dependencies=[Depends(require_operari_pwa_fitxatge)],
 )
 
 
@@ -497,9 +498,14 @@ async def finalitzar_jornada(
     if jornada.estat == "COMPLERT":
         raise HTTPException(status_code=400, detail="La jornada ja està tancada")
 
+    from app.services.control_horari_service import calcular_hores_jornada
+
     jornada.hora_fi = datetime.now(timezone.utc)
     jornada.geolocalitzacio_fi = f"{payload.latitud},{payload.longitud}"
     jornada.estat = "COMPLERT"
+    h_ord, h_ext = calcular_hores_jornada(jornada.hora_inici, jornada.hora_fi)
+    jornada.hores_ordinaries = h_ord
+    jornada.hores_extraordinaries = h_ext
     usuari_id_jornada = jornada.usuari_id
     hora_fi_val = jornada.hora_fi
     await actualitzar_posicio_usuari(

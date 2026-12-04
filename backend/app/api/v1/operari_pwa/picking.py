@@ -8,7 +8,8 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_db_with_tenant_context
-from app.core.security import get_current_user_claims, require_roles
+from app.core.operari_access import require_operari_pwa_full
+from app.core.security import get_current_user_claims
 from app.models.models import (
     Article,
     EinaCustodia,
@@ -31,7 +32,7 @@ from app.services.sovereign_storage import SovereignStorageGateway
 router = APIRouter(
     prefix="/operari/picking",
     tags=["Operari Picking"],
-    dependencies=[Depends(require_roles(["OPERARI", "CAPATAZ", "CAP_DE_COLLA", "BOSS"]))],
+    dependencies=[Depends(require_operari_pwa_full)],
 )
 
 
@@ -780,9 +781,7 @@ async def pick_out_eina_operari(
 materials_operari_router = APIRouter(
     prefix="/materials",
     tags=["Operari Materials"],
-    dependencies=[
-        Depends(require_roles(["OPERARI", "CAPATAZ", "CAP_DE_COLLA", "BOSS", "SUPERADMIN"]))
-    ],
+    dependencies=[Depends(require_operari_pwa_full)],
 )
 
 

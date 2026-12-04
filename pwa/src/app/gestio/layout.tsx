@@ -49,6 +49,7 @@ function GestioLayoutContent({ children }: { children: React.ReactNode }) {
     { label: "Magatzem", href: "/gestio/magatzem", icon: "inventory_2", badge: "STK" },
     { label: "Vehicles", href: "/gestio/flota", icon: "local_shipping", badge: "FLT" },
     { label: "Operaris", href: "/gestio/operaris", icon: "engineering", badge: "RRHH" },
+    { label: "Control Horari", href: "/gestio/control-horari", icon: "schedule", badge: "RDL" },
     { label: "Incidències", href: "/gestio/incidencies", icon: "warning", badge: "SOS" },
     { label: "Plànols", href: "/gestio/planols", icon: "map", badge: "CAD" },
     { label: "Proveïdors & CAE", href: "/gestio/proveidors", icon: "factory", badge: "PRV" },
@@ -107,6 +108,10 @@ function GestioLayoutContent({ children }: { children: React.ReactNode }) {
           router.push("/superadmin/telemetria");
           return;
         }
+        if (["OPERARI", "CAP_DE_COLLA"].includes(String(u.rol || "").toUpperCase())) {
+          router.push("/operari/login");
+          return;
+        }
       }
     } catch {
       /* localStorage parse fallback */
@@ -120,6 +125,8 @@ function GestioLayoutContent({ children }: { children: React.ReactNode }) {
           if (me.rol) setRolActiu(me.rol);
           if (me.rol === "SUPERADMIN" && !isImpersonating) {
             router.push("/superadmin/telemetria");
+          } else if (["OPERARI", "CAP_DE_COLLA"].includes(String(me.rol || "").toUpperCase())) {
+            router.push("/operari/login");
           }
         }
       })
@@ -217,6 +224,13 @@ function GestioLayoutContent({ children }: { children: React.ReactNode }) {
               if (
                 link.href === "/gestio/copilot" &&
                 (!usuari || empresa?.feature_copilot_ia === false)
+              ) {
+                return false;
+              }
+              if (
+                link.href === "/gestio/control-horari" &&
+                !["BOSS", "SECRETARIA"].includes((rolActiu || "").toUpperCase()) &&
+                !usuari?.is_impersonation
               ) {
                 return false;
               }

@@ -20,6 +20,7 @@ import GestioMap, { Feina, Operari } from "@/components/gestio/Map";
 import { QuadrillesTauler } from "@/components/gestio/QuadrillesTauler";
 import { IncidenciesDrawer } from "@/components/gestio/IncidenciesDrawer";
 import { Fulla360OTDrawer } from "@/components/gestio/Fulla360OTDrawer";
+import { FitxatgeOficinaBox } from "@/components/gestio/FitxatgeOficinaBox";
 import { useGestio } from "@/lib/gestio-context";
 
 export default function GestioDashboardPage() {
@@ -359,6 +360,9 @@ export default function GestioDashboardPage() {
 
   return (
     <div className="flex flex-col w-full gap-lg">
+      {/* Fitxatge diari d'oficina (sense GPS) per a tots els rols de /gestio */}
+      <FitxatgeOficinaBox />
+
       {/* Selector ràpid de vista FEINA / RESULTATS (sincronitzat amb la sub-barra Stitch) */}
       {vistaActiva === "RESULTATS" ? (
         /* ============================================================================

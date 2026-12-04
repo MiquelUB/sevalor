@@ -150,9 +150,11 @@ export default function OperariLoginPage() {
 
       const response = await apiFetch<{
         access_token: string;
+        pwa_mode?: "FULL" | "FITXATGE_ONLY";
+        effective_role?: string;
         requereix_rexifrat_idb?: boolean;
         dispositiu_referencia?: string | null;
-        usuari: { id: string; nom: string; rol: string };
+        usuari: { id: string; nom: string; rol: string; pwa_mode?: string; effective_role?: string };
       }>("/operari_auth/login", {
         method: "POST",
         headers: {
@@ -167,15 +169,24 @@ export default function OperariLoginPage() {
       if (response && response.access_token) {
         setFailedAttempts(0);
         setAuthToken(response.access_token);
+        const pwaMode = response.pwa_mode || response.usuari?.pwa_mode || "FITXATGE_ONLY";
+        const effectiveRole = response.effective_role || response.usuari?.effective_role || "OPERARI_FITXATGE";
         if (response.usuari) {
-          localStorage.setItem("sevalor_user", JSON.stringify(response.usuari));
+          localStorage.setItem(
+            "sevalor_user",
+            JSON.stringify({
+              ...response.usuari,
+              pwa_mode: pwaMode,
+              effective_role: effectiveRole,
+            })
+          );
         }
         if (response.dispositiu_referencia) {
           localStorage.setItem(DISPOSITIU_REF_KEY, response.dispositiu_referencia);
         }
         const isHttps = typeof window !== "undefined" && window.location.protocol === "https:";
         const secureFlag = isHttps ? "; Secure" : "";
-        document.cookie = `sevalor_access_token=${response.access_token}; path=/; max-age=86400; SameSite=Lax${secureFlag}`;
+        document.cookie = `sevalor_access_token=${response.access_token}; path=/; max-age=86400; SameSite=Strict${secureFlag}`;
 
         // Sentinel offline handling + re-xifrat obligatori post-recuperació de PIN
         if (response.requereix_rexifrat_idb) {
@@ -214,7 +225,7 @@ export default function OperariLoginPage() {
         }
 
         sessionStorage.setItem("sevalor_session_pin", codiPin);
-        window.location.href = "/operari/feines";
+        window.location.href = pwaMode === "FULL" ? "/operari/feines" : "/operari";
       } else {
         await registerFailedAttempt(operariNif, "PIN incorrecte. Torna a intentar-ho.");
       }

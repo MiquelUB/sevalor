@@ -2,7 +2,7 @@ import logging
 import uuid
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,6 +12,7 @@ from app.api.v1.operari_pwa.jornada import (
     es_coord_gps_valida,
 )
 from app.core.db import get_db_with_tenant_context
+from app.core.operari_access import PWA_MODE_FULL, require_operari_pwa_fitxatge
 from app.core.security import get_current_user_claims
 from app.models.models import (
     CapaVectorial,
@@ -25,7 +26,11 @@ from app.models.models import (
 from app.services.reconciliacio_ot_service import desar_signatura_client_ot
 from app.services.sovereign_storage import SovereignStorageGateway
 
-router = APIRouter(prefix="/sync", tags=["PWA Sync"])
+router = APIRouter(
+    prefix="/sync",
+    tags=["PWA Sync"],
+    dependencies=[Depends(require_operari_pwa_fitxatge)],
+)
 logger = logging.getLogger(__name__)
 
 
@@ -44,6 +49,7 @@ class BulkSyncRequest(BaseModel):
 
 @router.post("/push")
 async def bulk_sync_push(
+    http_request: Request,
     request: BulkSyncRequest,
     db: AsyncSession = Depends(get_db_with_tenant_context),
     claims: Dict[str, Any] = Depends(get_current_user_claims),
@@ -52,11 +58,24 @@ async def bulk_sync_push(
     Rep una llista d'accions encuades (Offline-First) i les processa seqüencialment.
     Resol conflictes basant-se en el timestamp de l'acció vs DB (Spec 02 - T007).
     """
+    access = getattr(http_request.state, "operari_pwa_access", None)
+    is_full_mode = access is not None and access.pwa_mode == PWA_MODE_FULL
     processades = 0
     errors = []
 
     for accio in request.accions:
         try:
+            if not is_full_mode and accio.accio != "FITXAR_JORNADA":
+                errors.append(
+                    {
+                        "id": accio.id,
+                        "error": (
+                            "Accés restringit: en mode només fitxatge no es permet "
+                            f"sincronitzar l'acció '{accio.accio}'."
+                        ),
+                    }
+                )
+                continue
             if accio.accio == "FITXAR_JORNADA":
                 logger.info(f"Processant FITXAR_JORNADA per {accio.id}")
                 lat = float(accio.payload.get("latitud", 0.0))

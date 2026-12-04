@@ -9,16 +9,15 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_db_with_tenant_context
-from app.core.security import get_current_user_claims, require_roles
+from app.core.operari_access import require_operari_pwa_full
+from app.core.security import get_current_user_claims
 from app.models.models import Empresa
 from app.services.copilot.engine import copilot_engine
 
 router = APIRouter(
     prefix="/operari/copilot",
     tags=["Operari Copilot de Camp"],
-    dependencies=[
-        Depends(require_roles(["OPERARI", "CAPATAZ", "CAP_DE_COLLA", "BOSS", "ENGINYER"]))
-    ],
+    dependencies=[Depends(require_operari_pwa_full)],
 )
 
 
@@ -44,7 +43,8 @@ async def consultar_copilot_operari(
 
     usuari_id_str = claims.get("sub")
     usuari_id = uuid.UUID(usuari_id_str) if usuari_id_str else uuid.uuid4()
-    rol_usuari = claims.get("rol", "OPERARI").upper()
+    # Dins la PWA de camp ningú opera amb un rol superior a CAP_DE_COLLA
+    rol_usuari = "CAP_DE_COLLA"
 
     q_emp = select(Empresa).where(Empresa.id == empresa_id)
     res_emp = await db.execute(q_emp)

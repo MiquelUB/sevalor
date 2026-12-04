@@ -1039,7 +1039,7 @@ class CopilotConfigIn(BaseModel):
 @router.get("/config", response_model=CopilotConfigIn)
 async def obtenir_config_copilot(
     db: AsyncSession = Depends(get_db_with_tenant_context),
-    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "ADMIN", "ENGINYER", "SECRETARIA"])),
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "ENGINYER", "SECRETARIA"])),
 ) -> CopilotConfigIn:
     """Pont de compatibilitat: llegeix el Harness sobirà (`Copilot.md`) directament del PC dedicat."""
     empresa_id = aplicar_tenant_context(claims)
@@ -1092,7 +1092,7 @@ async def obtenir_config_copilot(
 async def actualitzar_config_copilot(
     payload: CopilotConfigIn,
     db: AsyncSession = Depends(get_db_with_tenant_context),
-    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "ADMIN"])),
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS"])),
 ) -> CopilotConfigIn:
     """Pont de compatibilitat: desa `Copilot.md` al disc sobirà i assegura les skills base si cal."""
     empresa_id = aplicar_tenant_context(claims)
@@ -1195,7 +1195,7 @@ class CopilotSkillDTO(BaseModel):
     id: str
     tipus: str = "operativa"
     allowed_roles: List[str] = Field(
-        default_factory=lambda: ["BOSS", "ADMIN", "ENGINYER", "SECRETARIA", "OPERARI", "CAP_DE_COLLA"]
+        default_factory=lambda: ["BOSS", "ENGINYER", "SECRETARIA", "OPERARI", "CAP_DE_COLLA"]
     )
     trigger: str
     anti_trigger: str = ""
@@ -1224,7 +1224,7 @@ class CopilotSkillsUploadOut(BaseModel):
 @router.get("/harness", response_model=CopilotHarnessDTO)
 async def obtenir_copilot_harness(
     db: AsyncSession = Depends(get_db_with_tenant_context),
-    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "ADMIN", "ENGINYER", "SECRETARIA"])),
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "ENGINYER", "SECRETARIA"])),
 ) -> CopilotHarnessDTO:
     """Llegeix `09_copilot_ia/prompt_sistema/Copilot.md` directament del disc sobirà (Zero-Storage)."""
     from app.services.copilot.sovereign_loader import (
@@ -1265,7 +1265,7 @@ async def obtenir_copilot_harness(
 @router.put("/harness", response_model=CopilotHarnessDTO)
 async def desar_copilot_harness_endpoint(
     payload: CopilotHarnessDTO,
-    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "ADMIN"])),
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS"])),
 ) -> CopilotHarnessDTO:
     """Desa atòmicament `09_copilot_ia/prompt_sistema/Copilot.md` al disc sobirà via WSS."""
     from app.services.copilot.schemas import (
@@ -1318,7 +1318,7 @@ async def desar_copilot_harness_endpoint(
 @router.get("/skills", response_model=CopilotSkillsListOut)
 async def llistar_copilot_skills(
     db: AsyncSession = Depends(get_db_with_tenant_context),
-    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "ADMIN", "ENGINYER", "SECRETARIA"])),
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "ENGINYER", "SECRETARIA"])),
 ) -> CopilotSkillsListOut:
     """Llista totes les skills declaratives (`09_copilot_ia/skills/*/SKILL.md`) del disc sobirà."""
     from app.services.copilot.schemas import (
@@ -1362,7 +1362,7 @@ async def llistar_copilot_skills(
         if fm is None:
             continue
         # BOSS/ADMIN veuen també skills desactivades per poder-les editar; altres rols només les seves
-        if rol not in ("BOSS", "ADMIN", "SUPERADMIN") and not fm.is_allowed_for_role(rol):
+        if rol not in ("BOSS", "SUPERADMIN") and not fm.is_allowed_for_role(rol):
             continue
         parsed_metas.append(fm)
 
@@ -1405,7 +1405,7 @@ async def llistar_copilot_skills(
 @router.post("/skills/upload", response_model=CopilotSkillsUploadOut)
 async def pujar_copilot_skills_markdown_endpoint(
     files: List[UploadFile] = File(...),
-    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "ADMIN"])),
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS"])),
 ) -> CopilotSkillsUploadOut:
     """Multicàrrega de fitxers `.md` (skills, exemples i opcionalment `Copilot.md`) al disc sobirà via WSS."""
     from app.services.copilot.schemas import (
@@ -1547,7 +1547,7 @@ async def pujar_copilot_skills_markdown_endpoint(
 async def desar_copilot_skill_endpoint(
     skill_id: str,
     payload: CopilotSkillDTO,
-    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "ADMIN"])),
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS"])),
 ) -> CopilotSkillDTO:
     """Crea o actualitza atòmicament `09_copilot_ia/skills/<skill_id>/SKILL.md` al disc sobirà."""
     from app.services.copilot.schemas import (
@@ -1614,7 +1614,7 @@ async def desar_copilot_skill_endpoint(
 @router.delete("/skills/{skill_id}")
 async def eliminar_copilot_skill_endpoint(
     skill_id: str,
-    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "ADMIN"])),
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS"])),
 ) -> Dict[str, Any]:
     """Elimina una carpeta de skill del disc sobirà de l'empresa via WSS."""
     from app.services.copilot.schemas import is_valid_skill_id
@@ -1637,7 +1637,7 @@ async def eliminar_copilot_skill_endpoint(
 @router.post("/skills/bootstrap")
 async def bootstrap_copilot_skills_endpoint(
     db: AsyncSession = Depends(get_db_with_tenant_context),
-    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "ADMIN"])),
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS"])),
 ) -> Dict[str, Any]:
     """Inicialitza `Copilot.md` i les 10 skills base de la vertical al disc sobirà (sense esborrar existents)."""
     from app.services.copilot.templates import initialize_sovereign_copilot_v4
@@ -1676,7 +1676,7 @@ class SkillProposeIn(BaseModel):
 @router.post("/skills/propose")
 async def proposar_copilot_skill_endpoint(
     payload: SkillProposeIn,
-    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "ADMIN"])),
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS"])),
 ) -> Dict[str, Any]:
     """Meta-skill `skill_creator` (HITL): proposa un esborrany de SKILL.md sense escriure a disc."""
     from app.services.copilot.skill_creator import propose_skill_from_conversation
@@ -2231,7 +2231,7 @@ async def sincronitzar_disc_sobira_empresa(
     dels fitxers JSON del disc dur dedicat (flota, clients, magatzem, operaris, OTs, etc.).
     """
     rol = str(claims.get("rol") or "").upper()
-    if rol not in ("BOSS", "ADMIN"):
+    if rol != "BOSS":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Només Direcció (BOSS / ADMIN) pot executar la re-sincronització completa del disc sobirà.",

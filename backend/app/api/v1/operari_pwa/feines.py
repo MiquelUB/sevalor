@@ -16,7 +16,8 @@ from app.api.v1.operari_pwa.jornada import (
     es_coord_gps_valida,
 )
 from app.core.db import get_db_with_tenant_context
-from app.core.security import get_current_user_id, require_roles
+from app.core.operari_access import require_operari_pwa_full
+from app.core.security import get_current_user_id
 from app.models.models import (
     Article,
     Client,
@@ -44,7 +45,7 @@ ALLOWED_FOTO_QA_MIMES = {
 router = APIRouter(
     prefix="/operari",
     tags=["Operari Feines"],
-    dependencies=[Depends(require_roles(["OPERARI", "CAPATAZ", "CAP_DE_COLLA"]))],
+    dependencies=[Depends(require_operari_pwa_full)],
 )
 
 
@@ -495,11 +496,10 @@ def _validar_geovalla_feina(feina: OrdreTreball, payload: ComencarFeinaRequest) 
         return None
 
     distancia = calcular_distancia_metres(payload.lat, payload.lng, dest_lat, dest_lng)
-    if distancia > 50.0 and not payload.desviacio_justificada:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Geovalla d'obra superada (distància: {distancia:.1f}m > 50m). Cal justificació de desviació.",
-        )
+    # GPS silenciós: si està fora de rang (>50m), es registra la desviació per al dashboard
+    # sense disparar cap alarma ni bloqueig a la PWA /operari.
+    if distancia > 50.0:
+        feina.desviacio_geovalla = True
     return distancia
 
 

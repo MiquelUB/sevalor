@@ -7,7 +7,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_db_with_tenant_context
-from app.core.security import require_roles
+from app.core.operari_access import require_operari_pwa_full
 from app.models.models import (
     Article,
     EstocMagatzem,
@@ -73,9 +73,7 @@ def validar_assignacio_vehicle_operari(vehicle: dict, operari: dict) -> bool:
 router = APIRouter(
     prefix="/operari/vehicles",
     tags=["Operari PWA Vehicles"],
-    dependencies=[
-        Depends(require_roles(["OPERARI", "CAPATAZ", "CAP_DE_COLLA", "BOSS", "SUPERADMIN"]))
-    ],
+    dependencies=[Depends(require_operari_pwa_full)],
 )
 
 
@@ -97,7 +95,7 @@ async def llistar_vehicles_pwa(
     vehicle_id: Optional[uuid.UUID] = None,
     ordre_treball_id: Optional[uuid.UUID] = None,
     db: AsyncSession = Depends(get_db_with_tenant_context),
-    claims: dict = Depends(require_roles(["OPERARI", "CAPATAZ", "CAP_DE_COLLA", "BOSS", "SUPERADMIN"])),
+    claims: dict = Depends(require_operari_pwa_full),
 ):
     empresa_id = request.state.empresa_id
     emp_uuid = uuid.UUID(empresa_id)
