@@ -76,6 +76,7 @@ class ProveidorOcr(BaseModel):
     adreca: Optional[str] = None
     telefon: Optional[str] = None
     email: Optional[str] = None
+    iban: Optional[str] = None
 
 
 class ConfirmarDocumentRequest(BaseModel):
@@ -1246,13 +1247,60 @@ async def processar_document_ocr(
     if not empresa_id or empresa_id == "undefined":
         raise HTTPException(status_code=401)
 
-    uuid.UUID(empresa_id)
+    emp_uuid = uuid.UUID(empresa_id)
 
     file_bytes = await fitxer.read()
 
+    # Carregar dades de l'empresa per conciliar el destinatari i passar node IA sobirà
+    from app.models.models import Empresa
+    from app.services.barema_service import obtenir_barema_empresa
     from app.services.ocr_service import processar_albara_ocr
 
-    ocr_result = await processar_albara_ocr(file_bytes)
+    emp = (await db.execute(select(Empresa).where(Empresa.id == emp_uuid))).scalars().first()
+    empresa_context: Optional[dict] = None
+    node_ia_url: Optional[str] = None
+    vault_token: Optional[str] = None
+    if emp:
+        empresa_context = {
+            "nom": emp.nom,
+            "rao_social_fiscal": emp.rao_social_fiscal,
+            "nif": emp.nif,
+            "adreca": emp.adreca,
+            "email_facturacio": emp.email_facturacio,
+        }
+        node_ia_url = emp.node_ia_url if emp.node_ia_actiu else None
+        vault_token = emp.vault_token
+
+    ocr_result = await processar_albara_ocr(
+        file_bytes,
+        node_ia_url=node_ia_url,
+        vault_token=vault_token,
+        empresa_context=empresa_context,
+    )
+    barema = await obtenir_barema_empresa(db, emp_uuid)
+    marge_defecte_pct = float((barema or {}).get("marge_materials_defecte_pct") or 0.0)
+
+    tipus_doc = ocr_result.get("tipus_document") or "ALBARA"
+    nums_albarans_vinc = list(ocr_result.get("numero_albarans_vinculats") or [])
+    data_doc_str = ocr_result.get("data_albara") or date.today().isoformat()
+    try:
+        data_doc_parsed = date.fromisoformat(data_doc_str)
+    except ValueError:
+        data_doc_parsed = date.today()
+
+    conciliacio_factura: Optional[dict] = None
+    if tipus_doc == "FACTURA" or nums_albarans_vinc:
+        from app.services.conciliacio_factura_service import conciliar_factura_amb_albarans
+
+        conciliacio_factura = await conciliar_factura_amb_albarans(
+            db=db,
+            empresa_id=emp_uuid,
+            proveidor_nif=ocr_result.get("proveidor_nif"),
+            proveidor_nom=ocr_result.get("proveidor_nom"),
+            data_document=data_doc_parsed,
+            numero_albarans_vinculats=nums_albarans_vinc,
+            linies_factura=ocr_result.get("linies") or [],
+        )
 
     # Retorna l'estructura estandarditzada per a la interfície
     return {
@@ -1262,16 +1310,62 @@ async def processar_document_ocr(
         "proveidor": {
             "nif": ocr_result.get("proveidor_nif") or "B00000000",
             "nom": ocr_result.get("proveidor_nom") or "Proveïdor per revisar",
-            "adreca": "",
-            "telefon": "",
-            "email": "",
+            "adreca": ocr_result.get("proveidor_adreca") or "",
+            "telefon": ocr_result.get("proveidor_telefon") or "",
+            "email": ocr_result.get("proveidor_email") or "",
+            "iban": ocr_result.get("proveidor_iban") or "",
         },
+        "receptor": {
+            "nom": ocr_result.get("receptor_nom") or "",
+            "nif": ocr_result.get("receptor_nif") or "",
+            "adreca": ocr_result.get("receptor_adreca") or "",
+        },
+        "validacio_empresa": ocr_result.get("validacio_empresa"),
+        "conciliacio_factura": conciliacio_factura,
+        "numero_albarans_vinculats": nums_albarans_vinc,
+        "marge_materials_defecte_pct": marge_defecte_pct,
         "numero_document": ocr_result.get("numero_albara")
-        or f"ALB-{date.today().strftime('%Y%m%d')}-01",
-        "tipus_document": "ALBARA",
-        "data_document": ocr_result.get("data_albara") or date.today().isoformat(),
+        or (
+            f"FAC-{date.today().strftime('%Y%m%d')}-01"
+            if tipus_doc == "FACTURA"
+            else f"ALB-{date.today().strftime('%Y%m%d')}-01"
+        ),
+        "tipus_document": tipus_doc,
+        "data_document": data_doc_str,
         "linies": ocr_result.get("linies") or [],
     }
+
+
+class ConciliarFacturaRequest(BaseModel):
+    proveidor: ProveidorOcr
+    data_document: Optional[date] = None
+    numero_albarans_vinculats: List[str] = []
+    linies: List[LiniaOcr] = []
+
+
+@router.post("/factura/conciliar", response_model=dict)
+async def conciliar_factura_preview(
+    request: Request,
+    payload: ConciliarFacturaRequest,
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+):
+    """Concilia en viu una factura contra els albarans vinculats i retorna totes les discordàncies."""
+    empresa_id = request.state.empresa_id
+    if not empresa_id or empresa_id == "undefined":
+        raise HTTPException(status_code=401)
+    emp_uuid = uuid.UUID(empresa_id)
+
+    from app.services.conciliacio_factura_service import conciliar_factura_amb_albarans
+
+    return await conciliar_factura_amb_albarans(
+        db=db,
+        empresa_id=emp_uuid,
+        proveidor_nif=payload.proveidor.nif,
+        proveidor_nom=payload.proveidor.nom,
+        data_document=payload.data_document,
+        numero_albarans_vinculats=payload.numero_albarans_vinculats,
+        linies_factura=[lin.model_dump() for lin in payload.linies],
+    )
 
 
 async def _resoldre_o_crear_proveidor_albara(
@@ -1279,12 +1373,18 @@ async def _resoldre_o_crear_proveidor_albara(
     empresa_id: uuid.UUID,
     prov_ocr: ProveidorOcr,
 ) -> Proveidor:
-    """Cerca o dona d'alta automàticament el proveïdor d'un albarà OCR amb codi seqüencial."""
+    """Cerca o dona d'alta automàticament el proveïdor d'un albarà OCR amb IBAN i dades de contacte."""
+    iban_net = (prov_ocr.iban or "").replace(" ", "").replace("-", "").upper() or None
+    tel_net = (prov_ocr.telefon or "").strip() or None
+    email_net = (prov_ocr.email or "").strip().lower() or None
+    nif_net = (prov_ocr.nif or "").strip().upper()
+    nom_net = (prov_ocr.nom or "").strip()
+
     stmt_prov = select(Proveidor).where(
         Proveidor.empresa_id == empresa_id,
         or_(
-            Proveidor.nif == prov_ocr.nif,
-            func.lower(Proveidor.rao_social) == prov_ocr.nom.strip().lower(),
+            Proveidor.nif == nif_net,
+            func.lower(Proveidor.rao_social) == nom_net.lower(),
         ),
     )
     prov = (await db.execute(stmt_prov)).scalars().first()
@@ -1293,19 +1393,22 @@ async def _resoldre_o_crear_proveidor_albara(
         prov = Proveidor(
             empresa_id=empresa_id,
             codi=codi_prov_auto,
-            rao_social=prov_ocr.nom,
-            nif=prov_ocr.nif,
-            telefon=prov_ocr.telefon,
-            email=prov_ocr.email,
+            rao_social=nom_net,
+            nif=nif_net,
+            telefon=tel_net,
+            email=email_net,
+            iban_xifrat_simetric=iban_net,
             especialitat="MATERIALS",
         )
         db.add(prov)
         await db.flush()
     else:
-        if prov_ocr.telefon and not prov.telefon:
-            prov.telefon = prov_ocr.telefon
-        if prov_ocr.email and not prov.email:
-            prov.email = prov_ocr.email
+        if tel_net and not prov.telefon:
+            prov.telefon = tel_net
+        if email_net and not prov.email:
+            prov.email = email_net
+        if iban_net and not prov.iban_xifrat_simetric:
+            prov.iban_xifrat_simetric = iban_net
         await db.flush()
     return prov
 
@@ -1332,13 +1435,19 @@ async def _aplicar_linies_albara_a_estoc(
     numero_document: str,
     linies: List[LiniaOcr],
 ) -> tuple[int, int, List[Article]]:
-    """Aplica les línies validades d'un albarà al magatzem, PMP i alertes d'estoc."""
+    """Aplica les línies validades d'un albarà al magatzem, PMP, descompte i marge configurat."""
+    from app.services.barema_service import obtenir_barema_empresa
+
+    barema = await obtenir_barema_empresa(db, empresa_id)
+    marge_config_defecte = float((barema or {}).get("marge_materials_defecte_pct") or 0.0)
+
     articles_creats = 0
     moviments_creats = 0
     articles_afectats: List[Article] = []
 
     for linia in linies:
-        nou_preu = float(linia.preu) * (1.0 - (float(linia.descompte_percent) / 100.0))
+        dte_pct = max(0.0, min(100.0, float(linia.descompte_percent or 0.0)))
+        nou_preu = float(linia.preu) * (1.0 - (dte_pct / 100.0))
 
         if linia.tipus == "EINA":
             quantitat = int(linia.quantitat) if linia.quantitat > 0 else 1
@@ -1372,6 +1481,11 @@ async def _aplicar_linies_albara_a_estoc(
 
         if not article:
             nom_net = linia.nom.strip()[:500] if linia.nom else "Article sense nom"
+            pvp_inicial = (
+                round(nou_preu * (1.0 + (marge_config_defecte / 100.0)), 2)
+                if marge_config_defecte > 0.0 and nou_preu > 0.0
+                else 0.0
+            )
             article = Article(
                 empresa_id=empresa_id,
                 referencia_inventari=ref_neta,
@@ -1379,8 +1493,10 @@ async def _aplicar_linies_albara_a_estoc(
                 unitat_mesura="UNITAT",
                 familia="GENERAL",
                 proveidor_id=prov.id,
-                descompte_proveidor=float(linia.descompte_percent),
+                descompte_proveidor=dte_pct,
+                marge_guanys=marge_config_defecte,
                 preu_cost=nou_preu,
+                preu_venda=pvp_inicial,
                 pmp_actual=nou_preu,
                 preu_cost_mitja=nou_preu,
                 preu_cost_ultim=nou_preu,
@@ -1391,10 +1507,10 @@ async def _aplicar_linies_albara_a_estoc(
             await db.flush()
             articles_creats += 1
         else:
-            proveidor_coincideix = article.proveidor_id == prov.id
             if not article.proveidor_id:
                 article.proveidor_id = prov.id
-            article.descompte_proveidor = float(linia.descompte_percent)
+            # Actualitzar sempre el descompte aplicat pel proveïdor a la Fitxa 360
+            article.descompte_proveidor = dte_pct
             estoc_res = await db.execute(
                 select(EstocMagatzem).where(
                     EstocMagatzem.empresa_id == empresa_id,
@@ -1422,9 +1538,12 @@ async def _aplicar_linies_albara_a_estoc(
                 article.ultim_preu_compra = nou_preu
             article.estoc_total_actual = max(0.0, estoc_total_actual) + float(linia.quantitat)
 
-            # Si coincideixen proveïdor i referència de producte, aplicar el marge automàticament al PVP
+            # Aplicar el marge de l'article o, si és 0%, el marge global configurat a /gestio/configuracio
             marge_art = float(getattr(article, "marge_guanys", 0.0) or 0.0)
-            if proveidor_coincideix and marge_art > 0.0 and float(article.preu_cost or 0.0) > 0.0:
+            if marge_art <= 0.0 and marge_config_defecte > 0.0:
+                article.marge_guanys = marge_config_defecte
+                marge_art = marge_config_defecte
+            if marge_art > 0.0 and float(article.preu_cost or 0.0) > 0.0:
                 article.preu_venda = round(
                     float(article.preu_cost) * (1.0 + (marge_art / 100.0)),
                     2,
@@ -1647,6 +1766,8 @@ async def confirmar_document(
                     "nif": prov.nif,
                     "telefon": prov.telefon,
                     "email": prov.email,
+                    "iban": prov.iban_xifrat_simetric,
+                    "adreca": payload.proveidor.adreca or "",
                 },
             )
             await SovereignStorageGateway.desar_entitat_json(
@@ -1791,6 +1912,8 @@ async def confirmar_document(
                     "nif": prov.nif,
                     "telefon": prov.telefon,
                     "email": prov.email,
+                    "iban": prov.iban_xifrat_simetric,
+                    "adreca": payload.proveidor.adreca or "",
                 },
             )
             await SovereignStorageGateway.desar_entitat_json(

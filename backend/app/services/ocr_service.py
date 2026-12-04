@@ -805,50 +805,331 @@ async def processar_dni_ocr(
     return consolidar_i_validar_ocr_operari([doc_extret])
 
 
+def _normalitzar_text_cmp(valor: Optional[str]) -> str:
+    """Normalitza text (sense accents, minúscules, sense puntuació) per a comparacions robustes."""
+    if not valor:
+        return ""
+    import unicodedata
+
+    nfd = unicodedata.normalize("NFD", str(valor))
+    sense_accents = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+    net = re.sub(r"[^a-z0-9\s]", " ", sense_accents.lower())
+    return re.sub(r"\s+", " ", net).strip()
+
+
+def _normalitzar_nif_cmp(nif: Optional[str]) -> str:
+    """Normalitza un NIF/CIF eliminant espais, guions, punts i prefix ES."""
+    if not nif:
+        return ""
+    net = re.sub(r"[^A-Z0-9]", "", str(nif).upper())
+    if net.startswith("ES") and len(net) >= 10:
+        net = net[2:]
+    return net
+
+
+def _coincideix_text_fuzzy(detectat: Optional[str], esperat: Optional[str], llindar: float = 0.5) -> bool:
+    """Comprova si un nom o adreça detectada coincideix amb l'esperada de l'empresa."""
+    n_det = _normalitzar_text_cmp(detectat)
+    n_esp = _normalitzar_text_cmp(esperat)
+    if not n_det or not n_esp:
+        return False
+    if n_det in n_esp or n_esp in n_det:
+        return True
+    stop = {"sl", "slu", "sa", "sau", "scp", "cb", "de", "del", "la", "el", "els", "les", "c", "carrer", "calle", "av", "avinguda", "num", "n"}
+    t_det = {t for t in n_det.split() if len(t) >= 2 and t not in stop}
+    t_esp = {t for t in n_esp.split() if len(t) >= 2 and t not in stop}
+    if not t_det or not t_esp:
+        return False
+    inter = len(t_det & t_esp)
+    ratio = inter / min(len(t_det), len(t_esp))
+    return ratio >= llindar
+
+
+def conciliar_empresa_destinataria(
+    *,
+    text_complet: str,
+    receptor_nom: Optional[str],
+    receptor_nif: Optional[str],
+    receptor_adreca: Optional[str],
+    empresa_context: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Valida si el destinatari/client de l'albarà correspon a l'empresa propietària."""
+    emp = empresa_context or {}
+    emp_nom = (emp.get("rao_social_fiscal") or emp.get("nom") or "").strip()
+    emp_nom_comercial = (emp.get("nom") or "").strip()
+    emp_nif = (emp.get("nif") or "").strip()
+    emp_adreca = (emp.get("adreca") or "").strip()
+
+    emp_nif_norm = _normalitzar_nif_cmp(emp_nif)
+    rec_nif_norm = _normalitzar_nif_cmp(receptor_nif)
+    text_norm_upper = re.sub(r"[^A-Z0-9]", "", (text_complet or "").upper())
+
+    coincideix_nif = bool(emp_nif_norm and rec_nif_norm and emp_nif_norm == rec_nif_norm)
+    if not coincideix_nif and emp_nif_norm and not rec_nif_norm and emp_nif_norm in text_norm_upper:
+        coincideix_nif = True
+        receptor_nif = emp_nif
+
+    coincideix_nom = (
+        _coincideix_text_fuzzy(receptor_nom, emp_nom, 0.5)
+        or _coincideix_text_fuzzy(receptor_nom, emp_nom_comercial, 0.5)
+    )
+    if not coincideix_nom and not receptor_nom and text_complet:
+        if (emp_nom and _normalitzar_text_cmp(emp_nom) in _normalitzar_text_cmp(text_complet)) or (
+            emp_nom_comercial and _normalitzar_text_cmp(emp_nom_comercial) in _normalitzar_text_cmp(text_complet)
+        ):
+            coincideix_nom = True
+            receptor_nom = emp_nom or emp_nom_comercial
+
+    coincideix_adreca = _coincideix_text_fuzzy(receptor_adreca, emp_adreca, 0.45)
+    if not coincideix_adreca and not receptor_adreca and emp_adreca and text_complet:
+        if _coincideix_text_fuzzy(text_complet, emp_adreca, 0.6):
+            coincideix_adreca = True
+            receptor_adreca = emp_adreca
+
+    hi_ha_dades_receptor = bool(receptor_nom or receptor_nif or receptor_adreca)
+
+    if not emp_nif_norm and not emp_nom:
+        estat = "NO_DETECTAT"
+        missatge = "No hi ha dades fiscals configurades a l'empresa per validar el destinatari."
+    elif coincideix_nif and (coincideix_nom or not receptor_nom):
+        estat = "OK"
+        missatge = f"Albarà conciliat correctament amb l'empresa ({emp_nom or emp_nom_comercial} · {emp_nif})."
+    elif coincideix_nom and coincideix_adreca and not rec_nif_norm:
+        estat = "OK"
+        missatge = f"Destinatari conciliat per nom i adreça amb {emp_nom or emp_nom_comercial}."
+    elif hi_ha_dades_receptor:
+        estat = "ALERTA"
+        discrepancies: List[str] = []
+        if emp_nif_norm and not coincideix_nif:
+            discrepancies.append(f"NIF/CIF ({receptor_nif or 'no detectat'} != {emp_nif})")
+        if (emp_nom or emp_nom_comercial) and not coincideix_nom:
+            discrepancies.append(f"Nom ({receptor_nom or 'no detectat'} != {emp_nom or emp_nom_comercial})")
+        if emp_adreca and not coincideix_adreca:
+            discrepancies.append(f"Adreça ({receptor_adreca or 'no detectada'} != {emp_adreca})")
+        missatge = (
+            "ATENCIÓ: L'albarà no coincideix amb les dades de la teva empresa. Discrepàncies: "
+            + ", ".join(discrepancies)
+        )
+    else:
+        estat = "NO_DETECTAT"
+        missatge = (
+            "No s'han pogut identificar automàticament les dades del destinatari/client a l'albarà. "
+            f"Verifica manualment que estigui dirigit a {emp_nom or emp_nom_comercial} ({emp_nif})."
+        )
+
+    return {
+        "estat": estat,
+        "coincideix_nif": coincideix_nif,
+        "coincideix_nom": coincideix_nom,
+        "coincideix_adreca": coincideix_adreca,
+        "empresa_esperada": {
+            "nom": emp_nom or emp_nom_comercial,
+            "nif": emp_nif,
+            "adreca": emp_adreca,
+        },
+        "receptor_detectat": {
+            "nom": receptor_nom or "",
+            "nif": receptor_nif or "",
+            "adreca": receptor_adreca or "",
+        },
+        "missatge": missatge,
+    }
+
+
 async def processar_albara_ocr(
     file_bytes: bytes,
     node_ia_url: Optional[str] = None,
     vault_token: Optional[str] = None,
+    empresa_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Extracció OCR d'Albarà de proveïdor o material."""
+    """Extracció OCR d'Albarà/Factura de proveïdor amb conciliació d'empresa destinatària, IBAN i contacte."""
     text = _extreure_text_de_fitxer(file_bytes)
+    emp_nif_norm = _normalitzar_nif_cmp((empresa_context or {}).get("nif"))
+    emp_email_norm = str((empresa_context or {}).get("email_facturacio") or "").strip().lower()
+
     resultat: Dict[str, Any] = {
         "status": ESTAT_REVISIO_MANUAL,
         "confidence": 0.0,
         "proveidor_nif": None,
         "proveidor_nom": None,
+        "proveidor_adreca": None,
+        "proveidor_telefon": None,
+        "proveidor_email": None,
+        "proveidor_iban": None,
+        "receptor_nom": None,
+        "receptor_nif": None,
+        "receptor_adreca": None,
+        "tipus_document": "ALBARA",
+        "numero_albarans_vinculats": [],
         "numero_albara": None,
         "data_albara": None,
         "linies": [],
+        "validacio_empresa": None,
     }
 
     # 1. Extracció directa determinista sobre text de PDF
     if text:
-        # NIF / CIF del proveïdor
-        prov_block = re.search(r"DADES DEL PROVE[ÏI]DOR[\s:\n\r]+([^\n\r]+(?:\n[^\n\r]+)?)", text, re.IGNORECASE)
-        if prov_block:
-            p_lines = [line.strip() for line in prov_block.group(1).splitlines() if line.strip() and not line.strip().upper().startswith("NIF")]
-            if p_lines:
-                resultat["proveidor_nom"] = p_lines[0]
-            nif_in_block = re.search(r"NIF:?\s*([A-Z0-9-]{8,11})", prov_block.group(0), re.IGNORECASE)
-            if nif_in_block:
-                resultat["proveidor_nif"] = nif_in_block.group(1).strip()
-
-        if not resultat["proveidor_nif"]:
-            nif_m = re.search(r"\b([A-HJ-NP-SU-W][0-9]{7}[0-9A-J]|[0-9]{8}[A-Z])\b", text.upper()) or re.search(
-                r"\b[A-Z]-?[0-9]{8}\b", text.upper()
-            )
-            if nif_m:
-                resultat["proveidor_nif"] = nif_m.group(0).replace(" ", "")
-
-        # Número d'albarà (evitar confondre amb NIF o codis de referència de l'article)
-        num_m = re.search(
-            r"(?:Núm\.?\s*Albar[àa]|Albar[àa]\s*n[úu]m\.?|Albar[àa]|N[úu]m\.?\s*Document|Codi\s*Albar[àa])[\s:]*([A-Z0-9\-_/]+)",
+        # 1a. Bloc de DESTINATARI / CLIENT (per conciliar amb l'empresa i no confondre amb el proveïdor)
+        client_block = re.search(
+            r"(?:DADES DEL CLIENT|DATOS DEL CLIENTE|DESTINATARI[OA]?|FACTURAR\s+A|CLIENT[E]?)[\s:\n\r]+([^\n\r]+(?:\n[^\n\r]+){0,4})",
             text,
             re.IGNORECASE,
-        ) or re.search(r"\b(ALB-[0-9]{4}-[0-9A-Z]+)\b", text, re.IGNORECASE)
+        )
+        if client_block:
+            c_txt = client_block.group(1)
+            c_lines = [ln.strip() for ln in c_txt.splitlines() if ln.strip()]
+            c_nif_m = re.search(r"(?:NIF|CIF|DNI)[\s:]*([A-Z0-9-]{8,12})", c_txt, re.IGNORECASE) or re.search(
+                r"\b([A-HJ-NP-SU-W][0-9]{7}[0-9A-J]|[0-9]{8}[A-Z])\b", c_txt.upper()
+            )
+            if c_nif_m:
+                resultat["receptor_nif"] = c_nif_m.group(1).strip() if c_nif_m.lastindex else c_nif_m.group(0).strip()
+            for cl in c_lines:
+                cl_up = cl.upper()
+                if re.match(r"^(?:NIF|CIF|DNI|TEL|EMAIL|CORREU|IBAN|DATA|FECHA|ALBAR)", cl_up):
+                    continue
+                if re.search(r"\b(?:C/|CARRER|CALLE|AV\.?|AVINGUDA|AVENIDA|POL\.?|POL[IÍ]GON|PL\.?|PLA[ÇC]A|CTRA\.?|\d{5})\b", cl_up):
+                    if not resultat["receptor_adreca"]:
+                        resultat["receptor_adreca"] = re.sub(r"^(?:ADRE[ÇC]A|DIRECCI[ÓO]N)[\s:]*", "", cl, flags=re.IGNORECASE).strip()
+                elif not resultat["receptor_nom"]:
+                    resultat["receptor_nom"] = re.sub(r"^(?:NOM|NOMBRE|RA[ÓO]\s*SOCIAL)[\s:]*", "", cl, flags=re.IGNORECASE).strip()
+
+        # 1b. Bloc del PROVEÏDOR EMISSOR
+        prov_block = re.search(
+            r"DADES DEL PROVE[ÏI]DOR[\s:\n\r]+([^\n\r]+(?:\n[^\n\r]+){0,4})",
+            text,
+            re.IGNORECASE,
+        )
+        if prov_block:
+            p_raw = prov_block.group(0)
+            p_lines = [
+                line.strip()
+                for line in prov_block.group(1).splitlines()
+                if line.strip() and not re.match(r"^(?:NIF|CIF|TEL|EMAIL|IBAN)", line.strip().upper())
+            ]
+            if p_lines:
+                resultat["proveidor_nom"] = p_lines[0]
+            nif_in_block = re.search(r"(?:NIF|CIF)[\s:]*([A-Z0-9-]{8,12})", p_raw, re.IGNORECASE)
+            if nif_in_block:
+                resultat["proveidor_nif"] = nif_in_block.group(1).strip()
+            for pl in p_lines[1:]:
+                if re.search(r"\b(?:C/|CARRER|CALLE|AV\.?|AVINGUDA|POL\.?|POL[IÍ]GON|\d{5})\b", pl.upper()):
+                    resultat["proveidor_adreca"] = pl
+                    break
+
+        # Cerca global de tots els NIF/CIF evitant agafar el NIF de la pròpia empresa com a proveïdor
+        if not resultat["proveidor_nif"]:
+            tots_nifs = re.findall(
+                r"\b(?:ES)?([A-HJ-NP-SU-W][0-9]{7}[0-9A-J]|[0-9]{8}[A-Z]|[A-Z]-?[0-9]{8})\b",
+                text.upper(),
+            )
+            for cand_nif in tots_nifs:
+                cand_norm = _normalitzar_nif_cmp(cand_nif)
+                if emp_nif_norm and cand_norm == emp_nif_norm:
+                    if not resultat["receptor_nif"]:
+                        resultat["receptor_nif"] = cand_norm
+                    continue
+                resultat["proveidor_nif"] = cand_norm
+                break
+
+        # IBAN del proveïdor (format europeu / espanyol ES + 22 dígits, amb o sense espais/guions)
+        iban_m = re.search(
+            r"(?:IBAN|COMPTE|CUENTA|TRANSFER[ÈE]NCIA)?[\s:]*\b([A-Z]{2}\d{2}(?:[\s-]?\d{4}){4,6}(?:[\s-]?\d{1,4})?)\b",
+            text.upper(),
+        )
+        if iban_m:
+            iban_clean = re.sub(r"[\s-]+", "", iban_m.group(1))
+            if 15 <= len(iban_clean) <= 34:
+                resultat["proveidor_iban"] = iban_clean
+
+        # Email del proveïdor (excloent l'email propi de l'empresa)
+        for em in re.findall(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", text):
+            if emp_email_norm and em.lower() == emp_email_norm:
+                continue
+            resultat["proveidor_email"] = em.strip().lower()
+            break
+
+        # Telèfon del proveïdor
+        tel_m = re.search(
+            r"(?:Tel\.?|Telf\.?|Tel[èe]fon|Tel[ée]fono|M[òo]bil|M[óo]vil|Tfno\.?)[\s:]*(\+?\d[\d\s.\-]{7,15}\d)",
+            text,
+            re.IGNORECASE,
+        ) or re.search(r"\b((?:\+34[\s.-]?)?[6789]\d{2}[\s.-]?\d{2,3}[\s.-]?\d{2,3})\b", text)
+        if tel_m:
+            resultat["proveidor_telefon"] = re.sub(r"\s+", " ", tel_m.group(1)).strip()
+
+        # Adreça del proveïdor (si no trobada al bloc i diferent de la del receptor)
+        if not resultat["proveidor_adreca"]:
+            adr_m = re.search(
+                r"(?:Adre[çc]a|Direcci[óo]n|Domicili[o]?)[\s:]+([^\n\r]{6,120})",
+                text,
+                re.IGNORECASE,
+            )
+            if adr_m:
+                cand_adr = adr_m.group(1).strip()
+                if not _coincideix_text_fuzzy(cand_adr, resultat.get("receptor_adreca"), 0.8):
+                    resultat["proveidor_adreca"] = cand_adr
+
+        # Detecció de tipus de document (FACTURA vs ALBARA) i albarans vinculats
+        has_factura_hdr = bool(
+            re.search(
+                r"\b(?:FACTURA(?:\s+(?:N[ÚU]M\.?|Nº|COMPLETA|SIMPLIFICADA|RECTIFICATIVA))?|N[ÚU]M\.?\s*FACTURA|FRA-\d|FAC-\d)\b",
+                text,
+                re.IGNORECASE,
+            )
+        )
+        has_albara_hdr = bool(
+            re.search(
+                r"^\s*(?:ALBAR[ÀA]|ALBARAN)\b|\b(?:N[ÚU]M\.?\s*ALBAR[ÀA]|ALBAR[ÀA]\s+N[ÚU]M\.?)\b",
+                text,
+                re.IGNORECASE | re.MULTILINE,
+            )
+        )
+        if has_factura_hdr:
+            resultat["tipus_document"] = "FACTURA"
+        elif has_albara_hdr:
+            resultat["tipus_document"] = "ALBARA"
+
+        # Número de document (prioritzar número de factura si és FACTURA)
+        if resultat["tipus_document"] == "FACTURA":
+            num_m = re.search(
+                r"(?:N[úu]m\.?\s*Factura|Factura\s*(?:n[úu]m\.?|nº|#)|N[úu]m\.?\s*Document)[\s:]*([A-Z0-9\-_/]+)",
+                text,
+                re.IGNORECASE,
+            ) or re.search(r"\b((?:FAC|FRA|FACT)-[0-9]{2,4}-[0-9A-Z]+)\b", text, re.IGNORECASE)
+        else:
+            num_m = re.search(
+                r"(?:Núm\.?\s*Albar[àa]|Albar[àa]\s*n[úu]m\.?|Albar[àa]|N[úu]m\.?\s*Document|Codi\s*Albar[àa])[\s:]*([A-Z0-9\-_/]+)",
+                text,
+                re.IGNORECASE,
+            ) or re.search(r"\b(ALB-[0-9]{2,4}-[0-9A-Z]+)\b", text, re.IGNORECASE)
         if num_m:
             resultat["numero_albara"] = num_m.group(1).strip()
+
+        # Extracció d'albarans vinculats quan entra una FACTURA
+        if resultat["tipus_document"] == "FACTURA":
+            albarans_trobats_txt: List[str] = []
+            # a) Línies explícites "Albarans vinculats: ALB-2026-01, ALB-2026-02" / "Segons albarà: ..."
+            for blk in re.findall(
+                r"(?:Albar[àa]ns?\s*(?:vinculats?|relacionats?|n[úu]m\.?|nº)?|Albaranes?\s*(?:vinculados?|relacionados?|n[úu]m\.?|nº)?|Ref\.?\s*Albar[àa]n?|Segons\s+albar[àa]ns?)[\s:]+([^\n\r]+)",
+                text,
+                re.IGNORECASE,
+            ):
+                for tok in re.split(r"[,;\s]+", blk.strip()):
+                    tok_clean = tok.strip(" .,:;#()")
+                    if (
+                        len(tok_clean) >= 4
+                        and any(ch.isdigit() for ch in tok_clean)
+                        and re.match(r"^[A-Z0-9][A-Z0-9\-_/]{2,35}$", tok_clean, re.IGNORECASE)
+                        and tok_clean.upper() != str(resultat.get("numero_albara") or "").upper()
+                    ):
+                        if tok_clean not in albarans_trobats_txt:
+                            albarans_trobats_txt.append(tok_clean)
+            # b) Codis explícits ALB-YYYY-XXX o ALB/XXX a qualsevol punt del text
+            for cod in re.findall(r"\b(ALB[-/][0-9A-Z]{2,}(?:[-/][0-9A-Z]+)*)\b", text, re.IGNORECASE):
+                cod_up = cod.strip().upper()
+                if cod_up != str(resultat.get("numero_albara") or "").upper() and cod_up not in [a.upper() for a in albarans_trobats_txt]:
+                    albarans_trobats_txt.append(cod.strip())
+            resultat["numero_albarans_vinculats"] = albarans_trobats_txt
 
         # Data
         data_m = re.search(r"\b(\d{2})[/.-](\d{2})[/.-](\d{4})\b", text)
@@ -860,29 +1141,33 @@ async def processar_albara_ocr(
                 resultat["data_albara"] = f"{data_iso.group(1)}-{data_iso.group(2)}-{data_iso.group(3)}"
 
         # Nom del proveïdor (evitar paraules reservades com REF, ALBARÀ, NIF, TOTAL)
-        linies_prohibides = ("albarà", "albara", "factura", "ref", "nº", "núm", "num", "data", "fecha", "cif", "nif", "pàgina", "pagina", "client", "destinatari", "adreça", "adreca", "total", "subtotal", "iva")
+        linies_prohibides = ("albarà", "albara", "factura", "ref", "nº", "núm", "num", "data", "fecha", "cif", "nif", "pàgina", "pagina", "client", "destinatari", "adreça", "adreca", "total", "subtotal", "iva", "iban")
         if not resultat["proveidor_nom"]:
-            prov_m = re.search(r"(?:Proveïdor|Proveedor|Empresa|Emissor)[\s:]+([^(\n\r]+)", text, re.IGNORECASE)
+            prov_m = re.search(r"(?:Proveïdor|Proveedor|Emissor|Emisor)[\s:]+([^(\n\r]+)", text, re.IGNORECASE)
             if prov_m and len(prov_m.group(1).strip()) > 3:
                 cand = prov_m.group(1).strip()
                 if not any(cand.lower().startswith(p) for p in linies_prohibides):
                     resultat["proveidor_nom"] = cand
 
         if not resultat["proveidor_nom"]:
-            # Cercar línia amb forma jurídica
+            # Cercar línia amb forma jurídica (excloent el nom del receptor)
             for linia in text.splitlines():
                 l_str = linia.strip()
                 if not l_str or any(l_str.lower().startswith(p) for p in linies_prohibides):
+                    continue
+                if resultat.get("receptor_nom") and _coincideix_text_fuzzy(l_str, resultat["receptor_nom"], 0.8):
                     continue
                 if re.search(r"\b(S\.?L\.?|S\.?A\.?|S\.?L\.?U\.?|S\.?C\.?P\.?|COOP)\b", l_str, re.IGNORECASE):
                     resultat["proveidor_nom"] = l_str
                     break
 
         if not resultat["proveidor_nom"]:
-            # Fallback primera línia vàlida que no sigui capçalera
+            # Fallback primera línia vàlida que no sigui capçalera ni receptor
             for linia in text.splitlines():
                 l_str = linia.strip()
                 if len(l_str) > 3 and not any(l_str.lower().startswith(p) for p in linies_prohibides):
+                    if resultat.get("receptor_nom") and _coincideix_text_fuzzy(l_str, resultat["receptor_nom"], 0.8):
+                        continue
                     resultat["proveidor_nom"] = l_str
                     break
 
@@ -911,16 +1196,15 @@ async def processar_albara_ocr(
                     p_m = re.search(r"(\d+(?:[.,]\d+)?)", parts[3]) if len(parts) > 3 else None
                     preu = float(p_m.group(1).replace(",", ".")) if p_m else 0.0
 
-
                     dte = 0.0
                     if len(parts) > 4:
-                        dte_m = re.search(r"(\d+(?:[.,]\d+)?)", parts[4])
+                        dte_m = re.search(r"-?\s*(\d+(?:[.,]\d+)?)\s*%?", parts[4])
                         if dte_m:
                             val_dte = float(dte_m.group(1).replace(",", "."))
                             if 0.0 <= val_dte <= 100.0:
                                 dte = val_dte
                     elif len(parts) > 3 and "%" in parts[3]:
-                        dte_m = re.search(r"(\d+(?:[.,]\d+)?)", parts[3])
+                        dte_m = re.search(r"-?\s*(\d+(?:[.,]\d+)?)\s*%", parts[3])
                         if dte_m:
                             val_dte = float(dte_m.group(1).replace(",", "."))
                             if 0.0 <= val_dte <= 100.0:
@@ -945,9 +1229,9 @@ async def processar_albara_ocr(
             try:
                 import fitz  # type: ignore[import-untyped]
                 doc_pdf = fitz.open(stream=file_bytes, filetype="pdf")
-                num_re = r"\d+(?:\.\d{3})*(?:,\d+)?"
+                num_re = r"\d+(?:\.\d{3})*(?:[.,]\d+)?"
                 num_pattern = re.compile(
-                    rf"(?P<qtat>{num_re})\s*(?:un\.?|kit|par|bob\.?|m|kg|l|joc|uds\.?|u\.?|bid\.?|pcs|capsa)?\s+(?P<preu>{num_re})\s*(?:€|eur)?\s*(?:(?P<dte>{num_re})\s*%?\s+)?(?P<total>{num_re})?\s*(?:€|eur)?",
+                    rf"(?P<qtat>{num_re})\s*(?:un\.?|kit|par|bob\.?|m|kg|l|joc|uds\.?|u\.?|bid\.?|pcs|capsa)?\s+(?P<preu>{num_re})\s*(?:€|eur)?\s*(?:-?\s*(?P<dte>{num_re})\s*%?\s+)?(?P<total>{num_re})?\s*(?:€|eur)?",
                     re.IGNORECASE,
                 )
 
@@ -978,9 +1262,10 @@ async def processar_albara_ocr(
                     for y, lstr in lines_grouped:
                         m = num_pattern.search(lstr)
                         if m:
-                            qtat_str = m.group("qtat").replace(".", "").replace(",", ".")
+                            qtat_str = m.group("qtat").replace(".", "").replace(",", ".") if "," in m.group("qtat") else m.group("qtat")
                             qtat = float(qtat_str) if qtat_str else 1.0
-                            preu_str = m.group("preu").replace(".", "").replace(",", ".")
+                            preu_raw = m.group("preu")
+                            preu_str = preu_raw.replace(".", "").replace(",", ".") if "," in preu_raw else preu_raw
                             preu = float(preu_str) if preu_str else 0.0
                             dte = 0.0
                             if m.group("dte"):
@@ -993,7 +1278,6 @@ async def processar_albara_ocr(
                                 pre_text = f"{unconsumed_desc} {pre_text}".strip()
                                 unconsumed_desc = ""
 
-                            # Extreure codi d'article (ex: MOD-450B, INV-HY-06, CAM-TER-IR, TUB-PE-32)
                             code_m = re.search(r"\b([A-Z0-9]{2,8}(?:-[A-Z0-9]{2,8})+)\b", pre_text)
                             if code_m:
                                 code = code_m.group(1)
@@ -1028,19 +1312,34 @@ async def processar_albara_ocr(
         if linies:
             resultat["linies"] = linies
 
-    # 2. Si no s'han obtingut línies o falta NIF, sol·licitar al node d'IA local (Multimodal / Text)
-    if (not resultat["proveidor_nif"] or not resultat["linies"]) and node_ia_url:
+    # 2. Si falten camps clau (NIF, IBAN, contacte, destinatari o línies), sol·licitar al node d'IA local
+    falta_camp_clau = (
+        not resultat["proveidor_nif"]
+        or not resultat["linies"]
+        or not resultat["proveidor_iban"]
+        or not resultat["receptor_nif"]
+    )
+    if falta_camp_clau and node_ia_url:
         prompt = (
             "Ets un extractor OCR industrial d'albarans i factures de proveïdors de Sevalor Suite.\n"
-            "Analitza el document i extreu les dades en format JSON pur:\n"
+            "Analitza el document i extreu les dades en format JSON pur diferenciant clarament el PROVEÏDOR EMISSOR del CLIENT/DESTINATARI:\n"
             "{\n"
-            '  "proveidor_nom": "Nom oficial de l\'empresa o proveïdor emissor (mai el número d\'albarà)",\n'
-            '  "proveidor_nif": "NIF o CIF de l\'emissor (ex: B12345678)",\n'
-            '  "numero_albara": "Número o codi del document (ex: ALB-2026-042)",\n'
+            '  "proveidor_nom": "Nom oficial de l\'empresa proveïdora emissora",\n'
+            '  "proveidor_nif": "NIF o CIF del proveïdor emissor (ex: B12345678)",\n'
+            '  "proveidor_adreca": "Adreça fiscal completa del proveïdor",\n'
+            '  "proveidor_telefon": "Telèfon de contacte del proveïdor",\n'
+            '  "proveidor_email": "Correu electrònic del proveïdor",\n'
+            '  "proveidor_iban": "Compte bancari IBAN del proveïdor sense espais (ex: ES9121000418450200051332)",\n'
+            '  "receptor_nom": "Nom del client/empresa destinatària de l\'albarà o factura",\n'
+            '  "receptor_nif": "NIF o CIF del client/empresa destinatària",\n'
+            '  "receptor_adreca": "Adreça del client/empresa destinatària",\n'
+            '  "tipus_document": "FACTURA o ALBARA",\n'
+            '  "numero_albarans_vinculats": ["ALB-2026-001", "ALB-2026-002"],\n'
+            '  "numero_albara": "Número o codi del document (ex: FAC-2026-042 o ALB-2026-042)",\n'
             '  "data_albara": "YYYY-MM-DD",\n'
             '  "linies": [\n'
             "    {\n"
-            '      "referencia": "Codi o referència de l\'article segons el proveïdor (ex: TUB-PE-32-10)",\n'
+            '      "referencia": "Codi o referència de l\'article segons el proveïdor",\n'
             '      "nom": "Descripció clara del material o eina",\n'
             '      "quantitat": 10.0,\n'
             '      "preu": 15.50,\n'
@@ -1049,10 +1348,9 @@ async def processar_albara_ocr(
             "    }\n"
             "  ]\n"
             "}\n"
-            "EXTRACCIÓ RIGUROSA: Extreu TOTS els articles de la taula, amb la quantitat numèrica exacta, el preu unitari i el descompte en percentatge (0.0 si no n'hi ha). Si és eina o màquina, tipus ha de ser 'EINA', sinó 'MATERIAL'."
+            "EXTRACCIÓ RIGUROSA: Extreu TOTS els articles de la taula, el percentatge de descompte exacte de cada línia (0.0 si no n'hi ha), l'IBAN i totes les dades de contacte del proveïdor, i les dades del destinatari/client."
         )
         b64 = None
-        # Si és un PDF, provar de renderitzar la primera pàgina a imatge JPEG per a l'IA multimodal
         if file_bytes.startswith(b"%PDF"):
             try:
                 import fitz  # type: ignore[import-untyped]
@@ -1069,11 +1367,42 @@ async def processar_albara_ocr(
             prompt, text, b64, max_tokens=2000, node_ia_url=node_ia_url, vault_token=vault_token
         )
         if ai_res:
-            for k in ("proveidor_nif", "proveidor_nom", "numero_albara", "data_albara"):
+            for k in (
+                "proveidor_nif",
+                "proveidor_nom",
+                "proveidor_adreca",
+                "proveidor_telefon",
+                "proveidor_email",
+                "proveidor_iban",
+                "receptor_nom",
+                "receptor_nif",
+                "receptor_adreca",
+                "numero_albara",
+                "data_albara",
+            ):
                 if ai_res.get(k) and not resultat.get(k):
-                    resultat[k] = ai_res[k]
+                    val = str(ai_res[k]).strip()
+                    if k == "proveidor_iban":
+                        val = re.sub(r"[\s-]+", "", val.upper())
+                    resultat[k] = val
+            if ai_res.get("tipus_document") in ("ALBARA", "FACTURA"):
+                resultat["tipus_document"] = ai_res["tipus_document"]
+            if ai_res.get("numero_albarans_vinculats") and not resultat["numero_albarans_vinculats"]:
+                raw_vinc = ai_res["numero_albarans_vinculats"]
+                if isinstance(raw_vinc, list):
+                    resultat["numero_albarans_vinculats"] = [str(x).strip() for x in raw_vinc if str(x).strip()]
             if ai_res.get("linies") and not resultat["linies"]:
                 resultat["linies"] = ai_res["linies"]
+
+    # 3. Conciliació obligatòria del destinatari contra les dades de l'empresa propietària
+    if empresa_context is not None:
+        resultat["validacio_empresa"] = conciliar_empresa_destinataria(
+            text_complet=text or "",
+            receptor_nom=resultat.get("receptor_nom"),
+            receptor_nif=resultat.get("receptor_nif"),
+            receptor_adreca=resultat.get("receptor_adreca"),
+            empresa_context=empresa_context,
+        )
 
     trobat = bool(resultat.get("proveidor_nif") or resultat.get("numero_albara") or resultat.get("linies"))
     resultat["status"] = ESTAT_EXTRET_AUTOMATIC if trobat else ESTAT_REVISIO_MANUAL

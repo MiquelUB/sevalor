@@ -505,21 +505,66 @@ function MagatzemContent() {
       if (!res.ok) throw new Error("Error processant l'albarà");
       const data = await res.json();
       const ocrNormalitzat = {
-        proveidor: data.proveidor || {
-          nif: data.ocr_data?.proveidor_nif || "",
-          nom: data.ocr_data?.proveidor_nom || "Proveïdor per revisar",
+        proveidor: {
+          nif: data.proveidor?.nif || data.ocr_data?.proveidor_nif || "",
+          nom: data.proveidor?.nom || data.ocr_data?.proveidor_nom || "Proveïdor per revisar",
+          adreca: data.proveidor?.adreca || data.ocr_data?.proveidor_adreca || "",
+          telefon: data.proveidor?.telefon || data.ocr_data?.proveidor_telefon || "",
+          email: data.proveidor?.email || data.ocr_data?.proveidor_email || "",
+          iban: data.proveidor?.iban || data.ocr_data?.proveidor_iban || "",
         },
+        receptor: data.receptor || {
+          nom: data.ocr_data?.receptor_nom || "",
+          nif: data.ocr_data?.receptor_nif || "",
+          adreca: data.ocr_data?.receptor_adreca || "",
+        },
+        validacio_empresa: data.validacio_empresa || data.ocr_data?.validacio_empresa || null,
+        conciliacio_factura: data.conciliacio_factura || null,
+        marge_materials_defecte_pct: Number(data.marge_materials_defecte_pct || 0),
         numero_document: data.numero_document || data.ocr_data?.numero_albara || "",
-        tipus_document: data.tipus_document || "ALBARA",
+        tipus_document: data.tipus_document || data.ocr_data?.tipus_document || "ALBARA",
         data_document: data.data_document || data.ocr_data?.data_albara || new Date().toISOString().split("T")[0],
         linies: data.linies || data.ocr_data?.linies || [],
-        numero_albarans_vinculats: data.numero_albarans_vinculats || [],
+        numero_albarans_vinculats: data.numero_albarans_vinculats || data.ocr_data?.numero_albarans_vinculats || [],
       };
       setResultatOcr(ocrNormalitzat);
     } catch (err: any) {
       setError(err.message || "Error al processar l'albarà OCR");
     } finally {
       setProcessantOcr(false);
+    }
+  };
+
+  const handleReconciliarFactura = async (ocrActual?: any) => {
+    const target = ocrActual || resultatOcr;
+    if (!target) return;
+    try {
+      const conc = await apiFetch<any>("/gestio/magatzem/factura/conciliar", {
+        method: "POST",
+        body: JSON.stringify({
+          proveidor: {
+            nif: target.proveidor?.nif || "B00000000",
+            nom: target.proveidor?.nom || "Proveïdor",
+            adreca: target.proveidor?.adreca || "",
+            telefon: target.proveidor?.telefon || "",
+            email: target.proveidor?.email || "",
+            iban: target.proveidor?.iban || "",
+          },
+          data_document: target.data_document || null,
+          numero_albarans_vinculats: target.numero_albarans_vinculats || [],
+          linies: (target.linies || []).map((l: any) => ({
+            referencia: l.referencia || "",
+            nom: l.nom || "",
+            quantitat: Number(l.quantitat) || 0,
+            preu: Number(l.preu) || 0,
+            descompte_percent: Number(l.descompte_percent) || 0,
+            tipus: l.tipus || "MATERIAL",
+          })),
+        }),
+      });
+      setResultatOcr((prev: any) => (prev ? { ...prev, conciliacio_factura: conc } : prev));
+    } catch (err: any) {
+      setError(err?.message || "No s'ha pogut reconciliar la factura amb els albarans.");
     }
   };
 
@@ -540,6 +585,7 @@ function MagatzemContent() {
             adreca: resultatOcr.proveidor?.adreca || "",
             telefon: resultatOcr.proveidor?.telefon || "",
             email: resultatOcr.proveidor?.email || "",
+            iban: resultatOcr.proveidor?.iban || "",
           },
           numero_document: resultatOcr.numero_document || `ALB-${Date.now()}`,
           tipus_document: resultatOcr.tipus_document || "ALBARA",
@@ -606,6 +652,7 @@ function MagatzemContent() {
             adreca: resultatOcr.proveidor?.adreca || "",
             telefon: resultatOcr.proveidor?.telefon || "",
             email: resultatOcr.proveidor?.email || "",
+            iban: resultatOcr.proveidor?.iban || "",
           },
           numero_document: resultatOcr.numero_document || `ALB-${Date.now()}`,
           tipus_document: resultatOcr.tipus_document || "ALBARA",
@@ -2278,6 +2325,236 @@ function MagatzemContent() {
                         />
                       </div>
                     </div>
+
+                    {/* Dades bancàries i de contacte del Proveïdor (IBAN, Email, Telèfon, Adreça) */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 pt-2 border-t border-slate-200/70 dark:border-slate-700/70">
+                      <div>
+                        <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">
+                          IBAN Proveïdor
+                        </label>
+                        <input
+                          type="text"
+                          value={resultatOcr.proveidor?.iban || ""}
+                          onChange={(e) =>
+                            setResultatOcr({
+                              ...resultatOcr,
+                              proveidor: { ...resultatOcr.proveidor, iban: e.target.value.toUpperCase() },
+                            })
+                          }
+                          placeholder="ES00 0000 0000 0000 0000 0000"
+                          className="w-full px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs font-mono text-slate-800 dark:text-slate-100 uppercase"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">
+                          Email Proveïdor
+                        </label>
+                        <input
+                          type="email"
+                          value={resultatOcr.proveidor?.email || ""}
+                          onChange={(e) =>
+                            setResultatOcr({
+                              ...resultatOcr,
+                              proveidor: { ...resultatOcr.proveidor, email: e.target.value },
+                            })
+                          }
+                          placeholder="facturacio@proveidor.cat"
+                          className="w-full px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs text-slate-800 dark:text-slate-100"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">
+                          Telèfon Proveïdor
+                        </label>
+                        <input
+                          type="text"
+                          value={resultatOcr.proveidor?.telefon || ""}
+                          onChange={(e) =>
+                            setResultatOcr({
+                              ...resultatOcr,
+                              proveidor: { ...resultatOcr.proveidor, telefon: e.target.value },
+                            })
+                          }
+                          placeholder="+34 930 000 000"
+                          className="w-full px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs text-slate-800 dark:text-slate-100"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">
+                          Adreça Proveïdor
+                        </label>
+                        <input
+                          type="text"
+                          value={resultatOcr.proveidor?.adreca || ""}
+                          onChange={(e) =>
+                            setResultatOcr({
+                              ...resultatOcr,
+                              proveidor: { ...resultatOcr.proveidor, adreca: e.target.value },
+                            })
+                          }
+                          placeholder="Carrer / Polígon..."
+                          className="w-full px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs text-slate-800 dark:text-slate-100"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Conciliació del destinatari de l'albarà amb les dades de l'empresa */}
+                    {resultatOcr.validacio_empresa && (
+                      <div
+                        data-testid="albara-validacio-empresa"
+                        className={`p-3 rounded-xl border text-xs space-y-1.5 ${
+                          resultatOcr.validacio_empresa.estat === "OK"
+                            ? "bg-emerald-50 dark:bg-emerald-950/30 border-emerald-300 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200"
+                            : resultatOcr.validacio_empresa.estat === "ALERTA"
+                            ? "bg-rose-50 dark:bg-rose-950/40 border-rose-300 dark:border-rose-800 text-rose-900 dark:text-rose-200"
+                            : "bg-amber-50 dark:bg-amber-950/30 border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <span className="font-bold">
+                            {resultatOcr.validacio_empresa.estat === "OK"
+                              ? "Destinatari conciliat amb l'empresa"
+                              : resultatOcr.validacio_empresa.estat === "ALERTA"
+                              ? "ALERTA: Destinatari de l'albarà no coincideix amb l'empresa"
+                              : "Destinatari no detectat automàticament"}
+                          </span>
+                          <div className="flex items-center gap-1.5 text-[10px] font-bold">
+                            <span className={`px-1.5 py-0.5 rounded ${resultatOcr.validacio_empresa.coincideix_nif ? "bg-emerald-600 text-white" : "bg-rose-600/20 text-rose-700 dark:text-rose-300"}`}>
+                              NIF {resultatOcr.validacio_empresa.coincideix_nif ? "OK" : "✕"}
+                            </span>
+                            <span className={`px-1.5 py-0.5 rounded ${resultatOcr.validacio_empresa.coincideix_nom ? "bg-emerald-600 text-white" : "bg-rose-600/20 text-rose-700 dark:text-rose-300"}`}>
+                              Nom {resultatOcr.validacio_empresa.coincideix_nom ? "OK" : "✕"}
+                            </span>
+                            <span className={`px-1.5 py-0.5 rounded ${resultatOcr.validacio_empresa.coincideix_adreca ? "bg-emerald-600 text-white" : "bg-amber-600/20 text-amber-800 dark:text-amber-300"}`}>
+                              Adreça {resultatOcr.validacio_empresa.coincideix_adreca ? "OK" : "✕"}
+                            </span>
+                          </div>
+                        </div>
+                        <p className="text-[11px]">{resultatOcr.validacio_empresa.missatge}</p>
+                        {resultatOcr.marge_materials_defecte_pct > 0 && (
+                          <p className="text-[11px] opacity-80">
+                            Marge global configurat a Configuració: <strong>+{resultatOcr.marge_materials_defecte_pct}%</strong> (s&apos;aplicarà automàticament als productes nous o sense marge propi).
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Tipus de document + Conciliació Factura <-> Albarans */}
+                    <div className="pt-2 border-t border-slate-200/70 dark:border-slate-700/70 space-y-2.5">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <div className="flex items-center gap-1.5">
+                          <label className="text-[10px] uppercase font-bold text-slate-400">Tipus:</label>
+                          <select
+                            value={resultatOcr.tipus_document || "ALBARA"}
+                            onChange={(e) => {
+                              const nouTipus = e.target.value;
+                              const updated = { ...resultatOcr, tipus_document: nouTipus };
+                              setResultatOcr(updated);
+                              if (nouTipus === "FACTURA") {
+                                void handleReconciliarFactura(updated);
+                              }
+                            }}
+                            className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs font-bold text-slate-800 dark:text-slate-100"
+                          >
+                            <option value="ALBARA">ALBARÀ</option>
+                            <option value="FACTURA">FACTURA</option>
+                          </select>
+                        </div>
+
+                        {resultatOcr.tipus_document === "FACTURA" && (
+                          <div className="flex-1 flex items-center gap-2 min-w-[240px]">
+                            <label className="text-[10px] uppercase font-bold text-slate-400 shrink-0">
+                              Albarans vinculats:
+                            </label>
+                            <input
+                              type="text"
+                              value={(resultatOcr.numero_albarans_vinculats || []).join(", ")}
+                              onChange={(e) => {
+                                const nums = e.target.value
+                                  .split(",")
+                                  .map((s) => s.trim())
+                                  .filter(Boolean);
+                                setResultatOcr({ ...resultatOcr, numero_albarans_vinculats: nums });
+                              }}
+                              placeholder="ALB-2026-001, ALB-2026-002"
+                              className="flex-1 px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs font-mono text-slate-800 dark:text-slate-100"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => void handleReconciliarFactura()}
+                              className="px-3 py-1 rounded-lg bg-primary text-white text-xs font-bold hover:opacity-90 shrink-0 cursor-pointer"
+                            >
+                              Conciliar
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {resultatOcr.tipus_document === "FACTURA" && resultatOcr.conciliacio_factura && (
+                        <div
+                          data-testid="factura-conciliacio-panel"
+                          className={`p-3 rounded-xl border text-xs space-y-2 ${
+                            resultatOcr.conciliacio_factura.estat === "CONCILIADA"
+                              ? "bg-emerald-50 dark:bg-emerald-950/30 border-emerald-300 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200"
+                              : "bg-rose-50 dark:bg-rose-950/40 border-rose-300 dark:border-rose-800 text-rose-900 dark:text-rose-200"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <span className="font-bold">
+                              {resultatOcr.conciliacio_factura.estat === "CONCILIADA"
+                                ? "Conciliació Factura ↔ Albarans: OK"
+                                : `AVÍS DE DISCORDÀNCIA (${resultatOcr.conciliacio_factura.discordancies?.length || 0})`}
+                            </span>
+                            <span className="font-mono text-[11px] font-bold">
+                              Factura: {Number(resultatOcr.conciliacio_factura.total_factura_net || 0).toFixed(2)} € · Albarans: {Number(resultatOcr.conciliacio_factura.total_albarans_net || 0).toFixed(2)} €
+                              {Math.abs(Number(resultatOcr.conciliacio_factura.diferencia_eur || 0)) > 0.01 && (
+                                <span className="ml-1.5 px-1.5 py-0.5 rounded bg-rose-600 text-white">
+                                  Dif: {Number(resultatOcr.conciliacio_factura.diferencia_eur) > 0 ? "+" : ""}
+                                  {Number(resultatOcr.conciliacio_factura.diferencia_eur).toFixed(2)} €
+                                </span>
+                              )}
+                            </span>
+                          </div>
+                          <p className="text-[11px]">{resultatOcr.conciliacio_factura.resum}</p>
+
+                          {Array.isArray(resultatOcr.conciliacio_factura.albarans_trobats) &&
+                            resultatOcr.conciliacio_factura.albarans_trobats.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5 pt-0.5">
+                                {resultatOcr.conciliacio_factura.albarans_trobats.map((a: any) => (
+                                  <span
+                                    key={a.id}
+                                    className="px-2 py-0.5 rounded-md bg-white/80 dark:bg-slate-900/70 border border-current/20 font-mono text-[10px] font-bold"
+                                  >
+                                    {a.numero_albara} ({Number(a.import_net || 0).toFixed(2)} €)
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+
+                          {Array.isArray(resultatOcr.conciliacio_factura.discordancies) &&
+                            resultatOcr.conciliacio_factura.discordancies.length > 0 && (
+                              <ul className="space-y-1 pt-1 border-t border-rose-300/60 dark:border-rose-800/60">
+                                {resultatOcr.conciliacio_factura.discordancies.map((d: any, i: number) => (
+                                  <li
+                                    key={i}
+                                    className="flex flex-wrap items-center justify-between gap-2 text-[11px] bg-white/75 dark:bg-slate-900/60 px-2.5 py-1.5 rounded-lg border border-rose-200 dark:border-rose-900"
+                                  >
+                                    <span className="font-semibold">
+                                      <span className="uppercase font-mono text-[10px] px-1.5 py-0.5 rounded bg-rose-600 text-white mr-1.5">
+                                        {d.tipus}
+                                      </span>
+                                      {d.missatge}
+                                    </span>
+                                    <span className="font-mono text-[10px] text-rose-700 dark:text-rose-300 shrink-0">
+                                      Fac: <strong>{d.valor_factura}</strong> · Alb: <strong>{d.valor_albara}</strong>
+                                    </span>
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                        </div>
+                      )}
+                    </div>
                   </div>
 
                   {/* Capçalera de secció de línies amb botó d'afegir */}
@@ -2346,8 +2623,24 @@ function MagatzemContent() {
                                     Number(a.marge_guanys || 0) > 0
                                 )
                               : undefined;
+                          const refUp = refTrim.toUpperCase();
+                          const discLinia =
+                            resultatOcr.tipus_document === "FACTURA" &&
+                            Array.isArray(resultatOcr.conciliacio_factura?.discordancies)
+                              ? resultatOcr.conciliacio_factura.discordancies.filter(
+                                  (d: any) => String(d.referencia || "").trim().toUpperCase() === refUp
+                                )
+                              : [];
+                          const teDiscordanciaLinia = discLinia.length > 0;
                           return (
-                            <tr key={idx} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40">
+                            <tr
+                              key={idx}
+                              className={
+                                teDiscordanciaLinia
+                                  ? "bg-rose-50/90 dark:bg-rose-950/35 ring-1 ring-inset ring-rose-400/70"
+                                  : "hover:bg-slate-50/60 dark:hover:bg-slate-800/40"
+                              }
+                            >
                               <td className="p-2">
                                 <button
                                   type="button"
@@ -2387,6 +2680,15 @@ function MagatzemContent() {
                                   placeholder="Descripció de l'article"
                                   className="w-full min-w-[180px] bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded px-1.5 py-0.5 text-xs text-slate-800 dark:text-slate-100"
                                 />
+                                {teDiscordanciaLinia && (
+                                  <div className="mt-1 space-y-0.5">
+                                    {discLinia.map((d: any, di: number) => (
+                                      <p key={di} className="text-[10px] font-bold text-rose-700 dark:text-rose-300 leading-tight">
+                                        ⚠ {d.missatge}
+                                      </p>
+                                    ))}
+                                  </div>
+                                )}
                               </td>
                               <td className="p-2 text-right">
                                 <input
