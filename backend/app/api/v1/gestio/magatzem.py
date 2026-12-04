@@ -1507,6 +1507,7 @@ async def _aplicar_linies_albara_a_estoc(
             await db.flush()
             articles_creats += 1
         else:
+            proveidor_coincideix = article.proveidor_id is None or article.proveidor_id == prov.id
             if not article.proveidor_id:
                 article.proveidor_id = prov.id
             # Actualitzar sempre el descompte aplicat pel proveïdor a la Fitxa 360
@@ -1538,12 +1539,13 @@ async def _aplicar_linies_albara_a_estoc(
                 article.ultim_preu_compra = nou_preu
             article.estoc_total_actual = max(0.0, estoc_total_actual) + float(linia.quantitat)
 
-            # Aplicar el marge de l'article o, si és 0%, el marge global configurat a /gestio/configuracio
+            # Aplicar el marge de l'article (o el global de /gestio/configuracio si és 0%)
+            # quan el proveïdor coincideix amb el de l'article (o no tenia proveïdor assignat)
             marge_art = float(getattr(article, "marge_guanys", 0.0) or 0.0)
             if marge_art <= 0.0 and marge_config_defecte > 0.0:
                 article.marge_guanys = marge_config_defecte
                 marge_art = marge_config_defecte
-            if marge_art > 0.0 and float(article.preu_cost or 0.0) > 0.0:
+            if proveidor_coincideix and marge_art > 0.0 and float(article.preu_cost or 0.0) > 0.0:
                 article.preu_venda = round(
                     float(article.preu_cost) * (1.0 + (marge_art / 100.0)),
                     2,
