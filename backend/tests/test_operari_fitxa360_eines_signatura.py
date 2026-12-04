@@ -262,13 +262,22 @@ async def test_fitxa360_vehicle_eines_signatura_i_trajecte(admin_session):
     """Valida Fitxa 360 completa: eines visibles per la colla, trajecte persistent, signatura inline i picking furgoneta."""
     s = await _seed_tenant_fitxa360(admin_session, "t1")
     token_ajudant = _crear_token(s["ajudant_id"], s["empresa_id"], rol="OPERARI")
-    headers = {
+    headers_ajudant = {
         "Authorization": f"Bearer {token_ajudant}",
+        "X-Empresa-ID": s["empresa_id"],
+    }
+    token_cap = _crear_token(s["cap_id"], s["empresa_id"], rol="CAP_DE_COLLA")
+    headers = {
+        "Authorization": f"Bearer {token_cap}",
         "X-Empresa-ID": s["empresa_id"],
     }
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
-        # 1. Fitxa 360 oberta per l'ajudant (no cap_de_colla) veu vehicle, picking i eines de l'OT
+        # 0. L'ajudant (OPERARI sota Cap de Colla) té restringit l'accés a feines (403, només fitxatge)
+        res_ajudant = await ac.get(f"/api/v1/operari/feines/{s['ot_id']}", headers=headers_ajudant)
+        assert res_ajudant.status_code == 403
+
+        # 1. Fitxa 360 oberta pel Cap de Colla veu vehicle, picking i eines de l'OT
         res_detall = await ac.get(f"/api/v1/operari/feines/{s['ot_id']}", headers=headers)
         assert res_detall.status_code == 200
         d = res_detall.json()

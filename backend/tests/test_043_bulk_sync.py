@@ -23,9 +23,12 @@ async def setup_sync(admin_session, boss_token):
     admin_session.add(usuari)
     await admin_session.commit()
 
+    from app.core.security import create_access_token
+    operari_token = create_access_token({"sub": str(user_id), "rol": "OPERARI", "empresa_id": str(empresa_id)})
+
     return {
         "empresa_id": empresa_id,
-        "token": token,
+        "token": operari_token,
         "user_id": user_id
     }
 

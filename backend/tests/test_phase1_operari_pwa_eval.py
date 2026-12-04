@@ -353,14 +353,14 @@ async def test_f1_06_iniciar_trajecte_i_geovalla(operari_f1_setup):
         assert res_trajecte.json()["eta_minuts"] == 25
         assert res_trajecte.json()["estat_vehicle"] == "EN_TRANSIT"
 
-        # 2. Començar Feina a 5km de distància (adreça és 41.3851, 2.1734) -> HTTP 400 Geovalla (Spec 013 RF-12.1)
-        res_geo_fail = await client.put(
+        # 2. Començar Feina a 5km de distància (adreça és 41.3851, 2.1734) -> GPS silenciós: HTTP 200 i registra desviacio_geovalla=True
+        res_geo_silencios = await client.put(
             f"/operari/feines/{ot_id}/comencar",
             json={"lat": 41.4200, "lng": 2.2000, "desviacio_justificada": False},
             headers=headers
         )
-        assert res_geo_fail.status_code == 400
-        assert "Geovalla d'obra superada" in res_geo_fail.json()["detail"]
+        assert res_geo_silencios.status_code == 200
+        assert res_geo_silencios.json()["desviacio_geovalla"] is True
 
         # 3. Començar Feina a distància < 50m (ex: a 5 metres) -> HTTP 200 EN_CURS
         res_geo_ok = await client.put(

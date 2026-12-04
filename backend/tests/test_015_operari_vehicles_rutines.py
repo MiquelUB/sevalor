@@ -26,13 +26,16 @@ async def test_vehicle_checkin_checkout_repostatge(admin_session, headers, boss_
         admin_session.add(Usuari(
             id=uuid.UUID(user_id),
             empresa_id=uuid.UUID(empresa_id),
-            nom="Boss",
-            email="boss@test.local",
+            nom="Cap Flota",
+            email="cap_flota@test.local",
             password_hash="pwd",
-            rol="BOSS",
+            rol="CAP_DE_COLLA",
             nif="B" + str(uuid.uuid4())[:8].upper()
         ))
         await admin_session.flush()
+        from app.core.security import create_access_token
+        cap_token = create_access_token({"sub": str(user_id), "rol": "CAP_DE_COLLA", "empresa_id": str(empresa_id)})
+        headers = {"Authorization": f"Bearer {cap_token}", "X-Empresa-ID": str(empresa_id)}
     except Exception as e:
         print("Failed to decode token", e)
 

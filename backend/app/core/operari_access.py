@@ -132,9 +132,21 @@ async def resolve_operari_pwa_access(
             reason="No tens cap Ordre de Treball activa assignada per accedir a la PWA de camp.",
         )
 
-    # Rol OPERARI: sempre pot fitxar; obté accés complet si té almenys una OT activa en solitari
-    # (sense un altre Cap de Colla assignat a aquella OT).
+    # Rol OPERARI: sempre pot fitxar.
+    # - Si està assignat amb un Cap de Colla (en una OT activa amb Cap de Colla o amb cap_de_grup_id
+    #   assignat a RRHH) i NO té cap OT activa en solitari -> FITXATGE_ONLY.
+    # - Si té una OT activa assignada en solitari o no està sota cap Cap de Colla -> FULL (Cap de Colla).
+    usr_cap_grup = (
+        await db.execute(
+            select(Usuari.cap_de_grup_id).where(
+                Usuari.id == user_id,
+                Usuari.empresa_id == empresa_id,
+            )
+        )
+    ).scalar_one_or_none()
+
     is_solo_on_ot = False
+    is_under_cap_on_ot = False
     if ots_actives:
         ot_ids = [ot.id for ot in ots_actives]
         pivot_rows = (
@@ -155,37 +167,36 @@ async def resolve_operari_pwa_access(
             )
 
         for ot in ots_actives:
-            # Si l'OT té un altre cap_de_colla_id diferent d'aquest operari -> va amb Cap de Colla
-            if ot.cap_de_colla_id and ot.cap_de_colla_id != user_id:
-                continue
             members = members_by_ot.get(ot.id, [])
-            te_altre_cap = any(
+            te_altre_cap = (ot.cap_de_colla_id is not None and ot.cap_de_colla_id != user_id) or any(
                 m_uid != user_id and (m_rol == "CAP_DE_COLLA" or m_es_cap)
                 for m_uid, m_rol, m_es_cap in members
             )
-            if not te_altre_cap:
+            if te_altre_cap:
+                is_under_cap_on_ot = True
+            else:
                 is_solo_on_ot = True
-                break
 
-    if is_solo_on_ot:
+    esta_sota_cap = is_under_cap_on_ot or (usr_cap_grup is not None)
+    if esta_sota_cap and not is_solo_on_ot:
         return OperariPwaAccess(
             can_access_pwa=True,
-            pwa_mode=PWA_MODE_FULL,
-            effective_role="CAP_DE_COLLA",
-            has_assigned_ot=True,
-            is_solo_on_ot=True,
+            pwa_mode=PWA_MODE_FITXATGE_ONLY,
+            effective_role="OPERARI_FITXATGE",
+            has_assigned_ot=has_assigned_ot,
+            is_solo_on_ot=False,
+            reason=(
+                "Assignat sota supervisió de Cap de Colla: només tens accés a fitxatge d'inici "
+                "i fi de jornada."
+            ),
         )
 
     return OperariPwaAccess(
         can_access_pwa=True,
-        pwa_mode=PWA_MODE_FITXATGE_ONLY,
-        effective_role="OPERARI_FITXATGE",
+        pwa_mode=PWA_MODE_FULL,
+        effective_role="CAP_DE_COLLA",
         has_assigned_ot=has_assigned_ot,
-        is_solo_on_ot=False,
-        reason=(
-            "Assignat sota supervisió de Cap de Colla: només tens accés a fitxatge d'inici "
-            "i fi de jornada."
-        ),
+        is_solo_on_ot=is_solo_on_ot,
     )
 
 
@@ -228,8 +239,8 @@ async def _resolve_access_from_request(
 
 async def require_operari_pwa_fitxatge(
     request: Request,
-    db: AsyncSession = Depends(get_db_with_tenant_context),
     claims: Dict[str, Any] = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_with_tenant_context),
 ) -> Dict[str, Any]:
     """Dependència FastAPI per a endpoints de fitxatge/identificació a `/operari`.
 
@@ -246,8 +257,8 @@ async def require_operari_pwa_fitxatge(
 
 async def require_operari_pwa_full(
     request: Request,
-    db: AsyncSession = Depends(get_db_with_tenant_context),
     claims: Dict[str, Any] = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_with_tenant_context),
 ) -> Dict[str, Any]:
     """Dependència FastAPI per a mòduls operatius de camp (feines, picking, vehicles, plànols, tiquets, incidències, copilot).
 

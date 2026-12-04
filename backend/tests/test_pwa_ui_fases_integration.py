@@ -208,16 +208,16 @@ async def test_fase2_geovalla_comencar_feina(setup_fases_operari: dict):
     async with AsyncClient(
         transport=transport, base_url="http://test", follow_redirects=True
     ) as client:
-        # 1. Intentar començar des de 5 km de distància sense justificació -> Ha de fallar amb 400
-        res_fail = await client.put(
+        # 1. Començar des de 5 km de distància -> GPS silenciós: HTTP 200 sense alarma a /operari, però marca desviacio_geovalla=True per al dashboard
+        res_silencios = await client.put(
             f"/api/v1/operari/feines/{data['ot_id']}/comencar",
             json={"lat": 41.4200, "lng": 2.2200, "desviacio_justificada": False},
             headers={"Authorization": f"Bearer {data['jwt_token']}"},
         )
-        assert res_fail.status_code == 400
-        assert "Geovalla" in res_fail.json().get("detail", "")
+        assert res_silencios.status_code == 200, res_silencios.text
+        assert res_silencios.json()["desviacio_geovalla"] is True
 
-        # 2. Començar amb justificació de desviació permesa -> Ha de tenir èxit
+        # 2. Començar amb justificació explícita -> també retorna HTTP 200 EN_CURS
         res_ok = await client.put(
             f"/api/v1/operari/feines/{data['ot_id']}/comencar",
             json={
