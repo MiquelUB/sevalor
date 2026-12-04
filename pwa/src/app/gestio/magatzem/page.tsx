@@ -502,7 +502,10 @@ function MagatzemContent() {
         body: formData
       });
       
-      if (!res.ok) throw new Error("Error processant l'albarà");
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => null);
+        throw new Error(errBody?.detail || `Error processant l'albarà (HTTP ${res.status})`);
+      }
       const data = await res.json();
       const ocrNormalitzat = {
         proveidor: {

@@ -217,7 +217,7 @@ async def _cridar_ia_vision(
     }
 
     try:
-        data = await vault_tunnel_broker.call_llm_chat(target_key, payload, timeout=45.0)
+        data = await vault_tunnel_broker.call_llm_chat(target_key, payload, timeout=95.0)
         choices = data.get("choices", [])
         if choices:
             raw_content = str(choices[0].get("message", {}).get("content", "")).strip()
@@ -1348,20 +1348,24 @@ async def processar_albara_ocr(
             "    }\n"
             "  ]\n"
             "}\n"
-            "EXTRACCIÓ RIGUROSA: Extreu TOTS els articles de la taula, el percentatge de descompte exacte de cada línia (0.0 si no n'hi ha), l'IBAN i totes les dades de contacte del proveïdor, i les dades del destinatari/client."
+            "EXTRACCIÓ RIGUROSA: Extreu TOTS els articles de la taula, el percentatge de descompte exacte de cada línia (0.0 si no n'hi ha), l'IBAN i totes les dades de contacte del proveïdor, i les dades del destinatari/client. Retorna EXCLUSIVAMENT el JSON pur començant per '{', sense explicacions ni text fora del JSON."
         )
         b64 = None
-        if file_bytes.startswith(b"%PDF"):
-            try:
-                import fitz  # type: ignore[import-untyped]
-                doc = fitz.open(stream=file_bytes, filetype="pdf")
-                if len(doc) > 0:
-                    pix = doc[0].get_pixmap(dpi=150)
-                    b64 = base64.b64encode(pix.tobytes("jpeg")).decode("utf-8")
-            except Exception:
-                pass
-        elif len(file_bytes) > 0:
-            b64 = base64.b64encode(file_bytes).decode("utf-8")
+        # Només enviar imatge (Vision) si el PDF/fitxer NO té text seleccionable (escanejat o foto).
+        # Si ja tenim text PDF net (>=80 caràcters), l'extracció text-only és ~10x més ràpida (evita >4000 tokens de visió).
+        te_text_seleccionable = len((text or "").strip()) >= 80
+        if not te_text_seleccionable:
+            if file_bytes.startswith(b"%PDF"):
+                try:
+                    import fitz  # type: ignore[import-untyped]
+                    doc = fitz.open(stream=file_bytes, filetype="pdf")
+                    if len(doc) > 0:
+                        pix = doc[0].get_pixmap(dpi=110)
+                        b64 = base64.b64encode(pix.tobytes("jpeg", jpg_quality=75)).decode("utf-8")
+                except Exception:
+                    pass
+            elif len(file_bytes) > 0:
+                b64 = base64.b64encode(file_bytes).decode("utf-8")
 
         ai_res = await _cridar_ia_vision(
             prompt, text, b64, max_tokens=2000, node_ia_url=node_ia_url, vault_token=vault_token
