@@ -217,7 +217,7 @@ async def _cridar_ia_vision(
     }
 
     try:
-        data = await vault_tunnel_broker.call_llm_chat(target_key, payload, timeout=95.0)
+        data = await vault_tunnel_broker.call_llm_chat(target_key, payload, timeout=180.0)
         choices = data.get("choices", [])
         if choices:
             raw_content = str(choices[0].get("message", {}).get("content", "")).strip()
@@ -1305,36 +1305,55 @@ async def processar_albara_ocr(
                                 "tipus": tipus,
                             })
                         else:
-                            unconsumed_desc = lstr
+                            # Fallback per a albarans sense valoració (només codi + descripció + quantitat + unitat, sense preu)
+                            unpriced_m = re.match(
+                                rf"^(?P<code>[A-Z0-9]{{2,8}}(?:[-/][A-Z0-9]{{2,8}})+)\s+(?P<nom>.+?)\s+(?P<qtat>{num_re})\s*(?:ud\.?|uds\.?|un\.?|kit|par|bob\.?|m|kg|l|joc|u\.?|bid\.?|pcs|capsa)\b",
+                                lstr,
+                                re.IGNORECASE,
+                            )
+                            if unpriced_m:
+                                code_u = unpriced_m.group("code").strip()
+                                nom_u = unpriced_m.group("nom").strip()
+                                q_raw = unpriced_m.group("qtat")
+                                q_u = float(q_raw.replace(".", "").replace(",", ".") if "," in q_raw else q_raw)
+                                tipus_u = "EINA" if any(w in nom_u.lower() or w in code_u.lower() for w in ["eina", "pinça", "pinca", "clau", "tornavís", "tornavis", "càmera", "camera", "mesurador", "pelacables", "arnès", "arnes", "trepant", "radial", "bomba", "manòmet", "manomet"]) else "MATERIAL"
+                                linies.append({
+                                    "referencia": code_u,
+                                    "nom": nom_u,
+                                    "quantitat": q_u,
+                                    "preu": 0.0,
+                                    "descompte_percent": 0.0,
+                                    "tipus": tipus_u,
+                                })
+                                unconsumed_desc = ""
+                            else:
+                                unconsumed_desc = lstr
             except Exception as e:
                 logger.info(f"Avís en extracció columnar de PDF: {e}")
 
         if linies:
             resultat["linies"] = linies
 
-    # 2. Si falten camps clau (NIF, IBAN, contacte, destinatari o línies), sol·licitar al node d'IA local
-    falta_camp_clau = (
-        not resultat["proveidor_nif"]
-        or not resultat["linies"]
-        or not resultat["proveidor_iban"]
-        or not resultat["receptor_nif"]
-    )
+    # 2. Només cridar el node d'IA local si realment falta el NIF del proveïdor o no s'han pogut extreure línies
+    # (No forçar LLM per falta d'IBAN, ja que els albarans d'entrega normalment no porten IBAN)
+    falta_camp_clau = not resultat["proveidor_nif"] or not resultat["linies"]
     if falta_camp_clau and node_ia_url:
         prompt = (
             "Ets un extractor OCR industrial d'albarans i factures de proveïdors de Sevalor Suite.\n"
-            "Analitza el document i extreu les dades en format JSON pur diferenciant clarament el PROVEÏDOR EMISSOR del CLIENT/DESTINATARI:\n"
+            "Analitza el document i extreu les dades en format JSON pur diferenciant clarament el PROVEÏDOR EMISSOR del CLIENT/DESTINATARI.\n"
+            "REGLA ESTRICTA: Si un camp (com proveidor_iban o preu) NO apareix al document, posa null o 0.0. MAI inventis un IBAN ni dades fictícies.\n"
             "{\n"
             '  "proveidor_nom": "Nom oficial de l\'empresa proveïdora emissora",\n'
             '  "proveidor_nif": "NIF o CIF del proveïdor emissor (ex: B12345678)",\n'
-            '  "proveidor_adreca": "Adreça fiscal completa del proveïdor",\n'
-            '  "proveidor_telefon": "Telèfon de contacte del proveïdor",\n'
-            '  "proveidor_email": "Correu electrònic del proveïdor",\n'
-            '  "proveidor_iban": "Compte bancari IBAN del proveïdor sense espais (ex: ES9121000418450200051332)",\n'
+            '  "proveidor_adreca": "Adreça fiscal completa del proveïdor o null",\n'
+            '  "proveidor_telefon": "Telèfon de contacte del proveïdor o null",\n'
+            '  "proveidor_email": "Correu electrònic del proveïdor o null",\n'
+            '  "proveidor_iban": "Compte bancari IBAN real si apareix al document, sinó null",\n'
             '  "receptor_nom": "Nom del client/empresa destinatària de l\'albarà o factura",\n'
-            '  "receptor_nif": "NIF o CIF del client/empresa destinatària",\n'
-            '  "receptor_adreca": "Adreça del client/empresa destinatària",\n'
+            '  "receptor_nif": "NIF o CIF del client/empresa destinatària o null",\n'
+            '  "receptor_adreca": "Adreça del client/empresa destinatària o null",\n'
             '  "tipus_document": "FACTURA o ALBARA",\n'
-            '  "numero_albarans_vinculats": ["ALB-2026-001", "ALB-2026-002"],\n'
+            '  "numero_albarans_vinculats": ["ALB-2026-001"],\n'
             '  "numero_albara": "Número o codi del document (ex: FAC-2026-042 o ALB-2026-042)",\n'
             '  "data_albara": "YYYY-MM-DD",\n'
             '  "linies": [\n'
@@ -1348,7 +1367,7 @@ async def processar_albara_ocr(
             "    }\n"
             "  ]\n"
             "}\n"
-            "EXTRACCIÓ RIGUROSA: Extreu TOTS els articles de la taula, el percentatge de descompte exacte de cada línia (0.0 si no n'hi ha), l'IBAN i totes les dades de contacte del proveïdor, i les dades del destinatari/client. Retorna EXCLUSIVAMENT el JSON pur començant per '{', sense explicacions ni text fora del JSON."
+            "EXTRACCIÓ RIGUROSA: Extreu TOTS els articles de la taula (preu 0.0 si l'albarà no és valorat), tipus ha de ser 'EINA' o 'MATERIAL'. Retorna EXCLUSIVAMENT el JSON pur començant per '{', sense explicacions ni markdown."
         )
         b64 = None
         # Només enviar imatge (Vision) si el PDF/fitxer NO té text seleccionable (escanejat o foto).
@@ -1396,7 +1415,23 @@ async def processar_albara_ocr(
                 if isinstance(raw_vinc, list):
                     resultat["numero_albarans_vinculats"] = [str(x).strip() for x in raw_vinc if str(x).strip()]
             if ai_res.get("linies") and not resultat["linies"]:
-                resultat["linies"] = ai_res["linies"]
+                linies_netes: List[Dict[str, Any]] = []
+                for ln in ai_res["linies"]:
+                    if not isinstance(ln, dict):
+                        continue
+                    tipus_raw = str(ln.get("tipus") or "MATERIAL").strip().upper()
+                    tipus_norm = "EINA" if tipus_raw == "EINA" else "MATERIAL"
+                    linies_netes.append(
+                        {
+                            "referencia": str(ln.get("referencia") or "").strip(),
+                            "nom": str(ln.get("nom") or "").strip(),
+                            "quantitat": float(ln.get("quantitat") or 1.0),
+                            "preu": float(ln.get("preu") or 0.0),
+                            "descompte_percent": float(ln.get("descompte_percent") or 0.0),
+                            "tipus": tipus_norm,
+                        }
+                    )
+                resultat["linies"] = linies_netes
 
     # 3. Conciliació obligatòria del destinatari contra les dades de l'empresa propietària
     if empresa_context is not None:

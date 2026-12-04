@@ -133,7 +133,7 @@ export async function proxyToBackend(
     targetPath.includes("/enviar-email") ||
     targetPath.includes("/sincronitzar-disc") ||
     targetPath.includes("/prospeccio/");
-  const timeoutMs = isLongRunningEndpoint ? 120000 : 25000;
+  const timeoutMs = isLongRunningEndpoint ? 200000 : 25000;
 
   for (const baseRoot of candidates) {
     const targetUrl = `${baseRoot}${targetPath}${search}`;
