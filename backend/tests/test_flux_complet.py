@@ -70,7 +70,7 @@ async def operari_token(empresa_i_admin, async_client: AsyncClient, admin_sessio
     pin_hash = bcrypt.hashpw(pin_clear.encode(), bcrypt.gensalt()).decode()
 
     admin_session.add(Usuari(
-        id=uuid.UUID(op_id), empresa_id=uuid.UUID(eid), nif=op_nif, nom='Operari', cognoms='Test', rol='OPERARI', pin_hash=pin_hash, estat='ACTIU', telefon=f'+346{uuid.uuid4().int % 100000000:08d}'
+        id=uuid.UUID(op_id), empresa_id=uuid.UUID(eid), nif=op_nif, nom='Operari', cognoms='Test', rol='CAP_DE_COLLA', pin_hash=pin_hash, estat='ACTIU', telefon=f'+346{uuid.uuid4().int % 100000000:08d}'
     ))
     await admin_session.flush()
     await admin_session.flush()

@@ -582,7 +582,7 @@ class TestFluxOperari:
             onif = f"O{uuid.uuid4().int % 100000000:08d}"
             ph = _bcrypt.hashpw(b"4826", _bcrypt.gensalt()).decode()
             from app.models.models import Usuari
-            s.add(Usuari(id=uuid.uuid4(), empresa_id=uuid.UUID(eid), nif=onif, nom="Op", cognoms="Test", rol="OPERARI", pin_hash=ph, estat="ACTIU", telefon="+34600000000"))
+            s.add(Usuari(id=uuid.uuid4(), empresa_id=uuid.UUID(eid), nif=onif, nom="Op", cognoms="Test", rol="CAP_DE_COLLA", pin_hash=ph, estat="ACTIU", telefon="+34600000000"))
             await s.flush()
             await s.commit()
         # Login

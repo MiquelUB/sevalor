@@ -57,7 +57,7 @@ async def setup_pas1_operari(admin_session: AsyncSession, tmp_path: Path):
         cognoms="Garcia",
         nif=f"NIF{operari_id.hex[:5].upper()}",
         email=f"joan.{operari_id.hex[:4]}@sevalor.cat",
-        rol="OPERARI",
+        rol="CAP_DE_COLLA",
         estat="ACTIU",
     )
     admin_session.add(operari)
@@ -65,7 +65,7 @@ async def setup_pas1_operari(admin_session: AsyncSession, tmp_path: Path):
 
     payload = {
         "sub": str(operari_id),
-        "rol": "OPERARI",
+        "rol": "CAP_DE_COLLA",
         "empresa_id": str(empresa_id),
         "exp": datetime.now(timezone.utc) + timedelta(minutes=60),
     }

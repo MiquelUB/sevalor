@@ -82,7 +82,7 @@ async def setup_pla1_tenants(admin_session):
                 nom="Operari",
                 cognoms="Telegram",
                 telefon=f"611{emp_a.hex[:6]}",
-                rol="OPERARI",
+                rol="CAP_DE_COLLA",
                 estat="ACTIU",
                 pin_hash=pin_hash,
                 telegram_chat_id=987654321,
@@ -117,7 +117,7 @@ async def setup_pla1_tenants(admin_session):
                 nom="Operari",
                 cognoms="B",
                 telefon=f"622{emp_b.hex[:6]}",
-                rol="OPERARI",
+                rol="CAP_DE_COLLA",
                 estat="ACTIU",
                 pin_hash=pin_hash,
                 telegram_chat_id=123456789,
@@ -154,10 +154,10 @@ async def setup_pla1_tenants(admin_session):
         "nif_op_b": nif_op_b,
         "pin": pin_real,
         "token_op_a": create_access_token(
-            str(op_a_id), "OPERARI", str(emp_a), __import__("datetime").timedelta(hours=1)
+            str(op_a_id), "CAP_DE_COLLA", str(emp_a), __import__("datetime").timedelta(hours=1)
         ),
         "token_op_b": create_access_token(
-            str(op_b_id), "OPERARI", str(emp_b), __import__("datetime").timedelta(hours=1)
+            str(op_b_id), "CAP_DE_COLLA", str(emp_b), __import__("datetime").timedelta(hours=1)
         ),
         "token_boss_a": create_access_token(
             str(boss_a_id), "BOSS", str(emp_a), __import__("datetime").timedelta(hours=1)

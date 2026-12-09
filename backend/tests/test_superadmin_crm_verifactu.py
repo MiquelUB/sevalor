@@ -315,7 +315,7 @@ async def test_tiquets_autodiagnostic_pc_apagat_recuperacio_zip_i_telemetria_ano
         )
 
         # 1. Quan l'operari consulta un plànol històric que viu al disc de l'empresa i el PC està apagat -> 503 clar
-        operari_headers = make_tenant_headers(empresa_id, boss_id, "OPERARI")
+        operari_headers = make_tenant_headers(empresa_id, boss_id, "CAP_DE_COLLA")
         ext_res = await ac.get(
             "/api/v1/operari/planols/arxiu-extern?cerca=Caldera",
             headers=operari_headers,

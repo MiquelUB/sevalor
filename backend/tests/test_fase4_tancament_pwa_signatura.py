@@ -102,7 +102,7 @@ async def setup_fase4_tenants(admin_session, tmp_path: Path):
         email=f"op_f4b_{emp_b_id.hex[:6]}@sevalor.cat",
         nif=f"F4B{emp_b_id.hex[:6].upper()}",
         telefon="600111224",
-        rol="OPERARI",
+        rol="CAP_DE_COLLA",
         pin_hash="fake",
         password_hash="fake",
         estat="ACTIU",
@@ -150,7 +150,7 @@ async def setup_fase4_tenants(admin_session, tmp_path: Path):
         str(op_a.id), "OPERARI", str(emp_a_id), timedelta(minutes=30)
     )
     token_op_b = create_access_token(
-        str(op_b.id), "OPERARI", str(emp_b_id), timedelta(minutes=30)
+        str(op_b.id), "CAP_DE_COLLA", str(emp_b_id), timedelta(minutes=30)
     )
 
     return {

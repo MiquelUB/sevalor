@@ -174,7 +174,7 @@ async def test_reportar_incidencia_amb_multimedia_disc_client(
         nif="12345678A",
         email=f"jordi_{operari_id.hex[:4]}@clima.cat",
         password_hash="x",
-        rol="OPERARI",
+        rol="CAP_DE_COLLA",
         estat="ACTIU",
     )
     admin_session.add(op_user)
@@ -183,7 +183,7 @@ async def test_reportar_incidencia_amb_multimedia_disc_client(
     # Generar token d'operari
     op_payload = {
         "sub": str(operari_id),
-        "rol": "OPERARI",
+        "rol": "CAP_DE_COLLA",
         "empresa_id": str(empresa_id),
         "exp": datetime.now(timezone.utc) + timedelta(minutes=15),
     }
