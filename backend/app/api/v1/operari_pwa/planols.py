@@ -52,16 +52,31 @@ class CapaVectorialResponse(BaseModel):
 @router.get("/disponibles")
 async def llistar_planols_disponibles_operari(
     request: Request,
+    ordre_treball_id: Optional[uuid.UUID] = None,
     db: AsyncSession = Depends(get_db_with_tenant_context),
 ):
-    """Llista els plànols base disponibles per a l'operari."""
+    """Llista els plànols base disponibles per a l'operari (acotats a l'OT si es passa ordre_treball_id)."""
     empresa_id = request.state.empresa_id
     if not empresa_id or empresa_id == "undefined":
         raise HTTPException(status_code=401, detail="Context d'empresa no trobat")
+    emp_uuid = uuid.UUID(empresa_id)
 
-    result = await db.execute(
-        select(PlanolBase).where(PlanolBase.empresa_id == uuid.UUID(empresa_id))
-    )
+    stmt = select(PlanolBase).where(PlanolBase.empresa_id == emp_uuid)
+    if ordre_treball_id is not None:
+        ot_planol_id = (
+            await db.execute(
+                select(OrdreTreball.planol_id).where(
+                    OrdreTreball.id == ordre_treball_id,
+                    OrdreTreball.empresa_id == emp_uuid,
+                )
+            )
+        ).scalar_one_or_none()
+        if ot_planol_id is not None:
+            stmt = stmt.where(PlanolBase.id == ot_planol_id)
+        else:
+            return []
+
+    result = await db.execute(stmt)
     planols = result.scalars().all()
     return [
         {

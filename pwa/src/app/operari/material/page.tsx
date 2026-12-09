@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   AlertTriangle,
   Plus,
+  Minus,
   Truck,
   Scissors,
   CheckSquare,
@@ -20,8 +21,15 @@ import {
   Loader2,
   ArrowDownLeft,
   ArrowUpRight,
+  RotateCcw,
 } from "lucide-react";
 import { apiFetch } from "@/lib/api";
+import {
+  getActiveOrdreId,
+  isOrdreActivaEstat,
+  OT_COMPLETED_EVENT,
+  setActiveOrdreId,
+} from "@/lib/active-ot";
 
 interface MaterialItem {
   id: string;
@@ -102,14 +110,31 @@ function parseInitialFase(rawFase: string | null, rawTab: string | null): FaseMa
   return "PICK_IN";
 }
 
+function parseNumericInput(raw: string): number | null {
+  const cleaned = raw.trim().replace(",", ".");
+  if (!cleaned) return null;
+  const num = Number(cleaned);
+  return Number.isFinite(num) ? num : null;
+}
+
+function sanitizeNumericDraft(raw: string, allowDecimal: boolean): string | null {
+  const normalized = raw.replace(",", ".");
+  const pattern = allowDecimal ? /^\d*\.?\d*$/ : /^\d*$/;
+  if (!pattern.test(normalized)) return null;
+  return normalized;
+}
+
 function OperariMaterialContent() {
   const searchParams = useSearchParams();
   const paramOrdreId = searchParams.get("ordre_id") || "";
   const paramFase = searchParams.get("fase");
   const paramTab = searchParams.get("tab");
 
-  const [ordreActivaId, setOrdreActivaId] = useState<string>(paramOrdreId);
+  const [ordreActivaId, setOrdreActivaId] = useState<string>(
+    () => paramOrdreId || getActiveOrdreId()
+  );
   const [feinesActives, setFeinesActives] = useState<FeinaResum[]>([]);
+  const [feinesCarregades, setFeinesCarregades] = useState<boolean>(false);
   const [fase, setFase] = useState<FaseMaterial>(() =>
     parseInitialFase(paramFase, paramTab)
   );
@@ -120,9 +145,20 @@ function OperariMaterialContent() {
     }
   }, [paramFase, paramTab]);
 
+  useEffect(() => {
+    if (paramOrdreId && paramOrdreId !== ordreActivaId) {
+      setOrdreActivaId(paramOrdreId);
+      setActiveOrdreId(paramOrdreId);
+    }
+  }, [paramOrdreId, ordreActivaId]);
+
   const [materials, setMaterials] = useState<MaterialItem[]>([]);
+  const [pickOutDrafts, setPickOutDrafts] = useState<
+    Record<string, { retorn: string; merma: string }>
+  >({});
   const [loading, setLoading] = useState<boolean>(true);
   const [desant, setDesant] = useState<boolean>(false);
+  const [retornantVanId, setRetornantVanId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ tipus: "ok" | "error"; text: string } | null>(null);
 
   // Eines en custòdia (Pick-In / Pick-Out d'eines)
@@ -155,57 +191,85 @@ function OperariMaterialContent() {
   const carregarFeines = useCallback(async () => {
     try {
       const data = await apiFetch<FeinaResum[]>("/operari/feines");
-      const list = Array.isArray(data) ? data : [];
+      const list = (Array.isArray(data) ? data : []).filter((f) =>
+        isOrdreActivaEstat(f.estat)
+      );
       setFeinesActives(list);
-      if (!paramOrdreId && !ordreActivaId && list.length > 0) {
+      const candidate = paramOrdreId || ordreActivaId || getActiveOrdreId();
+      const existsInActives = candidate && list.some((f) => f.id === candidate);
+      if (existsInActives) {
+        if (candidate !== ordreActivaId) setOrdreActivaId(candidate);
+        setActiveOrdreId(candidate);
+      } else if (list.length > 0) {
         const activa = list.find((f) =>
-          ["EN_CURS", "EN_RUTA", "ASSIGNADA", "PROGRAMADA", "PENDENT", "PAUSADA"].includes(
+          ["EN_CURS", "EN_RUTA", "EN_OBRA", "ASSIGNADA", "PROGRAMADA", "PENDENT", "PAUSADA"].includes(
             (f.estat || "").toUpperCase()
           )
         );
-        setOrdreActivaId((activa || list[0]).id);
+        const nextId = (activa || list[0]).id;
+        setOrdreActivaId(nextId);
+        setActiveOrdreId(nextId);
+      } else {
+        setOrdreActivaId("");
       }
     } catch {
       // mode offline silenciós
+    } finally {
+      setFeinesCarregades(true);
     }
   }, [paramOrdreId, ordreActivaId]);
 
   const carregarMaterials = useCallback(async (targetOrdreId?: string) => {
+    const otParam = targetOrdreId !== undefined ? targetOrdreId : ordreActivaId;
+    if (!otParam) {
+      setMaterials([]);
+      setPickOutDrafts({});
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
-      const otParam = targetOrdreId || ordreActivaId;
-      const url = otParam
-        ? `/operari/materials?ordre_treball_id=${encodeURIComponent(otParam)}`
-        : "/operari/materials";
+      const url = `/operari/materials?ordre_treball_id=${encodeURIComponent(otParam)}`;
       const data = await apiFetch<MaterialItem[]>(url);
       const items = Array.isArray(data) ? data : [];
-      setMaterials(
-        items.map((m) => {
-          const confirmatServidor = Boolean(m.carregat_pick_in);
-          return {
-            ...m,
-            carregat_pick_in: confirmatServidor,
-            confirmat_bd: confirmatServidor,
-            retornat_pick_out: Number(m.retornat_pick_out ?? 0),
-            quantitat_mermada: Number(m.quantitat_mermada ?? 0),
-            origen_estoc: (m.origen_estoc || "NAU").toUpperCase(),
-          };
-        })
-      );
+      const mapped = items.map((m) => {
+        const confirmatServidor = Boolean(m.carregat_pick_in);
+        return {
+          ...m,
+          carregat_pick_in: confirmatServidor,
+          confirmat_bd: confirmatServidor,
+          retornat_pick_out: Number(m.retornat_pick_out ?? 0),
+          quantitat_mermada: Number(m.quantitat_mermada ?? 0),
+          origen_estoc: (m.origen_estoc || "NAU").toUpperCase(),
+        };
+      });
+      setMaterials(mapped);
+      const drafts: Record<string, { retorn: string; merma: string }> = {};
+      for (const m of mapped) {
+        drafts[m.id] = {
+          retorn: String(m.retornat_pick_out ?? 0),
+          merma: String(m.quantitat_mermada ?? 0),
+        };
+      }
+      setPickOutDrafts(drafts);
     } catch {
       setMaterials([]);
+      setPickOutDrafts({});
     } finally {
       setLoading(false);
     }
   }, [ordreActivaId]);
 
   const carregarEstocFurgoneta = useCallback(async (targetOrdreId?: string) => {
+    const otParam = targetOrdreId !== undefined ? targetOrdreId : ordreActivaId;
+    if (!otParam) {
+      setVanStock(null);
+      setLoadingVan(false);
+      return;
+    }
     setLoadingVan(true);
     try {
-      const otParam = targetOrdreId || ordreActivaId;
-      const url = otParam
-        ? `/operari/picking/vehicle-stock?ordre_treball_id=${encodeURIComponent(otParam)}`
-        : "/operari/picking/vehicle-stock";
+      const url = `/operari/picking/vehicle-stock?ordre_treball_id=${encodeURIComponent(otParam)}`;
       const data = await apiFetch<EstocFurgonetaResponse>(url);
       setVanStock(data || null);
     } catch {
@@ -216,12 +280,16 @@ function OperariMaterialContent() {
   }, [ordreActivaId]);
 
   const carregarEines = useCallback(async (targetOrdreId?: string) => {
+    const otParam = targetOrdreId !== undefined ? targetOrdreId : ordreActivaId;
+    if (!otParam) {
+      setEinesAssignades([]);
+      setEinesDisponibles([]);
+      setLoadingEines(false);
+      return;
+    }
     setLoadingEines(true);
     try {
-      const otParam = targetOrdreId || ordreActivaId;
-      const url = otParam
-        ? `/operari/picking/eines?ordre_treball_id=${encodeURIComponent(otParam)}&incloure_disponibles=true`
-        : "/operari/picking/eines?incloure_disponibles=true";
+      const url = `/operari/picking/eines?ordre_treball_id=${encodeURIComponent(otParam)}&incloure_disponibles=true`;
       const data = await apiFetch<EinesPickingResponse>(url);
       setEinesAssignades(Array.isArray(data?.eines_assignades) ? data.eines_assignades : []);
       setEinesDisponibles(Array.isArray(data?.eines_disponibles) ? data.eines_disponibles : []);
@@ -234,14 +302,43 @@ function OperariMaterialContent() {
   }, [ordreActivaId]);
 
   useEffect(() => {
-    carregarFeines();
+    void carregarFeines();
+    const handleCompleted = () => {
+      void carregarFeines();
+    };
+    window.addEventListener(OT_COMPLETED_EVENT, handleCompleted);
+    return () => window.removeEventListener(OT_COMPLETED_EVENT, handleCompleted);
   }, [carregarFeines]);
 
   useEffect(() => {
-    carregarMaterials(ordreActivaId);
-    carregarEstocFurgoneta(ordreActivaId);
-    carregarEines(ordreActivaId);
-  }, [ordreActivaId, carregarMaterials, carregarEstocFurgoneta, carregarEines]);
+    if (!feinesCarregades && !paramOrdreId) return;
+    // En canviar d'OT, esborrar immediatament dades anteriors abans de carregar la nova OT
+    setMaterials([]);
+    setPickOutDrafts({});
+    setVanStock(null);
+    setEinesAssignades([]);
+    setVanItemSel(null);
+    setShowVanModal(false);
+    setFeedback(null);
+    void carregarMaterials(ordreActivaId);
+    void carregarEstocFurgoneta(ordreActivaId);
+    void carregarEines(ordreActivaId);
+  }, [ordreActivaId, feinesCarregades, paramOrdreId, carregarMaterials, carregarEstocFurgoneta, carregarEines]);
+
+  // Refresc automàtic de l'estoc de la furgoneta en recuperar el focus de la pestanya
+  useEffect(() => {
+    const handleRefresh = () => {
+      if (document.visibilityState === "visible" && ordreActivaId) {
+        void carregarEstocFurgoneta(ordreActivaId);
+      }
+    };
+    window.addEventListener("focus", handleRefresh);
+    document.addEventListener("visibilitychange", handleRefresh);
+    return () => {
+      window.removeEventListener("focus", handleRefresh);
+      document.removeEventListener("visibilitychange", handleRefresh);
+    };
+  }, [ordreActivaId, carregarEstocFurgoneta]);
 
   const handlePickInEina = async (
     eina: EinaPickingItem,
@@ -390,32 +487,146 @@ function OperariMaterialContent() {
     }
   };
 
-  const handleRetornCanvi = (id: string, valor: number) => {
+  const handleRetornCanvi = (id: string, valor: number, syncDraft = true) => {
+    let clampedVal = 0;
     setMaterials((prev) =>
       prev.map((m) => {
         if (m.id !== id) return m;
         const base = m.quantitat_carregada_pick_in || m.quantitat_programada;
-        const maxRetorn = Math.max(0, base - (m.quantitat_mermada || 0));
+        const maxRetorn = Math.max(0, +(base - (m.quantitat_mermada || 0)).toFixed(3));
+        clampedVal = +Math.max(0, Math.min(maxRetorn, valor)).toFixed(3);
         return {
           ...m,
-          retornat_pick_out: Math.max(0, Math.min(maxRetorn, valor)),
+          retornat_pick_out: clampedVal,
         };
       })
     );
+    if (syncDraft) {
+      setPickOutDrafts((prev) => ({
+        ...prev,
+        [id]: {
+          retorn: String(clampedVal),
+          merma: prev[id]?.merma ?? "0",
+        },
+      }));
+    }
   };
 
-  const handleMermaCanvi = (id: string, valor: number) => {
+  const handleMermaCanvi = (id: string, valor: number, syncDraft = true) => {
+    let clampedVal = 0;
     setMaterials((prev) =>
       prev.map((m) => {
         if (m.id !== id) return m;
         const base = m.quantitat_carregada_pick_in || m.quantitat_programada;
-        const maxMerma = Math.max(0, base - (m.retornat_pick_out || 0));
+        const maxMerma = Math.max(0, +(base - (m.retornat_pick_out || 0)).toFixed(3));
+        clampedVal = +Math.max(0, Math.min(maxMerma, valor)).toFixed(3);
         return {
           ...m,
-          quantitat_mermada: Math.max(0, Math.min(maxMerma, valor)),
+          quantitat_mermada: clampedVal,
         };
       })
     );
+    if (syncDraft) {
+      setPickOutDrafts((prev) => ({
+        ...prev,
+        [id]: {
+          retorn: prev[id]?.retorn ?? "0",
+          merma: String(clampedVal),
+        },
+      }));
+    }
+  };
+
+  const handlePickOutDraftInput = (
+    m: MaterialItem,
+    field: "retorn" | "merma",
+    rawValue: string
+  ) => {
+    const sanitized = sanitizeNumericDraft(rawValue, Boolean(m.format_continu));
+    if (sanitized === null) return;
+    setPickOutDrafts((prev) => ({
+      ...prev,
+      [m.id]: {
+        retorn: field === "retorn" ? sanitized : (prev[m.id]?.retorn ?? String(m.retornat_pick_out ?? 0)),
+        merma: field === "merma" ? sanitized : (prev[m.id]?.merma ?? String(m.quantitat_mermada ?? 0)),
+      },
+    }));
+    const parsed = parseNumericInput(sanitized);
+    if (parsed !== null) {
+      if (field === "retorn") {
+        handleRetornCanvi(m.id, parsed, false);
+      } else {
+        handleMermaCanvi(m.id, parsed, false);
+      }
+    } else if (sanitized === "") {
+      if (field === "retorn") {
+        handleRetornCanvi(m.id, 0, false);
+      } else {
+        handleMermaCanvi(m.id, 0, false);
+      }
+    }
+  };
+
+  const handlePickOutDraftBlur = (m: MaterialItem, field: "retorn" | "merma") => {
+    const currentDraft =
+      field === "retorn"
+        ? (pickOutDrafts[m.id]?.retorn ?? String(m.retornat_pick_out ?? 0))
+        : (pickOutDrafts[m.id]?.merma ?? String(m.quantitat_mermada ?? 0));
+    const parsed = parseNumericInput(currentDraft) ?? 0;
+    const base = m.quantitat_carregada_pick_in || m.quantitat_programada;
+    const maxVal =
+      field === "retorn"
+        ? Math.max(0, +(base - (m.quantitat_mermada || 0)).toFixed(3))
+        : Math.max(0, +(base - (m.retornat_pick_out || 0)).toFixed(3));
+    const clamped = +Math.max(0, Math.min(maxVal, parsed)).toFixed(3);
+    if (field === "retorn") {
+      handleRetornCanvi(m.id, clamped, false);
+    } else {
+      handleMermaCanvi(m.id, clamped, false);
+    }
+    setPickOutDrafts((prev) => ({
+      ...prev,
+      [m.id]: {
+        retorn: field === "retorn" ? String(clamped) : (prev[m.id]?.retorn ?? String(m.retornat_pick_out ?? 0)),
+        merma: field === "merma" ? String(clamped) : (prev[m.id]?.merma ?? String(m.quantitat_mermada ?? 0)),
+      },
+    }));
+  };
+
+  const handleRetornarFurgoneta = async (m: MaterialItem) => {
+    const carregat = Number(m.quantitat_carregada_pick_in || 0);
+    const jaRetornat = Number(m.retornat_pick_out || 0);
+    const merma = Number(m.quantitat_mermada || 0);
+    const maxRetornable = Math.max(0, +(carregat - merma).toFixed(3));
+    if (maxRetornable <= jaRetornat) return;
+
+    setRetornantVanId(m.id);
+    setFeedback(null);
+    try {
+      await apiFetch(`/operari/picking/linies/${m.id}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          quantitat_carregada_pick_in: carregat,
+          quantitat_retornada_pick_out: maxRetornable,
+          quantitat_mermada: merma,
+        }),
+      });
+      await Promise.all([
+        carregarMaterials(ordreActivaId),
+        carregarEstocFurgoneta(ordreActivaId),
+      ]);
+      setFeedback({
+        tipus: "ok",
+        text: `Retornat ${+(maxRetornable - jaRetornat).toFixed(3)} ${m.unitat} de ${m.nom} al magatzem de la furgoneta.`,
+      });
+    } catch (err: unknown) {
+      setFeedback({
+        tipus: "error",
+        text: err instanceof Error ? err.message : "No s'ha pogut retornar el material a la furgoneta.",
+      });
+    } finally {
+      setRetornantVanId(null);
+    }
   };
 
   const handleConfirmarPickOut = async () => {
@@ -466,8 +677,8 @@ function OperariMaterialContent() {
       return;
     }
 
-    const qty = parseFloat(vanQuantitat) || 0;
-    const merma = parseFloat(vanMerma) || 0;
+    const qty = parseNumericInput(vanQuantitat) ?? 0;
+    const merma = parseNumericInput(vanMerma) ?? 0;
     if (qty <= 0 || qty > vanItemSel.quantitat_disponible) {
       setFeedback({
         tipus: "error",
@@ -633,8 +844,13 @@ function OperariMaterialContent() {
             Ordre activa
           </label>
           <select
+            data-testid="select-material-ordre-activa"
             value={ordreActivaId}
-            onChange={(e) => setOrdreActivaId(e.target.value)}
+            onChange={(e) => {
+              const nextId = e.target.value;
+              setOrdreActivaId(nextId);
+              setActiveOrdreId(nextId);
+            }}
             className="flex-1 min-w-0 max-w-xs px-2.5 py-1.5 rounded-lg bg-surface-container-lowest dark:bg-slate-800 border border-outline-variant/40 text-xs font-semibold text-primary dark:text-white truncate"
           >
             {feinesActives.map((f) => (
@@ -919,6 +1135,68 @@ function OperariMaterialContent() {
               </div>
             </div>
 
+            {/* Inventari en temps real dins el magatzem de la furgoneta */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between px-1">
+                <h4 className="text-xs font-bold text-on-surface-variant">
+                  Estoc actual a bord ({vanStock?.items?.length || 0})
+                </h4>
+                {vanStock?.vehicle_matricula && (
+                  <span className="text-[11px] font-mono font-bold text-primary dark:text-slate-300">
+                    {vanStock.vehicle_matricula}
+                  </span>
+                )}
+              </div>
+              {loadingVan && !vanStock ? (
+                <div className="p-4 rounded-xl bg-surface-container-lowest dark:bg-slate-900 border border-outline-variant/25 text-center text-xs text-on-surface-variant">
+                  Consultant estoc real de la furgoneta...
+                </div>
+              ) : !vanStock?.magatzem_id ? (
+                <div className="p-4 rounded-xl bg-surface-container-lowest dark:bg-slate-900 border border-dashed border-outline-variant/40 text-center text-xs text-on-surface-variant">
+                  Cap vehicle amb magatzem mòbil vinculat a aquesta ordre.
+                </div>
+              ) : vanStock.items.length === 0 ? (
+                <div className="p-4 rounded-xl bg-surface-container-lowest dark:bg-slate-900 border border-dashed border-outline-variant/40 text-center text-xs text-on-surface-variant">
+                  La furgoneta no té articles amb estoc positiu. Dota la furgoneta des de Gestió → Magatzem.
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {vanStock.items.map((item) => (
+                    <div
+                      key={item.estoc_id}
+                      data-testid={`van-stock-item-${item.article_id}`}
+                      className="p-3 rounded-xl bg-surface-container-lowest dark:bg-slate-900 border border-outline-variant/30 dark:border-slate-800 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <span className="text-[10px] font-mono font-bold text-secondary block">
+                          {item.referencia}
+                        </span>
+                        <p className="text-xs font-bold text-primary dark:text-white truncate">
+                          {item.nom}
+                        </p>
+                        <p className="text-[11px] font-mono text-on-surface-variant">
+                          Disponible: <strong className="text-primary dark:text-emerald-400">{item.quantitat_disponible} {item.unitat}</strong>
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setVanItemSel(item);
+                          setVanQuantitat("1");
+                          setVanMerma("0");
+                          setVanNotes("");
+                          setShowVanModal(true);
+                        }}
+                        className="px-3 py-2 rounded-lg bg-primary text-white text-[11px] font-bold shrink-0 active:scale-95 transition-transform cursor-pointer"
+                      >
+                        Usar
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
             {/* Materials imputats des de la furgoneta a aquesta OT */}
             <div className="space-y-2">
               <h4 className="text-xs font-bold text-on-surface-variant px-1">
@@ -929,34 +1207,59 @@ function OperariMaterialContent() {
                   Encara no s&apos;ha imputat cap peça de l&apos;estoc del vehicle en aquesta ordre.
                 </div>
               ) : (
-                materialsFurgoneta.map((m) => (
-                  <div
-                    key={m.id}
-                    className="p-3.5 rounded-xl bg-surface-container-lowest dark:bg-slate-900 border border-secondary/30 flex items-center justify-between"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[11px] font-mono font-bold px-1.5 py-0.5 rounded bg-secondary-container/15 text-secondary">
-                          Furgoneta
-                        </span>
-                        <span className="text-[11px] font-mono text-on-surface-variant">
-                          {m.referencia}
-                        </span>
-                      </div>
-                      <p className="text-sm font-bold text-primary dark:text-white mt-1 truncate">
-                        {m.nom}
-                      </p>
-                      {m.quantitat_mermada > 0 && (
-                        <p className="text-[11px] text-amber-700 dark:text-amber-300">
-                          Merma declarada: {m.quantitat_mermada} {m.unitat}
+                materialsFurgoneta.map((m) => {
+                  const carregat = Number(m.quantitat_carregada_pick_in || 0);
+                  const retornat = Number(m.retornat_pick_out || 0);
+                  const consumNet = Math.max(0, +(carregat - retornat).toFixed(3));
+                  const potRetornar = Math.max(0, +(carregat - (m.quantitat_mermada || 0) - retornat).toFixed(3)) > 0;
+                  return (
+                    <div
+                      key={m.id}
+                      className="p-3.5 rounded-xl bg-surface-container-lowest dark:bg-slate-900 border border-secondary/30 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] font-mono font-bold px-1.5 py-0.5 rounded bg-secondary-container/15 text-secondary">
+                            Furgoneta
+                          </span>
+                          <span className="text-[11px] font-mono text-on-surface-variant">
+                            {m.referencia}
+                          </span>
+                        </div>
+                        <p className="text-sm font-bold text-primary dark:text-white mt-1 truncate">
+                          {m.nom}
                         </p>
-                      )}
+                        {retornat > 0 && (
+                          <p className="text-[11px] text-secondary">
+                            Retornat a furgoneta: {retornat} {m.unitat}
+                          </p>
+                        )}
+                        {m.quantitat_mermada > 0 && (
+                          <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                            Merma declarada: {m.quantitat_mermada} {m.unitat}
+                          </p>
+                        )}
+                      </div>
+                      <div className="flex flex-col items-end gap-1.5 shrink-0 ml-2">
+                        <span className="font-mono font-extrabold text-sm text-secondary">
+                          {consumNet} {m.unitat}
+                        </span>
+                        {potRetornar && (
+                          <button
+                            type="button"
+                            disabled={retornantVanId === m.id}
+                            onClick={() => handleRetornarFurgoneta(m)}
+                            className="px-2 py-1 rounded-lg bg-surface-container-low dark:bg-slate-800 border border-outline-variant/40 text-[10px] font-bold text-primary dark:text-slate-200 flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                            title="Retornar aquest material al magatzem de la furgoneta"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            <span>{retornantVanId === m.id ? "..." : "Retornar"}</span>
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <div className="text-right font-mono font-extrabold text-sm text-secondary shrink-0 ml-2">
-                      {m.quantitat_carregada_pick_in} {m.unitat}
-                    </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
 
@@ -1018,36 +1321,120 @@ function OperariMaterialContent() {
 
                       <div className="grid grid-cols-2 gap-2.5 pt-1 border-t border-outline-variant/20">
                         <div>
-                          <label className="block text-[11px] font-semibold text-on-surface-variant mb-1">
+                          <label
+                            htmlFor={`pickout-retorn-${m.id}`}
+                            className="block text-[11px] font-semibold text-on-surface-variant mb-1"
+                          >
                             Retorn intacte ({m.unitat})
                           </label>
-                          <input
-                            type="number"
-                            min="0"
-                            max={base}
-                            step={m.format_continu ? "0.01" : "1"}
-                            value={retornat}
-                            onChange={(e) =>
-                              handleRetornCanvi(m.id, parseFloat(e.target.value) || 0)
-                            }
-                            className="w-full p-2 rounded-lg border border-outline-variant dark:border-slate-700 bg-surface-container-lowest dark:bg-slate-900 text-center text-xs font-mono font-bold text-primary dark:text-white"
-                          />
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              aria-label="Restar retorn"
+                              onClick={() =>
+                                handleRetornCanvi(
+                                  m.id,
+                                  Math.max(0, +(retornat - (m.format_continu ? 0.5 : 1)).toFixed(3))
+                                )
+                              }
+                              className="w-9 h-11 rounded-lg bg-surface-container-high dark:bg-slate-700 text-primary dark:text-white flex items-center justify-center shrink-0 active:scale-95"
+                            >
+                              <Minus className="w-3.5 h-3.5" />
+                            </button>
+                            <input
+                              id={`pickout-retorn-${m.id}`}
+                              data-testid={`input-pickout-retorn-${m.id}`}
+                              type="text"
+                              inputMode={m.format_continu ? "decimal" : "numeric"}
+                              pattern={m.format_continu ? "[0-9]*[.,]?[0-9]*" : "[0-9]*"}
+                              autoComplete="off"
+                              autoCorrect="off"
+                              spellCheck={false}
+                              enterKeyHint="done"
+                              value={pickOutDrafts[m.id]?.retorn ?? String(retornat)}
+                              onFocus={(e) => {
+                                if (e.currentTarget.value === "0") {
+                                  e.currentTarget.select();
+                                }
+                              }}
+                              onChange={(e) =>
+                                handlePickOutDraftInput(m, "retorn", e.target.value)
+                              }
+                              onBlur={() => handlePickOutDraftBlur(m, "retorn")}
+                              className="w-full min-w-0 min-h-[44px] px-2 py-2 rounded-lg border border-outline-variant dark:border-slate-700 bg-surface-container-lowest dark:bg-slate-900 text-center text-base sm:text-sm font-mono font-bold text-primary dark:text-white select-text focus:outline-none focus:ring-2 focus:ring-secondary-container"
+                            />
+                            <button
+                              type="button"
+                              aria-label="Sumar retorn"
+                              onClick={() =>
+                                handleRetornCanvi(
+                                  m.id,
+                                  +(retornat + (m.format_continu ? 0.5 : 1)).toFixed(3)
+                                )
+                              }
+                              className="w-9 h-11 rounded-lg bg-surface-container-high dark:bg-slate-700 text-primary dark:text-white flex items-center justify-center shrink-0 active:scale-95"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
                         <div>
-                          <label className="block text-[11px] font-semibold text-on-surface-variant mb-1">
+                          <label
+                            htmlFor={`pickout-merma-${m.id}`}
+                            className="block text-[11px] font-semibold text-on-surface-variant mb-1"
+                          >
                             Merma / residu ({m.unitat})
                           </label>
-                          <input
-                            type="number"
-                            min="0"
-                            max={Math.max(0, base - retornat)}
-                            step={m.format_continu ? "0.01" : "1"}
-                            value={merma}
-                            onChange={(e) =>
-                              handleMermaCanvi(m.id, parseFloat(e.target.value) || 0)
-                            }
-                            className="w-full p-2 rounded-lg border border-outline-variant dark:border-slate-700 bg-surface-container-lowest dark:bg-slate-900 text-center text-xs font-mono font-bold text-amber-700 dark:text-amber-300"
-                          />
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              aria-label="Restar merma"
+                              onClick={() =>
+                                handleMermaCanvi(
+                                  m.id,
+                                  Math.max(0, +(merma - (m.format_continu ? 0.5 : 1)).toFixed(3))
+                                )
+                              }
+                              className="w-9 h-11 rounded-lg bg-surface-container-high dark:bg-slate-700 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0 active:scale-95"
+                            >
+                              <Minus className="w-3.5 h-3.5" />
+                            </button>
+                            <input
+                              id={`pickout-merma-${m.id}`}
+                              data-testid={`input-pickout-merma-${m.id}`}
+                              type="text"
+                              inputMode={m.format_continu ? "decimal" : "numeric"}
+                              pattern={m.format_continu ? "[0-9]*[.,]?[0-9]*" : "[0-9]*"}
+                              autoComplete="off"
+                              autoCorrect="off"
+                              spellCheck={false}
+                              enterKeyHint="done"
+                              value={pickOutDrafts[m.id]?.merma ?? String(merma)}
+                              onFocus={(e) => {
+                                if (e.currentTarget.value === "0") {
+                                  e.currentTarget.select();
+                                }
+                              }}
+                              onChange={(e) =>
+                                handlePickOutDraftInput(m, "merma", e.target.value)
+                              }
+                              onBlur={() => handlePickOutDraftBlur(m, "merma")}
+                              className="w-full min-w-0 min-h-[44px] px-2 py-2 rounded-lg border border-outline-variant dark:border-slate-700 bg-surface-container-lowest dark:bg-slate-900 text-center text-base sm:text-sm font-mono font-bold text-amber-700 dark:text-amber-300 select-text focus:outline-none focus:ring-2 focus:ring-amber-500"
+                            />
+                            <button
+                              type="button"
+                              aria-label="Sumar merma"
+                              onClick={() =>
+                                handleMermaCanvi(
+                                  m.id,
+                                  +(merma + (m.format_continu ? 0.5 : 1)).toFixed(3)
+                                )
+                              }
+                              className="w-9 h-11 rounded-lg bg-surface-container-high dark:bg-slate-700 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0 active:scale-95"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
                       </div>
                     </div>
@@ -1474,14 +1861,20 @@ function OperariMaterialContent() {
                         Quantitat usada ({vanItemSel.unitat})
                       </label>
                       <input
-                        type="number"
+                        type="text"
+                        inputMode={vanItemSel.format_continu ? "decimal" : "numeric"}
+                        pattern={vanItemSel.format_continu ? "[0-9]*[.,]?[0-9]*" : "[0-9]*"}
+                        autoComplete="off"
                         required
-                        min={vanItemSel.format_continu ? "0.01" : "1"}
-                        max={vanItemSel.quantitat_disponible}
-                        step={vanItemSel.format_continu ? "0.01" : "1"}
                         value={vanQuantitat}
-                        onChange={(e) => setVanQuantitat(e.target.value)}
-                        className="w-full p-2.5 rounded-xl bg-surface-container-low dark:bg-slate-800 border border-outline-variant/50 text-sm font-mono font-bold"
+                        onFocus={(e) => {
+                          if (e.currentTarget.value === "0") e.currentTarget.select();
+                        }}
+                        onChange={(e) => {
+                          const s = sanitizeNumericDraft(e.target.value, Boolean(vanItemSel.format_continu));
+                          if (s !== null) setVanQuantitat(s);
+                        }}
+                        className="w-full p-2.5 min-h-[44px] rounded-xl bg-surface-container-low dark:bg-slate-800 border border-outline-variant/50 text-base sm:text-sm font-mono font-bold select-text"
                       />
                     </div>
                     <div>
@@ -1489,13 +1882,19 @@ function OperariMaterialContent() {
                         Merma ({vanItemSel.unitat})
                       </label>
                       <input
-                        type="number"
-                        min="0"
-                        max={vanQuantitat || "0"}
-                        step={vanItemSel.format_continu ? "0.01" : "1"}
+                        type="text"
+                        inputMode={vanItemSel.format_continu ? "decimal" : "numeric"}
+                        pattern={vanItemSel.format_continu ? "[0-9]*[.,]?[0-9]*" : "[0-9]*"}
+                        autoComplete="off"
                         value={vanMerma}
-                        onChange={(e) => setVanMerma(e.target.value)}
-                        className="w-full p-2.5 rounded-xl bg-surface-container-low dark:bg-slate-800 border border-outline-variant/50 text-sm font-mono font-bold"
+                        onFocus={(e) => {
+                          if (e.currentTarget.value === "0") e.currentTarget.select();
+                        }}
+                        onChange={(e) => {
+                          const s = sanitizeNumericDraft(e.target.value, Boolean(vanItemSel.format_continu));
+                          if (s !== null) setVanMerma(s);
+                        }}
+                        className="w-full p-2.5 min-h-[44px] rounded-xl bg-surface-container-low dark:bg-slate-800 border border-outline-variant/50 text-base sm:text-sm font-mono font-bold select-text"
                       />
                     </div>
                   </div>

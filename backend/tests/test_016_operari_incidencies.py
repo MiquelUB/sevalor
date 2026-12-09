@@ -20,7 +20,7 @@ async def setup_incidencia_test(admin_session):
     ))
     await admin_session.flush()
     admin_session.add(Usuari(
-        id=uuid.UUID(operari_id), empresa_id=uuid.UUID(empresa_id), nif=nif_rand + 'P', nom='Pere Incidencia', rol='OPERARI', pin_hash='hash', pin_bloquejat=False, intents_pin_fallits=0
+        id=uuid.UUID(operari_id), empresa_id=uuid.UUID(empresa_id), nif=nif_rand + 'P', nom='Pere Incidencia', rol='CAP_DE_COLLA', pin_hash='hash', pin_bloquejat=False, intents_pin_fallits=0
     ))
     await admin_session.flush()
     await admin_session.flush()
@@ -38,7 +38,7 @@ async def test_crear_incidencia(setup_incidencia_test):
 
     payload = {
         "sub": data["operari_id"],
-        "rol": "OPERARI",
+        "rol": "CAP_DE_COLLA",
         "empresa_id": data["empresa_id"],
         "exp": datetime.now(timezone.utc) + timedelta(minutes=60)
     }
@@ -101,7 +101,7 @@ async def test_llistar_incidencies_drawer(setup_incidencia_test, admin_session):
     token_op = jwt.encode(
         {
             "sub": data["operari_id"],
-            "rol": "OPERARI",
+            "rol": "CAP_DE_COLLA",
             "empresa_id": data["empresa_id"],
             "exp": datetime.now(timezone.utc) + timedelta(minutes=60),
         },
@@ -145,7 +145,7 @@ async def test_resoldre_incidencia_verd(setup_incidencia_test, admin_session):
     token_op = jwt.encode(
         {
             "sub": data["operari_id"],
-            "rol": "OPERARI",
+            "rol": "CAP_DE_COLLA",
             "empresa_id": data["empresa_id"],
             "exp": datetime.now(timezone.utc) + timedelta(minutes=60),
         },
@@ -225,7 +225,7 @@ async def test_aprova_hitl_incidencia(setup_incidencia_test):
     token_op = jwt.encode(
         {
             "sub": data["operari_id"],
-            "rol": "OPERARI",
+            "rol": "CAP_DE_COLLA",
             "empresa_id": data["empresa_id"],
             "exp": datetime.now(timezone.utc) + timedelta(minutes=60),
         },

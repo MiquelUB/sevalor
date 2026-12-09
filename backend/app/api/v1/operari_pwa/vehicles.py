@@ -7,7 +7,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_db_with_tenant_context
-from app.core.operari_access import require_operari_pwa_full
+from app.core.operari_access import ACTIVE_OT_ESTATS, require_operari_pwa_full
 from app.models.models import (
     Article,
     EstocMagatzem,
@@ -19,6 +19,7 @@ from app.models.models import (
     Vehicle,
 )
 from app.services.flota_service import sincronitzar_vehicle_al_disc_empresa
+from app.services.picking_stock_service import resoldre_magatzem_furgoneta
 from app.services.sovereign_storage import SovereignStorageGateway
 
 JERARQUIA_CARNETS: dict[str, int] = {"AM": 1, "B": 2, "B+E": 3, "C": 4, "C+E": 5}
@@ -102,17 +103,21 @@ async def llistar_vehicles_pwa(
 
     # Prioritzar vehicle explícit o assignat a l'OT activa
     prioritat_vehicle_id: Optional[uuid.UUID] = vehicle_id
-    if prioritat_vehicle_id is None and ordre_treball_id is not None:
-        ot_veh = (
+    ot_has_explicit_scope = False
+    if ordre_treball_id is not None:
+        ot_has_explicit_scope = True
+        ot_row = (
             await db.execute(
-                select(OrdreTreball.vehicle_id).where(
+                select(OrdreTreball.vehicle_id, OrdreTreball.estat).where(
                     OrdreTreball.id == ordre_treball_id,
                     OrdreTreball.empresa_id == emp_uuid,
                 )
             )
-        ).scalar_one_or_none()
-        if ot_veh:
-            prioritat_vehicle_id = ot_veh
+        ).first()
+        if not ot_row or (ot_row[1] or "").upper() not in ACTIVE_OT_ESTATS:
+            return []
+        if prioritat_vehicle_id is None and ot_row[0] is not None:
+            prioritat_vehicle_id = ot_row[0]
 
     # Identificar vehicle assignat a l'operari autenticat
     user_id_raw = getattr(request.state, "user_id", None) or claims.get("sub")
@@ -130,7 +135,17 @@ async def llistar_vehicles_pwa(
         except (ValueError, TypeError):
             pass
 
-    res = await db.execute(select(Vehicle).where(Vehicle.empresa_id == emp_uuid))
+    stmt_vehs = select(Vehicle).where(Vehicle.empresa_id == emp_uuid)
+    if vehicle_id is not None:
+        stmt_vehs = stmt_vehs.where(Vehicle.id == vehicle_id)
+    elif ot_has_explicit_scope:
+        # Cada OT mostra exclusivament el vehicle propi de l'OT (o el vehicle assignat al torn de l'operari)
+        scoped_veh_id = prioritat_vehicle_id or vehicle_assignat_id
+        if scoped_veh_id is None:
+            return []
+        stmt_vehs = stmt_vehs.where(Vehicle.id == scoped_veh_id)
+
+    res = await db.execute(stmt_vehs)
     vehicles = list(res.scalars().all())
 
     # Ordenar prioritzant: 0 = vehicle explícit/OT, 1 = vehicle habitual de l'operari, 2 = resta
@@ -162,6 +177,11 @@ async def llistar_vehicles_pwa(
 
 class ItemEstocFurgonetaResponse(BaseModel):
     id: uuid.UUID
+    article_id: Optional[uuid.UUID] = None
+    magatzem_id: Optional[uuid.UUID] = None
+    magatzem_nom: Optional[str] = None
+    vehicle_id: Optional[uuid.UUID] = None
+    vehicle_matricula: Optional[str] = None
     nom: str
     referencia: str
     marca: str
@@ -176,62 +196,118 @@ async def llistar_estoc_furgonetes(
     vehicle_id: Optional[uuid.UUID] = None,
     ordre_treball_id: Optional[uuid.UUID] = None,
     db: AsyncSession = Depends(get_db_with_tenant_context),
+    claims: dict = Depends(require_operari_pwa_full),
 ):
-    """Retorna l'estoc físic d'articles ubicats als vehicles/furgoneta de la colla."""
+    """Retorna l'estoc físic real d'articles ubicats al magatzem mòbil de la furgoneta assignada."""
     empresa_id = request.state.empresa_id
     if not empresa_id or empresa_id == "undefined":
         raise HTTPException(status_code=401, detail="Context d'empresa no trobat")
     emp_uuid = uuid.UUID(str(empresa_id))
 
-    target_vehicle_id = vehicle_id
-    if target_vehicle_id is None and ordre_treball_id is not None:
-        target_vehicle_id = (
+    user_id_raw = getattr(request.state, "user_id", None) or claims.get("sub")
+    user_uuid: Optional[uuid.UUID] = None
+    if user_id_raw:
+        try:
+            user_uuid = uuid.UUID(str(user_id_raw))
+        except (ValueError, TypeError):
+            user_uuid = None
+
+    target_mag_id: Optional[uuid.UUID] = None
+    target_vehicle_id: Optional[uuid.UUID] = vehicle_id
+
+    if ordre_treball_id is not None and target_vehicle_id is None:
+        ot_row = (
             await db.execute(
-                select(OrdreTreball.vehicle_id).where(
+                select(OrdreTreball.vehicle_id, OrdreTreball.estat).where(
                     OrdreTreball.id == ordre_treball_id,
                     OrdreTreball.empresa_id == emp_uuid,
                 )
             )
-        ).scalar_one_or_none()
-
-    stmt = (
-        select(EstocMagatzem, Article)
-        .join(Article, EstocMagatzem.article_id == Article.id)
-        .join(Magatzem, EstocMagatzem.magatzem_id == Magatzem.id)
-        .where(
-            EstocMagatzem.empresa_id == emp_uuid,
-            Magatzem.tipus == "FURGONETA",
+        ).first()
+        if not ot_row or (ot_row[1] or "").upper() not in ACTIVE_OT_ESTATS:
+            return []
+        mag_ot, veh_ot = await resoldre_magatzem_furgoneta(
+            db,
+            emp_uuid,
+            ordre_treball_id=ordre_treball_id,
+            usuari_id=user_uuid,
         )
-    )
-    if target_vehicle_id is not None:
-        veh_mag_id = (
+        if mag_ot is None:
+            return []
+        target_mag_id = mag_ot.id
+        target_vehicle_id = veh_ot.id if veh_ot else mag_ot.vehicle_id
+    elif target_vehicle_id is not None:
+        veh_obj = (
             await db.execute(
-                select(Vehicle.magatzem_id).where(
+                select(Vehicle).where(
                     Vehicle.id == target_vehicle_id,
                     Vehicle.empresa_id == emp_uuid,
                 )
             )
-        ).scalar_one_or_none()
-        if veh_mag_id is not None:
-            stmt = stmt.where(
-                or_(
-                    Magatzem.vehicle_id == target_vehicle_id,
-                    Magatzem.id == veh_mag_id,
+        ).scalars().first()
+        if not veh_obj:
+            return []
+        mag_v = (
+            await db.execute(
+                select(Magatzem).where(
+                    Magatzem.empresa_id == emp_uuid,
+                    Magatzem.tipus == "FURGONETA",
+                    or_(
+                        Magatzem.vehicle_id == target_vehicle_id,
+                        Magatzem.id == veh_obj.magatzem_id,
+                    )
+                    if veh_obj.magatzem_id
+                    else (Magatzem.vehicle_id == target_vehicle_id),
                 )
             )
-        else:
-            stmt = stmt.where(Magatzem.vehicle_id == target_vehicle_id)
+        ).scalars().first()
+        if mag_v is None:
+            return []
+        target_mag_id = mag_v.id
+    elif user_uuid is not None:
+        mag_u, veh_u = await resoldre_magatzem_furgoneta(
+            db,
+            emp_uuid,
+            usuari_id=user_uuid,
+        )
+        if mag_u is not None:
+            target_mag_id = mag_u.id
+            target_vehicle_id = veh_u.id if veh_u else mag_u.vehicle_id
+
+    stmt = (
+        select(EstocMagatzem, Article, Magatzem, Vehicle.matricula)
+        .join(Article, EstocMagatzem.article_id == Article.id)
+        .join(Magatzem, EstocMagatzem.magatzem_id == Magatzem.id)
+        .outerjoin(Vehicle, Magatzem.vehicle_id == Vehicle.id)
+        .where(
+            EstocMagatzem.empresa_id == emp_uuid,
+            Magatzem.tipus == "FURGONETA",
+        )
+        .order_by(Article.nom.asc())
+    )
+    if target_mag_id is not None:
+        stmt = stmt.where(EstocMagatzem.magatzem_id == target_mag_id)
 
     res = await db.execute(stmt)
     items = []
-    for estoc, art in res.all():
+    for estoc, art, mag, mat in res.all():
+        fisica = float(estoc.quantitat_fisica or 0.0)
+        reservada = float(estoc.quantitat_virtual_reservada or 0.0)
+        disponible = max(0.0, round(fisica - reservada, 3))
+        if disponible <= 0.0:
+            continue
         items.append(
             ItemEstocFurgonetaResponse(
                 id=estoc.id,
+                article_id=art.id,
+                magatzem_id=mag.id,
+                magatzem_nom=mag.nom,
+                vehicle_id=mag.vehicle_id or target_vehicle_id,
+                vehicle_matricula=mat,
                 nom=art.nom,
                 referencia=art.referencia_inventari,
                 marca=getattr(art, "familia", "") or "",
-                quantitat_actual=float(estoc.quantitat_fisica or 0.0),
+                quantitat_actual=disponible,
                 quantitat_optima=float(getattr(art, "estoc_optim", 0.0) or 0.0),
                 unitat=getattr(art, "unitat_mesura", "UNITAT") or "UNITAT",
             )

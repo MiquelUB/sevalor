@@ -218,7 +218,7 @@ async def test_f1_03_empty_state_dia0(admin_session: AsyncSession):
         pin_hash=hash_pin(usr_pin),
         pin_bloquejat=False,
         intents_pin_fallits=0,
-        rol="OPERARI",
+        rol="CAP_DE_COLLA",
         nif=usr_nif
     )
     admin_session.add(usr)

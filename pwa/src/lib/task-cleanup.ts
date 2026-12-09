@@ -11,6 +11,7 @@
 
 import { localDB } from "@/lib/db";
 import { db } from "@/lib/offline/db";
+import { clearActiveOrdreId, OT_COMPLETED_EVENT } from "@/lib/active-ot";
 
 export interface CleanupResult {
   cleaned: boolean;
@@ -24,6 +25,7 @@ export interface CleanupResult {
     cameraCaptures: number;
     localOrdres: number;
     encryptedOrdres: number;
+    localPicking: number;
     syncedTickets: number;
     syncedIncidencies: number;
     storageKeys: number;
@@ -97,6 +99,18 @@ export async function netejarDadesRemanentsTascaConfirmada(
     await db.ordres.delete(cleanId);
   }
 
+  // Esborrar línies locals de picking d'aquesta OT i netejar cache d'estoc de furgoneta
+  const pickingToDelete = await localDB.picking
+    .filter((p) => {
+      const rec = p as unknown as Record<string, unknown>;
+      return rec.ordre_treball_id === cleanId || p.picking_id === cleanId || !rec.ordre_treball_id;
+    })
+    .toArray();
+  if (pickingToDelete.length > 0) {
+    await localDB.picking.bulkDelete(pickingToDelete.map((p) => p.id));
+  }
+  await db.vehicle_stock.clear().catch(() => {});
+
   const syncedTicketIds = linkedTickets
     .filter((t) => t.estat_sync === "SINCRONITZAT")
     .map((t) => t.id);
@@ -137,6 +151,8 @@ export async function netejarDadesRemanentsTascaConfirmada(
   if (typeof window !== "undefined") {
     cleanupStorage(window.localStorage);
     cleanupStorage(window.sessionStorage);
+    clearActiveOrdreId(cleanId);
+    window.dispatchEvent(new CustomEvent(OT_COMPLETED_EVENT, { detail: { feinaId: cleanId } }));
   }
 
   return {
@@ -145,6 +161,7 @@ export async function netejarDadesRemanentsTascaConfirmada(
       cameraCaptures: capturesToDelete.length,
       localOrdres: existedLocalOrdre,
       encryptedOrdres: existedEncryptedOrdre,
+      localPicking: pickingToDelete.length,
       syncedTickets: syncedTicketIds.length,
       syncedIncidencies: syncedIncIds.length,
       storageKeys,

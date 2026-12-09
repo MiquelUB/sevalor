@@ -22,11 +22,11 @@ async def test_operari_puja_tiquet_ocr(admin_session):
     admin_session.add(Empresa(id=emp_id, nom='Test', nif='1234', subdomini='t' + str(uuid.uuid4())[:5]))
     await admin_session.flush()
 
-    admin_session.add(Usuari(id=op_id, empresa_id=emp_id, nif='OP123', nom='Operari', cognoms='Test', rol='OPERARI', estat='ACTIU', pin_hash='xx', telefon='123'))
+    admin_session.add(Usuari(id=op_id, empresa_id=emp_id, nif='OP123', nom='Operari', cognoms='Test', rol='CAP_DE_COLLA', estat='ACTIU', pin_hash='xx', telefon='123'))
     admin_session.add(Vehicle(id=veh_id, empresa_id=emp_id, matricula='1234ABC', marca='Ford', model='Transit', estat='OPERATIU'))
     await admin_session.flush()
 
-    token = jwt.encode({"sub": str(op_id), "rol": "OPERARI", "empresa_id": str(emp_id), "exp": 9999999999}, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
+    token = jwt.encode({"sub": str(op_id), "rol": "CAP_DE_COLLA", "empresa_id": str(emp_id), "exp": 9999999999}, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
     headers = {"Authorization": f"Bearer {token}", "X-Empresa-ID": str(emp_id)}
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:

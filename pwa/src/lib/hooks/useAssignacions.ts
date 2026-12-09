@@ -3,6 +3,7 @@ import { apiFetch } from "../api";
 import { db } from "../offline/db";
 import { encryptWithPin, decryptWithPin } from "../crypto";
 import { OrdreTreballLocal } from "../types/operari";
+import { isOrdreActivaEstat, OT_COMPLETED_EVENT } from "../active-ot";
 
 export function useAssignacions() {
   const [ordres, setOrdres] = useState<OrdreTreballLocal[]>([]);
@@ -26,7 +27,10 @@ export function useAssignacions() {
             try {
               const decryptedJson = await decryptWithPin(item.ciphertext, item.iv, sessionPin, saltBytes);
               const parsed = JSON.parse(decryptedJson);
-              cachedOrdres.push(parsed);
+              const estatCached = parsed?.estat_local || parsed?.estat;
+              if (isOrdreActivaEstat(estatCached)) {
+                cachedOrdres.push(parsed);
+              }
             } catch (decErr) {
               console.warn("No s'ha pogut desxifrar l'ordre local:", item.id);
             }
@@ -45,14 +49,17 @@ export function useAssignacions() {
       try {
         const remoteData = await apiFetch<OrdreTreballLocal[]>("/operari/feines");
         if (remoteData && Array.isArray(remoteData)) {
-          setOrdres(remoteData);
+          const activesOnly = remoteData.filter((o) =>
+            isOrdreActivaEstat(o.estat_local || (o as any).estat)
+          );
+          setOrdres(activesOnly);
           setError(null);
 
-          // Si tenim la clau de sessió, persistim xifrat a IndexedDB
+          // Si tenim la clau de sessió, persistim xifrat a IndexedDB només les OTs actives
           if (sessionPin && saltStr) {
             const saltBytes = new Uint8Array(saltStr.split(",").map(Number));
             await db.ordres.clear();
-            for (const item of remoteData) {
+            for (const item of activesOnly) {
               const { cipherTextHex, ivHex } = await encryptWithPin(
                 JSON.stringify(item),
                 sessionPin,
@@ -82,6 +89,11 @@ export function useAssignacions() {
 
   useEffect(() => {
     fetchLocalAndRemote();
+    const handleCompleted = () => {
+      void fetchLocalAndRemote();
+    };
+    window.addEventListener(OT_COMPLETED_EVENT, handleCompleted);
+    return () => window.removeEventListener(OT_COMPLETED_EVENT, handleCompleted);
   }, [fetchLocalAndRemote]);
 
   return { ordres, loading, error, refetch: fetchLocalAndRemote };

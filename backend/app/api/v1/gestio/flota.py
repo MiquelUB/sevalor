@@ -691,6 +691,8 @@ async def alta_vehicle(
     )
     db.add(magatzem_furgoneta)
     await db.flush()
+    nou_vehicle.magatzem_id = magatzem_furgoneta.id
+    await db.flush()
 
     if vehicle.conductor_habitual_id:
         await sincronitzar_assignacio_vehicle_operari(
@@ -811,6 +813,31 @@ async def editar_vehicle(
         v_db.data_venciment_renting = vehicle.data_venciment_renting
     if vehicle.dades_pesants is not None:
         v_db.dades_pesants = vehicle.dades_pesants
+
+    # Sincronitzar nom i enllaç del Magatzem Mòbil del vehicle (FURGONETA)
+    mag_veh = (
+        await db.execute(
+            select(Magatzem).where(
+                Magatzem.empresa_id == emp_uuid,
+                Magatzem.vehicle_id == v_db.id,
+                Magatzem.tipus == "FURGONETA",
+            )
+        )
+    ).scalars().first()
+    if mag_veh is None:
+        mag_veh = Magatzem(
+            empresa_id=emp_uuid,
+            nom=f"Vehicle {v_db.matricula} ({v_db.marca} {v_db.model})",
+            tipus="FURGONETA",
+            vehicle_id=v_db.id,
+            actiu=True,
+        )
+        db.add(mag_veh)
+        await db.flush()
+    else:
+        mag_veh.nom = f"Vehicle {v_db.matricula} ({v_db.marca} {v_db.model})"
+    if v_db.magatzem_id != mag_veh.id:
+        v_db.magatzem_id = mag_veh.id
 
     if vehicle.conductor_habitual_id != v_db.conductor_habitual_id or vehicle.conductor_habitual_id is not None:
         await sincronitzar_assignacio_vehicle_operari(

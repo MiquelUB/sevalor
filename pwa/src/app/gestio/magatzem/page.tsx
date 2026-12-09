@@ -196,8 +196,12 @@ function MagatzemContent() {
   const searchParams = useSearchParams();
   const filtreParam = (searchParams.get("filtre") || "").toLowerCase();
   const tabParam = (searchParams.get("tab") || "").toUpperCase();
+  const magatzemParam = (searchParams.get("magatzem_id") || "").trim();
   const [nomesTrencamentEstoc, setNomesTrencamentEstoc] = useState(
     filtreParam === "trencament" || filtreParam === "critics"
+  );
+  const [nomesAmbEstocMagatzem, setNomesAmbEstocMagatzem] = useState<boolean>(
+    Boolean(magatzemParam)
   );
   const [mostrarLectorBarres, setMostrarLectorBarres] = useState(false);
   const [vertical, setVertical] = useState<string>("SEVALOR");
@@ -206,13 +210,18 @@ function MagatzemContent() {
   const [eines, setEines] = useState<any[]>([]);
   const [proveidors, setProveidors] = useState<any[]>([]);
   const [magatzems, setMagatzems] = useState<MagatzemItem[]>([]);
-  const [selectedMagatzemId, setSelectedMagatzemId] = useState<string>("TOTS");
+  const [selectedMagatzemId, setSelectedMagatzemId] = useState<string>(
+    magatzemParam || "TOTS"
+  );
   const [modalTraspas, setModalTraspas] = useState(false);
   const [traspasArticleId, setTraspasArticleId] = useState<string>("");
   const [traspasOrigenId, setTraspasOrigenId] = useState<string>("");
   const [traspasDestiId, setTraspasDestiId] = useState<string>("");
   const [traspasQuantitat, setTraspasQuantitat] = useState<number>(1);
   const [traspasant, setTraspasant] = useState(false);
+  const [traspasEstocOrigenMap, setTraspasEstocOrigenMap] = useState<Record<string, number>>({});
+  const [traspasLoadingEstoc, setTraspasLoadingEstoc] = useState(false);
+  const [traspasSuccessMsg, setTraspasSuccessMsg] = useState<string | null>(null);
   const [checkoutTargetTipus, setCheckoutTargetTipus] = useState<"OPERARI" | "VEHICLE">("OPERARI");
   const [selectedVehicleMagatzemId, setSelectedVehicleMagatzemId] = useState("");
   const [activeTab, setActiveTab] = useState<"MATERIALS" | "EINES" | "MERMES" | "RECOMPRA_STOCK" | "ALBARANS">(
@@ -387,7 +396,64 @@ function MagatzemContent() {
 
   const handleCanviMagatzem = (nouMagId: string) => {
     setSelectedMagatzemId(nouMagId);
+    const mag = magatzems.find((m) => m.id === nouMagId);
+    setNomesAmbEstocMagatzem(Boolean(mag && mag.tipus === "FURGONETA"));
     carregarArticles(nouMagId);
+  };
+
+  useEffect(() => {
+    if (!modalTraspas || !traspasOrigenId) {
+      setTraspasEstocOrigenMap({});
+      return;
+    }
+    let actiu = true;
+    setTraspasLoadingEstoc(true);
+    apiFetch<Array<{ article_id: string; quantitat_disponible: number }>>(
+      `/gestio/magatzem/magatzems/${traspasOrigenId}/estoc`
+    )
+      .then((rows) => {
+        if (!actiu) return;
+        const map: Record<string, number> = {};
+        if (Array.isArray(rows)) {
+          for (const r of rows) {
+            map[String(r.article_id)] = Number(r.quantitat_disponible || 0);
+          }
+        }
+        setTraspasEstocOrigenMap(map);
+        setTraspasArticleId((prev) => {
+          if (prev && (map[prev] ?? 0) > 0) return prev;
+          const firstWithStock = articles.find((a) => (map[a.id] ?? 0) > 0);
+          return firstWithStock ? firstWithStock.id : prev;
+        });
+      })
+      .catch(() => {
+        if (actiu) setTraspasEstocOrigenMap({});
+      })
+      .finally(() => {
+        if (actiu) setTraspasLoadingEstoc(false);
+      });
+    return () => {
+      actiu = false;
+    };
+  }, [modalTraspas, traspasOrigenId, articles]);
+
+  const obrirModalTraspas = (opts?: { origenId?: string; destiId?: string }) => {
+    const nau = magatzems.find((m) => m.tipus === "NAU_CENTRAL");
+    const selMag = magatzems.find((m) => m.id === selectedMagatzemId);
+    const furgDefault =
+      selMag?.tipus === "FURGONETA"
+        ? selMag
+        : magatzems.find((m) => m.tipus === "FURGONETA");
+    const origId = opts?.origenId ?? (nau?.id || "");
+    const destId = opts?.destiId ?? (furgDefault?.id || "");
+    setTraspasOrigenId(origId);
+    setTraspasDestiId(destId);
+    if (articles.length > 0 && !traspasArticleId) {
+      setTraspasArticleId(articles[0].id);
+    }
+    setTraspasQuantitat(1);
+    setTraspasSuccessMsg(null);
+    setModalTraspas(true);
   };
 
   const handleRegistrarMerma = async (e: React.FormEvent) => {
@@ -447,7 +513,10 @@ function MagatzemContent() {
           quantitat: Number(traspasQuantitat),
         }),
       });
+      const destNom = magatzems.find((m) => m.id === traspasDestiId)?.nom || "magatzem destí";
+      const artNom = articles.find((a) => a.id === traspasArticleId)?.nom || "Article";
       setModalTraspas(false);
+      setTraspasSuccessMsg(`Traspassat ${traspasQuantitat} de ${artNom} cap a ${destNom}.`);
       await carregarArticles();
     } catch (err: any) {
       setError(err.message || "Error en realitzar el traspàs d'estoc");
@@ -1096,6 +1165,12 @@ function MagatzemContent() {
     }
   };
 
+  const magatzemActiu = magatzems.find((m) => m.id === selectedMagatzemId) || null;
+  const esVistaFurgoneta = magatzemActiu?.tipus === "FURGONETA";
+  const articlesAmbEstocCount = articles.filter(
+    (a) => Number(a.estoc_disponible ?? a.estoc_real ?? 0) > 0
+  ).length;
+
   const articlesEnTrencament = articles.filter(
     (a) => Number(a.estoc_minim ?? 0) > 0 && Number(a.estoc_disponible ?? a.estoc_real ?? 0) <= Number(a.estoc_minim ?? 0)
   );
@@ -1110,7 +1185,8 @@ function MagatzemContent() {
     const estocDisp = Number(a.estoc_disponible ?? a.estoc_real ?? 0);
     const enTrencament = Number(a.estoc_minim ?? 0) > 0 && estocDisp <= Number(a.estoc_minim ?? 0);
     const coincideixTrencament = !nomesTrencamentEstoc || enTrencament;
-    return coincideixCerca && coincideixFamilia && coincideixTrencament;
+    const coincideixEstocFurg = !esVistaFurgoneta || !nomesAmbEstocMagatzem || estocDisp > 0;
+    return coincideixCerca && coincideixFamilia && coincideixTrencament && coincideixEstocFurg;
   });
 
   const totesLesFamilies = Array.from(
@@ -1280,16 +1356,7 @@ function MagatzemContent() {
           </button>
 
           <button
-            onClick={() => {
-              if (articles.length > 0) {
-                setTraspasArticleId(articles[0].id);
-              }
-              const nau = magatzems.find(m => m.tipus === "NAU_CENTRAL");
-              const furg = magatzems.find(m => m.tipus === "FURGONETA");
-              if (nau) setTraspasOrigenId(nau.id);
-              if (furg) setTraspasDestiId(furg.id);
-              setModalTraspas(true);
-            }}
+            onClick={() => obrirModalTraspas()}
             className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 shadow transition-all"
             title="Traspàs d'estoc entre magatzem central i furgonetes (T026)"
           >
@@ -1332,6 +1399,70 @@ function MagatzemContent() {
                 setMostrarLectorBarres(false);
               }}
             />
+          </div>
+        </div>
+      )}
+
+      {traspasSuccessMsg && (
+        <div className="mx-4 mt-3 p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-emerald-700 dark:text-emerald-300 text-xs flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+            <span>{traspasSuccessMsg}</span>
+          </div>
+          <button onClick={() => setTraspasSuccessMsg(null)} className="p-1 hover:text-emerald-900">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {esVistaFurgoneta && magatzemActiu && (
+        <div
+          data-testid="banner-magatzem-furgoneta"
+          className="mx-4 mt-3 px-4 py-3 rounded-2xl bg-blue-50/80 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900/60 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0">
+              <Truck className="w-4 h-4" />
+            </div>
+            <div>
+              <p className="text-xs font-bold text-slate-900 dark:text-white">
+                Magatzem mòbil: {magatzemActiu.nom}
+              </p>
+              <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                {articlesAmbEstocCount} referència(es) amb estoc a bord · sincronitzat en viu amb /operari
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={nomesAmbEstocMagatzem}
+                onChange={(e) => setNomesAmbEstocMagatzem(e.target.checked)}
+                className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+              />
+              <span>Només amb estoc a bord</span>
+            </label>
+            <button
+              type="button"
+              onClick={() => {
+                const nau = magatzems.find((m) => m.tipus === "NAU_CENTRAL");
+                obrirModalTraspas({ origenId: nau?.id || "", destiId: magatzemActiu.id });
+              }}
+              className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold shadow-sm"
+            >
+              + Dotar des de Nau
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const nau = magatzems.find((m) => m.tipus === "NAU_CENTRAL");
+                obrirModalTraspas({ origenId: magatzemActiu.id, destiId: nau?.id || "" });
+              }}
+              className="px-3 py-1.5 rounded-xl border border-blue-300 dark:border-blue-800 bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-300 text-[11px] font-bold hover:bg-blue-50"
+            >
+              Retornar a Nau
+            </button>
           </div>
         </div>
       )}
@@ -3678,20 +3809,33 @@ function MagatzemContent() {
             <form onSubmit={handleExecutarTraspas} className="p-5 space-y-4">
               <div>
                 <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                  Article o Material *
+                  Article o Material *{" "}
+                  {traspasLoadingEstoc && (
+                    <span className="text-[10px] font-normal text-slate-400">
+                      (Consultant estoc real a l&apos;origen...)
+                    </span>
+                  )}
                 </label>
                 <select
+                  data-testid="select-traspas-article"
                   value={traspasArticleId}
                   onChange={(e) => setTraspasArticleId(e.target.value)}
                   className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold"
                   required
                 >
                   <option value="">-- Selecciona un article --</option>
-                  {articles.map((art) => (
-                    <option key={art.id} value={art.id}>
-                      {art.referencia_inventari} - {art.nom} (Disp.: {art.estoc_disponible ?? art.estoc_real ?? 0} {art.unitat_mesura})
-                    </option>
-                  ))}
+                  {[...articles]
+                    .sort((a, b) => (traspasEstocOrigenMap[b.id] ?? 0) - (traspasEstocOrigenMap[a.id] ?? 0))
+                    .map((art) => {
+                      const dispOrigen = traspasOrigenId
+                        ? (traspasEstocOrigenMap[art.id] ?? 0)
+                        : Number(art.estoc_disponible ?? art.estoc_real ?? 0);
+                      return (
+                        <option key={art.id} value={art.id}>
+                          {art.referencia_inventari} - {art.nom} (Disp. origen: {dispOrigen} {art.unitat_mesura})
+                        </option>
+                      );
+                    })}
                 </select>
               </div>
 

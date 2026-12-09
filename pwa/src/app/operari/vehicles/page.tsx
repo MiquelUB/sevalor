@@ -19,6 +19,12 @@ import {
 } from "lucide-react";
 import CameraInput from "@/components/CameraInput";
 import { apiFetch } from "@/lib/api";
+import {
+  getActiveOrdreId,
+  isOrdreActivaEstat,
+  OT_COMPLETED_EVENT,
+  setActiveOrdreId,
+} from "@/lib/active-ot";
 
 // Model segons Spec 015 RF-01
 interface ActiuVehicle {
@@ -49,6 +55,11 @@ interface ActiuMaquinaria {
 
 interface ItemEstocFurgoneta {
   id: string;
+  article_id?: string;
+  magatzem_id?: string;
+  magatzem_nom?: string;
+  vehicle_id?: string;
+  vehicle_matricula?: string;
   nom: string;
   referencia: string;
   marca: string;
@@ -57,11 +68,24 @@ interface ItemEstocFurgoneta {
   unitat: string;
 }
 
+interface FeinaResumVehicle {
+  id: string;
+  codi: string;
+  titol: string;
+  estat: string;
+}
+
 function OperariVehiclesContent() {
   const searchParams = useSearchParams();
   const paramVehicleId = searchParams.get("vehicle_id") || "";
   const paramOrdreId = searchParams.get("ordre_id") || "";
   const paramTab = (searchParams.get("tab") || "").toUpperCase();
+
+  const [feinesActives, setFeinesActives] = useState<FeinaResumVehicle[]>([]);
+  const [feinesCarregades, setFeinesCarregades] = useState<boolean>(false);
+  const [ordreActivaId, setOrdreActivaId] = useState<string>(
+    () => paramOrdreId || getActiveOrdreId()
+  );
 
   const [tabActiva, setTabActiva] = useState<"CONTROL" | "ESTOC" | "REPOSTATGE">(
     paramTab === "ESTOC"
@@ -70,6 +94,19 @@ function OperariVehiclesContent() {
       ? "REPOSTATGE"
       : "CONTROL"
   );
+
+  useEffect(() => {
+    if (paramTab === "ESTOC") setTabActiva("ESTOC");
+    else if (paramTab === "REPOSTATGE") setTabActiva("REPOSTATGE");
+    else if (paramTab === "CONTROL") setTabActiva("CONTROL");
+  }, [paramTab]);
+
+  useEffect(() => {
+    if (paramOrdreId && paramOrdreId !== ordreActivaId) {
+      setOrdreActivaId(paramOrdreId);
+      setActiveOrdreId(paramOrdreId);
+    }
+  }, [paramOrdreId, ordreActivaId]);
 
   // Spec 015 RF-01 & RF-02: Zero Mock Data Empty State
   const [vehicle, setVehicle] = useState<ActiuVehicle | null>(null);
@@ -131,67 +168,155 @@ function OperariVehiclesContent() {
   const [errorValidacio, setErrorValidacio] = useState<string | null>(null);
   const [alertaIncidencia, setAlertaIncidencia] = useState<string | null>(null);
 
-  // ---- CARREGAR DADES REALS DES DEL BACKEND ----
-  const carregarActius = useCallback(async () => {
-    setLoadingActius(true);
+  const carregarFeines = useCallback(async () => {
     try {
-      const qs = new URLSearchParams();
-      if (paramVehicleId) qs.set("vehicle_id", paramVehicleId);
-      if (paramOrdreId) qs.set("ordre_treball_id", paramOrdreId);
-      const url = qs.toString() ? `/operari/vehicles?${qs.toString()}` : "/operari/vehicles";
-      const data = await apiFetch(url);
-      if (Array.isArray(data) && data.length > 0) {
-        const matched = paramVehicleId
-          ? data.find((v: ActiuVehicle) => String(v.id) === paramVehicleId)
-          : null;
-        setVehicle(matched || data[0]);
+      const data = await apiFetch<FeinaResumVehicle[]>("/operari/feines");
+      const actives = (Array.isArray(data) ? data : []).filter((f) =>
+        isOrdreActivaEstat(f.estat)
+      );
+      setFeinesActives(actives);
+
+      const candidate = paramOrdreId || ordreActivaId || getActiveOrdreId();
+      const existsInActives = candidate && actives.some((f) => f.id === candidate);
+      if (existsInActives) {
+        if (candidate !== ordreActivaId) setOrdreActivaId(candidate);
+        setActiveOrdreId(candidate);
+      } else if (actives.length > 0) {
+        const nextOt =
+          actives.find((f) =>
+            ["EN_CURS", "EN_RUTA", "EN_OBRA", "ASSIGNADA", "PROGRAMADA", "PENDENT", "PAUSADA"].includes(
+              (f.estat || "").toUpperCase()
+            )
+          ) || actives[0];
+        setOrdreActivaId(nextOt.id);
+        setActiveOrdreId(nextOt.id);
+      } else {
+        setOrdreActivaId("");
       }
     } catch {
-      // Sense actius assignats — estat buit real
+      // Mode offline silenciós
     } finally {
-      setLoadingActius(false);
+      setFeinesCarregades(true);
     }
-  }, [paramVehicleId, paramOrdreId]);
+  }, [paramOrdreId, ordreActivaId]);
 
-  const carregarEstoc = useCallback(async () => {
-    setLoadingEstoc(true);
-    try {
-      let dades: ItemEstocFurgoneta[] = [];
-      if (navigator.onLine) {
+  // ---- CARREGAR DADES REALS DES DEL BACKEND (ACOTADES A L'OT ACTIVA) ----
+  const carregarActius = useCallback(
+    async (targetOrdreId?: string) => {
+      const otId = targetOrdreId !== undefined ? targetOrdreId : ordreActivaId;
+      const effectiveVehicleId =
+        paramVehicleId && (!otId || otId === paramOrdreId) ? paramVehicleId : "";
+      setLoadingActius(true);
+      try {
+        if (!otId && !effectiveVehicleId) {
+          setVehicle(null);
+          return;
+        }
         const qs = new URLSearchParams();
-        if (paramVehicleId) qs.set("vehicle_id", paramVehicleId);
-        if (paramOrdreId) qs.set("ordre_treball_id", paramOrdreId);
-        const url = qs.toString()
-          ? `/operari/vehicles/stock?${qs.toString()}`
-          : "/operari/vehicles/stock";
-        const res = await apiFetch(url);
-        dades = Array.isArray(res) ? res : [];
+        if (effectiveVehicleId) qs.set("vehicle_id", effectiveVehicleId);
+        if (otId) qs.set("ordre_treball_id", otId);
+        const url = `/operari/vehicles?${qs.toString()}`;
+        const data = await apiFetch(url);
+        if (Array.isArray(data) && data.length > 0) {
+          const matched = effectiveVehicleId
+            ? data.find((v: ActiuVehicle) => String(v.id) === effectiveVehicleId)
+            : null;
+          setVehicle(matched || data[0]);
+        } else {
+          setVehicle(null);
+        }
+      } catch {
+        setVehicle(null);
+      } finally {
+        setLoadingActius(false);
+      }
+    },
+    [paramVehicleId, paramOrdreId, ordreActivaId]
+  );
 
-        if (typeof window !== "undefined") {
-          const { db } = await import("@/lib/offline/db");
-          await db.vehicle_stock.clear();
-          if (dades.length > 0) {
-            await db.vehicle_stock.bulkAdd(dades);
+  const carregarEstoc = useCallback(
+    async (targetOrdreId?: string) => {
+      const otId = targetOrdreId !== undefined ? targetOrdreId : ordreActivaId;
+      const effectiveVehicleId =
+        paramVehicleId && (!otId || otId === paramOrdreId) ? paramVehicleId : "";
+      setLoadingEstoc(true);
+      try {
+        if (!otId && !effectiveVehicleId) {
+          setEstocFurgoneta([]);
+          return;
+        }
+        let dades: ItemEstocFurgoneta[] = [];
+        if (navigator.onLine) {
+          const qs = new URLSearchParams();
+          if (effectiveVehicleId) qs.set("vehicle_id", effectiveVehicleId);
+          if (otId) qs.set("ordre_treball_id", otId);
+          const url = `/operari/vehicles/stock?${qs.toString()}`;
+          const res = await apiFetch(url);
+          dades = Array.isArray(res) ? res : [];
+
+          if (typeof window !== "undefined") {
+            const { db } = await import("@/lib/offline/db");
+            await db.vehicle_stock.clear();
+            if (dades.length > 0) {
+              await db.vehicle_stock.bulkAdd(dades);
+            }
+          }
+        } else {
+          if (typeof window !== "undefined") {
+            const { db } = await import("@/lib/offline/db");
+            dades = await db.vehicle_stock.toArray();
           }
         }
-      } else {
-        if (typeof window !== "undefined") {
-          const { db } = await import("@/lib/offline/db");
-          dades = await db.vehicle_stock.toArray();
-        }
+        setEstocFurgoneta(dades);
+      } catch {
+        setEstocFurgoneta([]);
+      } finally {
+        setLoadingEstoc(false);
       }
-      setEstocFurgoneta(dades);
-    } catch {
-      setEstocFurgoneta([]);
-    } finally {
-      setLoadingEstoc(false);
-    }
-  }, [paramVehicleId, paramOrdreId]);
+    },
+    [paramVehicleId, paramOrdreId, ordreActivaId]
+  );
 
   useEffect(() => {
-    carregarActius();
-    carregarEstoc();
-  }, [carregarActius, carregarEstoc]);
+    void carregarFeines();
+    const handleCompleted = () => {
+      void carregarFeines();
+    };
+    window.addEventListener(OT_COMPLETED_EVENT, handleCompleted);
+    return () => window.removeEventListener(OT_COMPLETED_EVENT, handleCompleted);
+  }, [carregarFeines]);
+
+  useEffect(() => {
+    if (!feinesCarregades && !paramVehicleId) return;
+    // En canviar d'OT, netejar immediatament l'estat del vehicle anterior abans de recarregar
+    setVehicle(null);
+    setEstocFurgoneta([]);
+    setEstatJornada("CHECKIN_PENDENT");
+    setFotoOdometreInici(null);
+    setFotoOdometreFi(null);
+    setFotoDanyPreexistent(null);
+    setFotoNouDany(null);
+    setRepostatgeGuardat(false);
+    setErrorValidacio(null);
+    setAlertaIncidencia(null);
+    void carregarActius(ordreActivaId);
+    void carregarEstoc(ordreActivaId);
+  }, [ordreActivaId, feinesCarregades, paramVehicleId, carregarActius, carregarEstoc]);
+
+  // Refresc automàtic de l'estoc de furgoneta en tornar a la pestanya o recuperar focus
+  useEffect(() => {
+    const handleFocusRefresh = () => {
+      if (document.visibilityState === "visible" && (ordreActivaId || paramVehicleId)) {
+        void carregarEstoc(ordreActivaId);
+      }
+    };
+    window.addEventListener("focus", handleFocusRefresh);
+    document.addEventListener("visibilitychange", handleFocusRefresh);
+    return () => {
+      window.removeEventListener("focus", handleFocusRefresh);
+      document.removeEventListener("visibilitychange", handleFocusRefresh);
+    };
+  }, [ordreActivaId, paramVehicleId, carregarEstoc]);
 
   // Check-in Submit (Spec 015 RF-03, RF-04, RF-05)
   const handleCheckInSubmit = async () => {
@@ -351,7 +476,7 @@ function OperariVehiclesContent() {
       <header className="bg-surface-container-lowest dark:bg-slate-900 text-primary dark:text-white p-4 border-b border-outline-variant/25 dark:border-slate-800 flex items-center justify-between">
         <div className="flex items-center gap-3">
           <Link
-            href={paramOrdreId ? `/operari/feines/${paramOrdreId}` : "/operari/feines"}
+            href={ordreActivaId ? `/operari/feines/${ordreActivaId}` : "/operari/feines"}
             className="w-9 h-9 rounded-lg bg-surface-container-low dark:bg-slate-800 hover:bg-surface-container flex items-center justify-center text-primary dark:text-white transition-colors"
           >
             <RotateCcw className="w-4 h-4" />
@@ -382,6 +507,31 @@ function OperariVehiclesContent() {
           </button>
         </div>
       </header>
+
+      {/* Selector d'ordre activa (canviar d'OT actualitza vehicle i estoc de furgoneta) */}
+      {feinesActives.length > 0 && (
+        <div className="bg-surface-container-low/70 dark:bg-slate-900/70 px-3 sm:px-4 py-2 border-b border-outline-variant/20 flex items-center justify-between gap-2 min-w-0">
+          <label className="text-xs font-semibold text-on-surface-variant shrink-0">
+            Ordre activa
+          </label>
+          <select
+            data-testid="select-vehicle-ordre-activa"
+            value={ordreActivaId}
+            onChange={(e) => {
+              const nextId = e.target.value;
+              setOrdreActivaId(nextId);
+              setActiveOrdreId(nextId);
+            }}
+            className="flex-1 min-w-0 max-w-xs px-2.5 py-1.5 rounded-lg bg-surface-container-lowest dark:bg-slate-800 border border-outline-variant/40 text-xs font-semibold text-primary dark:text-white truncate"
+          >
+            {feinesActives.map((f) => (
+              <option key={f.id} value={f.id}>
+                {f.codi} — {f.titol}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
 
       {/* Tabs de Secció Stitch */}
       <div className="bg-surface-container-lowest dark:bg-slate-900 border-b border-outline-variant/25 dark:border-slate-800 grid grid-cols-3 text-[11px] sm:text-xs font-extrabold uppercase tracking-wide">
@@ -800,9 +950,28 @@ function OperariVehiclesContent() {
         {/* PESTANYA 2: ESTOC / PICKING DE FURGONETA (Spec 015 RF-11, RF-12, RF-13) */}
         {vehicle && tabActiva === "ESTOC" && (
           <div className="space-y-4">
-            {paramOrdreId && (
+            <div className="p-3 rounded-xl bg-surface-container-low dark:bg-slate-900 border border-outline-variant/25 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-xs font-extrabold text-primary dark:text-white truncate">
+                  {estocFurgoneta[0]?.magatzem_nom || `Magatzem ${vehicle.matricula}`}
+                </p>
+                <p className="text-[11px] text-on-surface-variant">
+                  {estocFurgoneta.length} referència(es) amb estoc disponible a bord
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => carregarEstoc(ordreActivaId)}
+                disabled={loadingEstoc}
+                className="p-2 rounded-lg bg-surface-container-lowest dark:bg-slate-800 border border-outline-variant/30 text-primary dark:text-slate-200 shrink-0"
+                title="Actualitzar estoc real de la furgoneta"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingEstoc ? "animate-spin" : ""}`} />
+              </button>
+            </div>
+            {ordreActivaId && (
               <Link
-                href={`/operari/material?ordre_id=${paramOrdreId}&fase=OBRA`}
+                href={`/operari/material?ordre_id=${ordreActivaId}&fase=OBRA`}
                 className="w-full py-3 px-3.5 rounded-xl bg-primary hover:bg-primary-container text-white text-xs font-bold flex items-center justify-between shadow-sm transition-colors"
               >
                 <span className="flex items-center gap-2">
@@ -830,7 +999,7 @@ function OperariVehiclesContent() {
                   Sense dades disponibles
                 </p>
                 <button
-                  onClick={carregarEstoc}
+                  onClick={() => carregarEstoc(ordreActivaId)}
                   className="mt-3 px-3.5 py-2 rounded-lg bg-surface-container-low dark:bg-slate-800 text-xs font-bold text-primary dark:text-slate-300 hover:bg-surface-container flex items-center gap-1.5 transition-colors"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />

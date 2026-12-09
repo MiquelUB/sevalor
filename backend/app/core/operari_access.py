@@ -132,19 +132,11 @@ async def resolve_operari_pwa_access(
             reason="No tens cap Ordre de Treball activa assignada per accedir a la PWA de camp.",
         )
 
-    # Rol OPERARI: sempre pot fitxar.
-    # - Si està assignat amb un Cap de Colla (en una OT activa amb Cap de Colla o amb cap_de_grup_id
-    #   assignat a RRHH) i NO té cap OT activa en solitari -> FITXATGE_ONLY.
-    # - Si té una OT activa assignada en solitari o no està sota cap Cap de Colla -> FULL (Cap de Colla).
-    usr_cap_grup = (
-        await db.execute(
-            select(Usuari.cap_de_grup_id).where(
-                Usuari.id == user_id,
-                Usuari.empresa_id == empresa_id,
-            )
-        )
-    ).scalar_one_or_none()
-
+    # Rol OPERARI: sempre pot entrar a la PWA per fitxar jornada (encara que no tingui cap tasca
+    # assignada directament o estigui dins d'una quadrilla sota un Cap de Colla).
+    # - Només obté accés complet (`FULL`, equivalent a CAP_DE_COLLA) si té alguna OT activa
+    #   assignada directament en solitari (sense un altre Cap de Colla a aquella OT).
+    # - Sense OT assignada directament o sota un Cap de Colla -> `FITXATGE_ONLY` (només hora inici/final + ID/CAE).
     is_solo_on_ot = False
     is_under_cap_on_ot = False
     if ots_actives:
@@ -177,26 +169,27 @@ async def resolve_operari_pwa_access(
             else:
                 is_solo_on_ot = True
 
-    esta_sota_cap = is_under_cap_on_ot or (usr_cap_grup is not None)
-    if esta_sota_cap and not is_solo_on_ot:
+    if is_solo_on_ot:
         return OperariPwaAccess(
             can_access_pwa=True,
-            pwa_mode=PWA_MODE_FITXATGE_ONLY,
-            effective_role="OPERARI_FITXATGE",
-            has_assigned_ot=has_assigned_ot,
-            is_solo_on_ot=False,
-            reason=(
-                "Assignat sota supervisió de Cap de Colla: només tens accés a fitxatge d'inici "
-                "i fi de jornada."
-            ),
+            pwa_mode=PWA_MODE_FULL,
+            effective_role="CAP_DE_COLLA",
+            has_assigned_ot=True,
+            is_solo_on_ot=True,
         )
 
+    reason_fitxatge = (
+        "Assignat dins d'una quadrilla sota Cap de Colla: el rol operari només dona accés a fitxar hora d'inici i final de jornada."
+        if is_under_cap_on_ot
+        else "Sense tasca assignada directament en solitari: el rol operari només dona accés a fitxar hora d'inici i final de jornada."
+    )
     return OperariPwaAccess(
         can_access_pwa=True,
-        pwa_mode=PWA_MODE_FULL,
-        effective_role="CAP_DE_COLLA",
+        pwa_mode=PWA_MODE_FITXATGE_ONLY,
+        effective_role="OPERARI_FITXATGE",
         has_assigned_ot=has_assigned_ot,
-        is_solo_on_ot=is_solo_on_ot,
+        is_solo_on_ot=False,
+        reason=reason_fitxatge,
     )
 
 

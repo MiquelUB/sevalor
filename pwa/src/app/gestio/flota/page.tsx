@@ -3,8 +3,10 @@ import { apiFetch, getApiBaseUrl } from "@/lib/api";
 import { useGestio } from "@/lib/gestio-context";
 
 import React, { useState, useEffect } from "react";
+import Link from "next/link";
 import {
   Truck,
+  Package,
   Shield,
   ShieldAlert,
   ShieldCheck,
@@ -213,6 +215,7 @@ export default function GestioFlotaPage() {
 
   // Documents del vehicle a editar
   const [documentsVehicle, setDocumentsVehicle] = useState<DocumentFlotaItem[]>([]);
+  const [magatzemPerVehicle, setMagatzemPerVehicle] = useState<Record<string, string>>({});
   const [carregantDocs, setCarregantDocs] = useState<boolean>(false);
   const [pujantDocVehicle, setPujantDocVehicle] = useState<boolean>(false);
   const [nouDocTipus, setNouDocTipus] = useState<string>("FITXA_TECNICA");
@@ -331,8 +334,22 @@ export default function GestioFlotaPage() {
   const fetchVehicles = async () => {
     setCarregant(true);
     try {
-      const data = await apiFetch<VehicleItem[]>("/gestio/flota");
+      const [data, magsData] = await Promise.all([
+        apiFetch<VehicleItem[]>("/gestio/flota"),
+        apiFetch<Array<{ id: string; vehicle_id?: string | null; tipus?: string }>>(
+          "/gestio/magatzem/magatzems"
+        ).catch(() => []),
+      ]);
       setVehicles(Array.isArray(data) ? data : []);
+      if (Array.isArray(magsData)) {
+        const map: Record<string, string> = {};
+        for (const m of magsData) {
+          if (m.tipus === "FURGONETA" && m.vehicle_id) {
+            map[String(m.vehicle_id)] = String(m.id);
+          }
+        }
+        setMagatzemPerVehicle(map);
+      }
     } catch (err) {
       console.error("Error carregant vehicles:", err);
       setVehicles([]);
@@ -1204,14 +1221,28 @@ export default function GestioFlotaPage() {
 
                       {/* 10. Accions */}
                       <td className="p-3.5 text-center" onClick={(e) => e.stopPropagation()}>
-                        <button
-                          onClick={() => handleObrirEdicioVehicle(v)}
-                          className="px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 font-bold text-[10px] flex items-center gap-1 mx-auto transition-colors"
-                          title="Obrir fitxa i editar paràmetres del vehicle"
-                        >
-                          <Edit className="w-3 h-3" />
-                          <span>Fitxa / Editar</span>
-                        </button>
+                        <div className="flex flex-col sm:flex-row items-center justify-center gap-1.5">
+                          <Link
+                            href={
+                              magatzemPerVehicle[v.id]
+                                ? `/gestio/magatzem?magatzem_id=${encodeURIComponent(magatzemPerVehicle[v.id])}`
+                                : "/gestio/magatzem"
+                            }
+                            className="px-2.5 py-1 rounded-lg bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 dark:hover:bg-blue-900/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 font-bold text-[10px] flex items-center gap-1 transition-colors"
+                            title="Gestionar l'estoc del magatzem mòbil d'aquesta furgoneta"
+                          >
+                            <Package className="w-3 h-3" />
+                            <span>Magatzem</span>
+                          </Link>
+                          <button
+                            onClick={() => handleObrirEdicioVehicle(v)}
+                            className="px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 font-bold text-[10px] flex items-center gap-1 transition-colors"
+                            title="Obrir fitxa i editar paràmetres del vehicle"
+                          >
+                            <Edit className="w-3 h-3" />
+                            <span>Fitxa / Editar</span>
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))

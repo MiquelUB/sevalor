@@ -485,9 +485,12 @@ async def finalitzar_jornada(
     if not empresa_id or empresa_id == "undefined":
         raise HTTPException(status_code=401)
 
+    usuari_actual_id = uuid.UUID(str(get_current_user_id(request)))
+
     stmt = select(RegistreJornadaLaboral).where(
         RegistreJornadaLaboral.id == jornada_id,
         RegistreJornadaLaboral.empresa_id == uuid.UUID(empresa_id),
+        RegistreJornadaLaboral.usuari_id == usuari_actual_id,
     )
     result = await db.execute(stmt)
     jornada = result.scalars().first()

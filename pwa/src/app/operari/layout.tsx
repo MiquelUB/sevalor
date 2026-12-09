@@ -17,11 +17,14 @@ import {
   QrCode,
   Camera,
   Navigation,
+  LogOut,
+  Clock,
 } from "lucide-react";
 import CopilotWidget from "@/components/CopilotWidget";
 import NotificationCenter from "@/components/operari/NotificationCenter";
 import ControlHorariBar from "@/components/operari/ControlHorariBar";
 import { apiFetch, setAuthToken } from "@/lib/api";
+import { ACTIVE_OT_EVENT, getActiveOrdreId } from "@/lib/active-ot";
 import { calcularDistanciaMetres } from "@/lib/geo";
 import {
   EstatTrackingGPS,
@@ -53,12 +56,26 @@ export default function OperariLayout({
   const [ultimGps, setUltimGps] = useState<PosicioGPSCapturada | null>(null);
   const [forcantGps, setForcantGps] = useState<boolean>(false);
   const [nomOperari, setNomOperari] = useState<string>("");
-  const [pwaMode, setPwaMode] = useState<"FULL" | "FITXATGE_ONLY" | "DENIED">("FULL");
+  const [pwaMode, setPwaMode] = useState<"LOADING" | "FULL" | "FITXATGE_ONLY" | "DENIED">("LOADING");
   const [accesDenegatMotiu, setAccesDenegatMotiu] = useState<string | null>(null);
+  const [activeOrdreId, setActiveOrdreIdState] = useState<string>("");
+
+  // Sincronitzar l'OT activa per als enllaços de la barra inferior
+  useEffect(() => {
+    if (isLoginPage || typeof window === "undefined") return;
+    const syncActiveOt = () => setActiveOrdreIdState(getActiveOrdreId());
+    syncActiveOt();
+    window.addEventListener(ACTIVE_OT_EVENT, syncActiveOt);
+    return () => window.removeEventListener(ACTIVE_OT_EVENT, syncActiveOt);
+  }, [isLoginPage, pathname]);
 
   // Carregar nom real i mode d'accés PWA (FULL vs FITXATGE_ONLY vs DENIED)
   useEffect(() => {
-    if (isLoginPage || typeof window === "undefined") return;
+    if (isLoginPage || typeof window === "undefined") {
+      setPwaMode("FULL");
+      return;
+    }
+    let resolvedLocally = false;
     try {
       const rawUser = localStorage.getItem("sevalor_user");
       if (rawUser) {
@@ -73,6 +90,16 @@ export default function OperariLayout({
         }
         if (parsed?.pwa_mode === "FITXATGE_ONLY") {
           setPwaMode("FITXATGE_ONLY");
+          resolvedLocally = true;
+        } else if (parsed?.pwa_mode === "FULL") {
+          setPwaMode("FULL");
+          resolvedLocally = true;
+        } else if (rolLocal === "OPERARI") {
+          setPwaMode("FITXATGE_ONLY");
+          resolvedLocally = true;
+        } else if (rolLocal === "CAP_DE_COLLA") {
+          setPwaMode("FULL");
+          resolvedLocally = true;
         }
       }
     } catch {
@@ -123,8 +150,12 @@ export default function OperariLayout({
           if (msg.includes("403") || msg.toLowerCase().includes("denegat") || msg.toLowerCase().includes("ordre de treball")) {
             setPwaMode("DENIED");
             setAccesDenegatMotiu(msg || "No tens permís per accedir a la PWA de camp.");
+          } else if (!resolvedLocally) {
+            setPwaMode("FULL");
           }
         });
+    } else if (!resolvedLocally) {
+      setPwaMode("FULL");
     }
   }, [isLoginPage]);
 
@@ -388,19 +419,21 @@ export default function OperariLayout({
     }
   };
 
+  const otSuffix = activeOrdreId ? `?ordre_id=${encodeURIComponent(activeOrdreId)}` : "";
+
   const navItems = [
-    { label: "Feines", href: "/operari/feines", icon: Briefcase, materialIcon: "assignment" },
-    { label: "Càmera", href: "/operari/camera", icon: Camera, materialIcon: "photo_camera" },
-    { label: "Material", href: "/operari/material", icon: Package, materialIcon: "inventory_2" },
-    { label: "Vehicles", href: "/operari/vehicles", icon: Truck, materialIcon: "local_shipping" },
-    { label: "Plànols", href: "/operari/planols", icon: Layers, materialIcon: "map" },
-    { label: "ID/CAE", href: "/operari/identificacio", icon: QrCode, materialIcon: "qr_code_2" },
-    { label: "Tiquets", href: "/operari/tiquets", icon: Receipt, materialIcon: "receipt_long" },
-    { label: "SOS", href: "/operari/incidencies", icon: AlertTriangle, materialIcon: "report_problem", isSos: true },
+    { label: "Feines", href: "/operari/feines", matchHref: "/operari/feines", icon: Briefcase, materialIcon: "assignment" },
+    { label: "Càmera", href: "/operari/camera", matchHref: "/operari/camera", icon: Camera, materialIcon: "photo_camera" },
+    { label: "Material", href: `/operari/material${otSuffix}`, matchHref: "/operari/material", icon: Package, materialIcon: "inventory_2" },
+    { label: "Vehicles", href: `/operari/vehicles${otSuffix}`, matchHref: "/operari/vehicles", icon: Truck, materialIcon: "local_shipping" },
+    { label: "Plànols", href: `/operari/planols${otSuffix}`, matchHref: "/operari/planols", icon: Layers, materialIcon: "map" },
+    { label: "ID/CAE", href: "/operari/identificacio", matchHref: "/operari/identificacio", icon: QrCode, materialIcon: "qr_code_2" },
+    { label: "Tiquets", href: `/operari/tiquets${otSuffix}`, matchHref: "/operari/tiquets", icon: Receipt, materialIcon: "receipt_long" },
+    { label: "SOS", href: `/operari/incidencies${otSuffix}`, matchHref: "/operari/incidencies", icon: AlertTriangle, materialIcon: "report_problem", isSos: true },
   ];
 
   return (
-    <div className="min-h-screen w-full overflow-x-hidden bg-surface-container-low dark:bg-slate-950 text-on-surface dark:text-slate-100 select-none font-sans transition-colors duration-200 antialiased">
+    <div className="min-h-screen w-full overflow-x-hidden bg-surface-container-low dark:bg-slate-950 text-on-surface dark:text-slate-100 font-sans transition-colors duration-200 antialiased">
       <main className="w-full max-w-md mx-auto min-h-screen overflow-x-hidden bg-surface dark:bg-slate-900 shadow-2xl flex flex-col relative pb-20">
         {/* Top Utility / App Bar Stitch Soft-Industrial (Exclòs a login) */}
         {!isLoginPage && (
@@ -502,13 +535,18 @@ export default function OperariLayout({
         <NotificationCenter />
 
         {/* Barra de Control Horari en Viu (FR-004) */}
-        {!isLoginPage && pwaMode !== "DENIED" && (
+        {!isLoginPage && pwaMode !== "DENIED" && pwaMode !== "LOADING" && (
           <ControlHorariBar fitxatgeOnly={pwaMode === "FITXATGE_ONLY"} />
         )}
 
         {/* Contingut de la Pàgina amb control de rol/accés PWA */}
         <div className="flex-1 flex flex-col min-w-0 w-full">
-          {!isLoginPage && pwaMode === "DENIED" ? (
+          {!isLoginPage && pwaMode === "LOADING" ? (
+            <div className="flex-1 flex flex-col items-center justify-center p-6 text-center gap-2 text-xs text-on-surface-variant">
+              <Clock className="w-6 h-6 animate-pulse text-primary" />
+              <span>Comprovant permisos d&apos;accés...</span>
+            </div>
+          ) : !isLoginPage && pwaMode === "DENIED" ? (
             <div className="flex-1 flex flex-col items-center justify-center p-6 text-center gap-4">
               <div className="w-12 h-12 rounded-2xl bg-error/10 text-error flex items-center justify-center font-bold text-lg">
                 403
@@ -534,19 +572,39 @@ export default function OperariLayout({
             pathname !== "/operari/identificacio" ? (
             <div className="flex-1 flex flex-col items-center justify-center p-6 text-center gap-4">
               <div className="p-5 rounded-2xl bg-surface-container-lowest dark:bg-slate-900 border border-outline-variant/25 dark:border-slate-800 shadow-sm max-w-sm w-full space-y-3">
+                <div className="w-11 h-11 rounded-2xl bg-primary/10 text-primary mx-auto flex items-center justify-center">
+                  <Clock className="w-5 h-5" />
+                </div>
                 <h2 className="text-base font-bold text-on-surface dark:text-white">
                   Mode Fitxatge de Jornada
                 </h2>
                 <p className="text-xs text-on-surface-variant dark:text-slate-400 leading-relaxed">
-                  Estàs assignat sota la supervisió d&apos;un Cap de Colla. Des d&apos;aquesta pantalla pots registrar l&apos;inici i el final de la teva jornada laboral amb el botó superior.
+                  Amb el rol d&apos;operari (dins d&apos;una quadrilla o sense tasca assignada directament) tens accés exclusiu a registrar l&apos;hora d&apos;inici i final de la teva jornada laboral amb la barra superior.
                 </p>
-                <div className="pt-1 flex justify-center">
+                <div className="pt-1 flex flex-wrap justify-center gap-2">
                   <Link
                     href="/operari/identificacio"
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-surface-container-high dark:bg-slate-800 text-on-surface dark:text-slate-200 text-xs font-semibold"
                   >
                     <QrCode className="w-3.5 h-3.5" />
-                    <span>Veure el meu Carnet CAE</span>
+                    <span>Carnet CAE</span>
+                  </Link>
+                  <Link
+                    href="/operari/login"
+                    onClick={() => {
+                      try {
+                        sessionStorage.removeItem("sevalor_session_pin");
+                        localStorage.removeItem("sevalor_jornada_activa");
+                        setAuthToken("");
+                        document.cookie = "sevalor_access_token=; path=/; max-age=0; SameSite=Lax";
+                      } catch {
+                        // Ignorar
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-outline-variant/40 text-on-surface-variant dark:text-slate-300 text-xs font-semibold"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span>Sortir</span>
                   </Link>
                 </div>
               </div>
@@ -564,16 +622,16 @@ export default function OperariLayout({
           >
             {navItems.map((item) => {
               const isActive =
-                pathname === item.href ||
-                (item.href !== "/operari/feines" && pathname?.startsWith(item.href));
+                pathname === item.matchHref ||
+                (item.matchHref !== "/operari/feines" && pathname?.startsWith(item.matchHref));
 
               return (
                 <Link
-                  key={item.href}
+                  key={item.matchHref}
                   href={item.href}
                   aria-label={item.label}
                   title={item.label}
-                  data-testid={`footer-nav-${item.href.split("/").pop()}`}
+                  data-testid={`footer-nav-${item.matchHref.split("/").pop()}`}
                   className={`flex flex-col items-center justify-center h-12 rounded-xl transition-all relative ${
                     item.isSos
                       ? isActive

@@ -301,15 +301,20 @@ async def test_fitxa360_vehicle_eines_signatura_i_trajecte(admin_session):
         assert res_detall_ruta.status_code == 200
         assert res_detall_ruta.json()["estat"] == "EN_RUTA"
 
-        # 3. Vehicle link (/operari/vehicles i /stock) filtra i prioritza el vehicle de l'OT (veh_b)
+        # 3. Vehicle link (/operari/vehicles i /stock) aïlla estrictament el vehicle de l'OT (veh_b)
         res_vehs = await ac.get(
             f"/api/v1/operari/vehicles?vehicle_id={s['veh_b_id']}&ordre_treball_id={s['ot_id']}",
             headers=headers,
         )
         assert res_vehs.status_code == 200
         vehs = res_vehs.json()
-        assert len(vehs) >= 2
+        assert len(vehs) == 1
         assert vehs[0]["id"] == s["veh_b_id"]
+
+        # Sense filtre d'OT (selector de flota al MorningBriefing), retorna la flota completa
+        res_fleet = await ac.get("/api/v1/operari/vehicles", headers=headers)
+        assert res_fleet.status_code == 200
+        assert len(res_fleet.json()) >= 2
 
         res_stock = await ac.get(
             f"/api/v1/operari/vehicles/stock?vehicle_id={s['veh_b_id']}&ordre_treball_id={s['ot_id']}",

@@ -20,7 +20,7 @@ async def setup_picking_test(admin_session):
     ))
     await admin_session.flush()
     admin_session.add(Usuari(
-        id=uuid.UUID(operari_id), empresa_id=uuid.UUID(empresa_id), nif=nif_rand + 'P', nom='Pere Picking', rol='OPERARI', pin_hash='hash', pin_bloquejat=False, intents_pin_fallits=0
+        id=uuid.UUID(operari_id), empresa_id=uuid.UUID(empresa_id), nif=nif_rand + 'P', nom='Pere Picking', rol='CAP_DE_COLLA', pin_hash='hash', pin_bloquejat=False, intents_pin_fallits=0
     ))
     await admin_session.flush()
 
@@ -58,7 +58,7 @@ async def test_crear_picking(setup_picking_test):
 
     payload = {
         "sub": data["operari_id"],
-        "rol": "OPERARI",
+        "rol": "CAP_DE_COLLA",
         "empresa_id": data["empresa_id"],
         "exp": datetime.now(timezone.utc) + timedelta(minutes=60)
     }

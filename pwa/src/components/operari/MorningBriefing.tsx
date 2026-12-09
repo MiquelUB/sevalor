@@ -52,7 +52,11 @@ export default function MorningBriefing({
   useEffect(() => {
     if (!isOpen) return;
 
-    // Comprovar si ja hi ha una jornada activa al magatzem local
+    setError(null);
+    setFotoOdometreInici(null);
+
+    // Comprovar si ja hi ha una jornada activa al magatzem local; si no, reiniciar wizard al Pas 1
+    let teJornadaGuardada = false;
     const saved = localStorage.getItem("sevalor_jornada_activa");
     if (saved) {
       try {
@@ -60,10 +64,16 @@ export default function MorningBriefing({
         if (parsed?.id) {
           setJornadaId(parsed.id);
           setStep(2);
+          teJornadaGuardada = true;
         }
       } catch {
         // Ignorar
       }
+    }
+    if (!teJornadaGuardada) {
+      setJornadaId("");
+      setSelectedVehicleId("");
+      setStep(1);
     }
 
     // Carregar llista real de la flota de vehicles
@@ -90,21 +100,58 @@ export default function MorningBriefing({
     setLoading(true);
     setError(null);
     try {
-      const coords = await obtenirGPS();
+      let coords = { latitud: 0.0, longitud: 0.0 };
+      try {
+        const gps = await obtenirGPS();
+        coords = { latitud: gps.latitud, longitud: gps.longitud };
+      } catch {
+        // GPS silenciós: mai bloquejar l'inici del rellotge de torn si falla o es denega el GPS
+      }
       const nowIso = new Date().toISOString();
       let novaJornadaId = crypto.randomUUID();
+      let horaIniciEf = nowIso;
+      let currentUserId: string | null = null;
+      try {
+        const u = JSON.parse(localStorage.getItem("sevalor_user") || "{}");
+        currentUserId = u?.id ? String(u.id) : null;
+      } catch {
+        currentUserId = null;
+      }
 
       if (navigator.onLine) {
-        const data = await apiFetch<{ id: string }>("/operari/jornada/inici", {
-          method: "POST",
-          body: JSON.stringify({
-            latitud: coords.latitud,
-            longitud: coords.longitud,
-            lat: coords.latitud,
-            lon: coords.longitud,
-          }),
-        });
-        novaJornadaId = data.id;
+        try {
+          const data = await apiFetch<{ id: string; hora_inici?: string }>("/operari/jornada/inici", {
+            method: "POST",
+            body: JSON.stringify({
+              latitud: coords.latitud,
+              longitud: coords.longitud,
+              lat: coords.latitud,
+              lon: coords.longitud,
+            }),
+          });
+          novaJornadaId = data.id;
+          horaIniciEf = data.hora_inici || nowIso;
+        } catch (startErr: unknown) {
+          const msg = startErr instanceof Error ? startErr.message.toLowerCase() : "";
+          if (msg.includes("ja hi ha una jornada") || msg.includes("en curs")) {
+            const act = await apiFetch<any>("/operari/jornada/activa");
+            if (act?.id) {
+              novaJornadaId = String(act.id);
+              horaIniciEf = act.hora_inici || nowIso;
+              if (typeof act.geolocalitzacio_inici === "string" && act.geolocalitzacio_inici.includes(",")) {
+                const parts = act.geolocalitzacio_inici.split(",");
+                coords = {
+                  latitud: parseFloat(parts[0]) || 0.0,
+                  longitud: parseFloat(parts[1]) || 0.0,
+                };
+              }
+            } else {
+              throw startErr;
+            }
+          } else {
+            throw startErr;
+          }
+        }
       } else {
         await localDB.sync_queue.add({
           id: crypto.randomUUID(),
@@ -124,9 +171,9 @@ export default function MorningBriefing({
       await localDB.fichajes.put({
         id: novaJornadaId,
         empresa_id: "",
-        usuari_id: "",
+        usuari_id: currentUserId || "",
         estat: "EN_CURS",
-        hora_inici: nowIso,
+        hora_inici: horaIniciEf,
         latitud_inici: coords.latitud,
         longitud_inici: coords.longitud,
         estat_sync: navigator.onLine ? "SINCRONITZAT" : "PENDENT",
@@ -134,7 +181,8 @@ export default function MorningBriefing({
 
       const guardada = {
         id: novaJornadaId,
-        data_inici: nowIso,
+        usuari_id: currentUserId,
+        data_inici: horaIniciEf,
         lat_inici: coords.latitud,
         lon_inici: coords.longitud,
       };

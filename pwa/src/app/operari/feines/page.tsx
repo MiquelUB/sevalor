@@ -1,9 +1,11 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { Suspense, useState, useEffect } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { useAssignacions } from "@/lib/hooks/useAssignacions";
 import { OrdreTreballLocal } from "@/lib/types/operari";
+import { isOrdreActivaEstat, setActiveOrdreId } from "@/lib/active-ot";
 
 function AssignacioCard({ ordre }: { ordre: OrdreTreballLocal }) {
   const dataFmt = ordre.data_programada
@@ -94,6 +96,7 @@ function AssignacioCard({ ordre }: { ordre: OrdreTreballLocal }) {
 
           <Link
             href={`/operari/feines/${ordre.id}`}
+            onClick={() => setActiveOrdreId(ordre.id)}
             className={`px-4 py-2 rounded-lg text-xs font-bold uppercase tracking-wider flex items-center gap-1.5 shadow-sm transition-all active:scale-95 ${
               isEnCurs
                 ? "bg-secondary-container text-white"
@@ -111,11 +114,24 @@ function AssignacioCard({ ordre }: { ordre: OrdreTreballLocal }) {
   );
 }
 
-export default function FeinesKanbanPage() {
+function FeinesKanbanContent() {
+  const searchParams = useSearchParams();
   const { ordres, loading, error, refetch } = useAssignacions();
   const [searchQuery, setSearchQuery] = useState("");
+  const [avisTancada, setAvisTancada] = useState<boolean>(false);
 
-  const filteredOrdres = ordres.filter((o) => {
+  useEffect(() => {
+    if (searchParams.get("tancada") === "1") {
+      setAvisTancada(true);
+      void refetch();
+    }
+  }, [searchParams, refetch]);
+
+  const activeOrdres = ordres.filter((o) =>
+    isOrdreActivaEstat(o.estat_local || (o as any).estat)
+  );
+
+  const filteredOrdres = activeOrdres.filter((o) => {
     if (!searchQuery.trim()) return true;
     const q = searchQuery.toLowerCase();
     return (
@@ -135,9 +151,6 @@ export default function FeinesKanbanPage() {
     ["EN_TRANSIT", "EN_RUTA", "EN_OBRA", "EN_CURS"].includes(
       o.estat_local || (o as any).estat
     )
-  );
-  const finalitzades = filteredOrdres.filter(
-    (o) => (o.estat_local || (o as any).estat) === "FINALITZADA"
   );
 
   const [avuiFormatat, setAvuiFormatat] = useState<string>("");
@@ -193,7 +206,19 @@ export default function FeinesKanbanPage() {
 
       {/* Main Content */}
       <main className="p-4 max-w-md mx-auto">
-        {loading && ordres.length === 0 ? (
+        {avisTancada && (
+          <div className="mb-4 p-3 rounded-xl bg-secondary-container/15 border border-secondary-container/40 text-secondary text-xs font-semibold flex items-center justify-between gap-2">
+            <span>Ordre conclosa, enviada a oficina i dades locals esborrades del terminal.</span>
+            <button
+              type="button"
+              onClick={() => setAvisTancada(false)}
+              className="text-[11px] font-bold underline shrink-0"
+            >
+              OK
+            </button>
+          </div>
+        )}
+        {loading && activeOrdres.length === 0 ? (
           <div className="flex flex-col justify-center items-center h-48 gap-2">
             <span className="material-symbols-outlined text-3xl text-primary animate-spin">
               sync
@@ -218,7 +243,7 @@ export default function FeinesKanbanPage() {
               Tornar a provar
             </button>
           </div>
-        ) : ordres.length === 0 ? (
+        ) : activeOrdres.length === 0 ? (
           /* ZERO MOCK DATA - Empty State */
           <div className="flex flex-col items-center justify-center py-14 px-5 text-center rounded-2xl border-2 border-dashed border-outline-variant/40 bg-surface-container-lowest dark:bg-slate-900 shadow-sm">
             <div
@@ -263,21 +288,6 @@ export default function FeinesKanbanPage() {
               )}
             </section>
 
-            {/* Column: Finalitzades */}
-            {finalitzades.length > 0 && (
-              <section>
-                <div className="flex items-center justify-between mb-3">
-                  <h2 className="text-xs font-extrabold uppercase tracking-wider text-secondary flex items-center gap-2">
-                    <span className="w-2.5 h-2.5 rounded-full bg-secondary-container" />
-                    Finalitzades per Tancar ({finalitzades.length})
-                  </h2>
-                </div>
-                {finalitzades.map((ordre) => (
-                  <AssignacioCard key={ordre.id} ordre={ordre} />
-                ))}
-              </section>
-            )}
-
             {/* Column: Pendents */}
             <section>
               <div className="flex items-center justify-between mb-3">
@@ -300,5 +310,19 @@ export default function FeinesKanbanPage() {
         )}
       </main>
     </div>
+  );
+}
+
+export default function FeinesKanbanPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex-1 flex items-center justify-center p-8 text-xs text-on-surface-variant">
+          Carregant tauler de feines...
+        </div>
+      }
+    >
+      <FeinesKanbanContent />
+    </Suspense>
   );
 }

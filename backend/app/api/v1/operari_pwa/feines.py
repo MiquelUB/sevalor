@@ -16,7 +16,7 @@ from app.api.v1.operari_pwa.jornada import (
     es_coord_gps_valida,
 )
 from app.core.db import get_db_with_tenant_context
-from app.core.operari_access import require_operari_pwa_full
+from app.core.operari_access import ACTIVE_OT_ESTATS, require_operari_pwa_full
 from app.core.security import get_current_user_id
 from app.models.models import (
     Article,
@@ -185,7 +185,7 @@ async def llistar_les_meves_feines(
                     )
                 ),
             ),
-            OrdreTreball.estat.in_(["PENDENT", "ASSIGNADA", "PROGRAMADA", "EN_CURS", "EN_RUTA", "EN_OBRA", "PAUSADA", "FINALITZADA"]),
+            OrdreTreball.estat.in_(ACTIVE_OT_ESTATS),
         )
         .order_by(OrdreTreball.data_planificacio.asc())
     )

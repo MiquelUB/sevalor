@@ -84,6 +84,9 @@ export default function TancarFeinaPage() {
           }),
         });
         await netejarDadesRemanentsTascaConfirmada(feinaId).catch(() => {});
+        setOrdre(null);
+        router.replace("/operari/feines?tancada=1");
+        return;
       } else {
         await db.sync_queue.add({
           action: "TANCAR_ORDRE",
@@ -129,7 +132,9 @@ export default function TancarFeinaPage() {
         }),
       });
       await netejarDadesRemanentsTascaConfirmada(feinaId).catch(() => {});
-      setSignatureSaved(true);
+      setOrdre(null);
+      router.replace("/operari/feines?tancada=1");
+      return;
     } catch (e: unknown) {
       setErrorMsg(e instanceof Error ? e.message : "Error en finalitzar la feina.");
     } finally {

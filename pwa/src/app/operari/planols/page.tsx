@@ -29,6 +29,7 @@ import {
 } from "lucide-react";
 import { apiFetch, extractTenantId, getApiBaseUrl, getAuthToken } from "@/lib/api";
 import { addToSyncQueue } from "@/lib/offline/sync";
+import { getActiveOrdreId } from "@/lib/active-ot";
 
 // --- TIPUS I LLEGENDA DE COLORS I SÍMBOLS (SPEC 01, 02 & AS-BUILT) ---
 
@@ -315,11 +316,14 @@ export default function OperariPlanolsPage() {
     try {
       const urlParams = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
       let targetPlanolId = urlParams?.get("planol");
-      const targetOrdreId = urlParams?.get("ordre_id");
-      if (targetOrdreId) setOrdreTreballId(targetOrdreId);
+      const targetOrdreId = urlParams?.get("ordre_id") || getActiveOrdreId();
+      setOrdreTreballId(targetOrdreId || "");
 
-      // Consultar plànols base disponibles de l'empresa
-      const plansList = await apiFetch<PlanolBaseUI[]>("/operari/planols/disponibles").catch(() => []);
+      // Consultar plànols base disponibles (acotats a l'OT activa si existeix)
+      const dispUrl = targetOrdreId
+        ? `/operari/planols/disponibles?ordre_treball_id=${encodeURIComponent(targetOrdreId)}`
+        : "/operari/planols/disponibles";
+      const plansList = await apiFetch<PlanolBaseUI[]>(dispUrl).catch(() => []);
       setPlanolsDisponibles(plansList || []);
 
       if (!targetPlanolId && plansList && plansList.length > 0) {
@@ -332,8 +336,11 @@ export default function OperariPlanolsPage() {
         const found = plansList?.find((p) => p.id === targetPlanolId);
         if (found) setPlanolActiuInfo(found);
 
-        // Carregar capes vectorials d'aquest plànol
-        const dataCapes = await apiFetch<any[]>(`/operari/planols/${targetPlanolId}/capes`).catch(() => []);
+        // Carregar capes vectorials d'aquest plànol (filtrades per OT activa)
+        const capesUrl = targetOrdreId
+          ? `/operari/planols/${targetPlanolId}/capes?ordre_treball_id=${encodeURIComponent(targetOrdreId)}`
+          : `/operari/planols/${targetPlanolId}/capes`;
+        const dataCapes = await apiFetch<any[]>(capesUrl).catch(() => []);
         const capesNormalitzades: CapaVectorialUI[] = (dataCapes || []).map((c) => {
           let features: FeatureGeoJSON[] = [];
           if (c.geometries_geojson?.features && Array.isArray(c.geometries_geojson.features)) {

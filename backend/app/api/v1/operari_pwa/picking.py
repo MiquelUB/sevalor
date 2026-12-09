@@ -8,7 +8,7 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_db_with_tenant_context
-from app.core.operari_access import require_operari_pwa_full
+from app.core.operari_access import ACTIVE_OT_ESTATS, require_operari_pwa_full
 from app.core.security import get_current_user_claims
 from app.models.models import (
     Article,
@@ -398,7 +398,10 @@ async def llistar_materials_operari(
         .join(FullaPicking, LiniaPicking.picking_id == FullaPicking.id)
         .join(OrdreTreball, FullaPicking.ordre_treball_id == OrdreTreball.id)
         .outerjoin(Magatzem, LiniaPicking.magatzem_id == Magatzem.id)
-        .where(LiniaPicking.empresa_id == emp_uuid)
+        .where(
+            LiniaPicking.empresa_id == emp_uuid,
+            OrdreTreball.estat.in_(ACTIVE_OT_ESTATS),
+        )
     )
     if ordre_treball_id is not None:
         stmt = stmt.where(FullaPicking.ordre_treball_id == ordre_treball_id)
@@ -553,7 +556,13 @@ async def llistar_eines_picking_operari(
         select(EinaCustodia, OrdreTreball.codi, Magatzem.nom)
         .outerjoin(OrdreTreball, EinaCustodia.ordre_treball_id == OrdreTreball.id)
         .outerjoin(Magatzem, EinaCustodia.magatzem_id == Magatzem.id)
-        .where(EinaCustodia.empresa_id == emp_uuid)
+        .where(
+            EinaCustodia.empresa_id == emp_uuid,
+            or_(
+                EinaCustodia.ordre_treball_id.is_(None),
+                OrdreTreball.estat.in_(ACTIVE_OT_ESTATS),
+            ),
+        )
     )
     if conds:
         stmt_assig = stmt_assig.where(or_(*conds))

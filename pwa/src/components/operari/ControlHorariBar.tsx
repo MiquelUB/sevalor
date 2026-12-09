@@ -9,6 +9,7 @@ import EveningCheckoutModal from "./EveningCheckoutModal";
 
 export interface JornadaActivaState {
   id: string;
+  usuari_id?: string | null;
   data_inici: string;
   lat_inici: number;
   lon_inici: number;
@@ -17,6 +18,29 @@ export interface JornadaActivaState {
 }
 
 const STORAGE_KEY = "sevalor_jornada_activa";
+
+function getCurrentUserIdLocal(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = localStorage.getItem("sevalor_user");
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed?.id ? String(parsed.id) : null;
+  } catch {
+    return null;
+  }
+}
+
+function formatElapsedFromIso(dataInici?: string | null): string {
+  if (!dataInici) return "00:00:00";
+  const startMs = new Date(dataInici).getTime();
+  if (!Number.isFinite(startMs)) return "00:00:00";
+  const diffSec = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+  const hrs = String(Math.floor(diffSec / 3600)).padStart(2, "0");
+  const mins = String(Math.floor((diffSec % 3600) / 60)).padStart(2, "0");
+  const secs = String(diffSec % 60).padStart(2, "0");
+  return `${hrs}:${mins}:${secs}`;
+}
 
 interface ControlHorariBarProps {
   fitxatgeOnly?: boolean;
@@ -27,53 +51,116 @@ export default function ControlHorariBar({ fitxatgeOnly = false }: ControlHorari
   const [elapsed, setElapsed] = useState<string>("00:00:00");
   const [loading, setLoading] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [isCollapsed, setIsCollapsed] = useState<boolean>(true);
+  const [isCollapsed, setIsCollapsed] = useState<boolean>(!fitxatgeOnly);
 
   // Modals de Torn
   const [isMorningOpen, setIsMorningOpen] = useState(false);
   const [isEveningOpen, setIsEveningOpen] = useState(false);
 
+  useEffect(() => {
+    if (fitxatgeOnly) {
+      setIsCollapsed(false);
+    }
+  }, [fitxatgeOnly]);
+
+  const parseServerJornada = useCallback((act: any): JornadaActivaState | null => {
+    if (!act?.id || act.estat !== "EN_CURS") return null;
+    let lat = 0.0;
+    let lon = 0.0;
+    if (typeof act.geolocalitzacio_inici === "string" && act.geolocalitzacio_inici.includes(",")) {
+      const parts = act.geolocalitzacio_inici.split(",");
+      lat = parseFloat(parts[0]) || 0.0;
+      lon = parseFloat(parts[1]) || 0.0;
+    }
+    return {
+      id: String(act.id),
+      usuari_id: getCurrentUserIdLocal(),
+      data_inici: act.hora_inici || new Date().toISOString(),
+      lat_inici: lat,
+      lon_inici: lon,
+      vehicle_id: act.vehicle_id || null,
+    };
+  }, []);
+
   const loadJornadaState = useCallback(async () => {
+    const currentUserId = getCurrentUserIdLocal();
+    let localState: JornadaActivaState | null = null;
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) {
-        setJornada(JSON.parse(raw));
-        return;
-      }
-      // Si no hi ha a localStorage, comprovar al servidor si hi ha torn obert
-      if (navigator.onLine) {
-        const act = await apiFetch<any>("/operari/jornada/activa").catch(() => null);
-        if (act?.id && act.estat === "EN_CURS") {
-          let lat = 0.0;
-          let lon = 0.0;
-          if (act.geolocalitzacio_inici && act.geolocalitzacio_inici.includes(",")) {
-            const parts = act.geolocalitzacio_inici.split(",");
-            lat = parseFloat(parts[0]) || 0.0;
-            lon = parseFloat(parts[1]) || 0.0;
+        const parsed = JSON.parse(raw) as JornadaActivaState;
+        if (parsed?.id && parsed?.data_inici) {
+          if (!parsed.usuari_id || !currentUserId || parsed.usuari_id === currentUserId) {
+            localState = parsed;
+            setJornada(parsed);
+            setElapsed(formatElapsedFromIso(parsed.data_inici));
+          } else {
+            localStorage.removeItem(STORAGE_KEY);
           }
-          const jState: JornadaActivaState = {
-            id: act.id,
-            data_inici: act.hora_inici || new Date().toISOString(),
-            lat_inici: lat,
-            lon_inici: lon,
-            vehicle_id: act.vehicle_id || null,
-          };
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(jState));
-          setJornada(jState);
-          return;
         }
       }
-      setJornada(null);
     } catch {
-      setJornada(null);
+      localStorage.removeItem(STORAGE_KEY);
     }
-  }, []);
+
+    // Sempre reconciliar amb el servidor quan estem online perquè el rellotge mai quedi obsolet
+    if (typeof navigator !== "undefined" && navigator.onLine) {
+      try {
+        const act = await apiFetch<any>("/operari/jornada/activa");
+        const serverState = parseServerJornada(act);
+        if (serverState) {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(serverState));
+          setJornada(serverState);
+          setElapsed(formatElapsedFromIso(serverState.data_inici));
+          setErrorMsg(null);
+          return;
+        }
+      } catch (err: unknown) {
+        const status = (err as { status?: number })?.status;
+        const msg = err instanceof Error ? err.message.toLowerCase() : "";
+        const noActiveOnServer =
+          status === 404 || msg.includes("404") || msg.includes("no hi ha jornada activa");
+        if (noActiveOnServer) {
+          const pendingOfflineStart = await localDB.sync_queue
+            .filter((q) => q.acció === "FITXAR_JORNADA" && q.payload?.tipus === "INICI")
+            .count()
+            .catch(() => 0);
+          if (pendingOfflineStart === 0) {
+            localStorage.removeItem(STORAGE_KEY);
+            setJornada(null);
+            setElapsed("00:00:00");
+            return;
+          }
+        }
+      }
+    }
+
+    if (!localState) {
+      setJornada(null);
+      setElapsed("00:00:00");
+    }
+  }, [parseServerJornada]);
 
   useEffect(() => {
-    loadJornadaState();
-    const handleStorageChange = () => loadJornadaState();
-    window.addEventListener("sevalor-jornada-updated", handleStorageChange);
-    return () => window.removeEventListener("sevalor-jornada-updated", handleStorageChange);
+    void loadJornadaState();
+    const handleRefresh = () => {
+      void loadJornadaState();
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void loadJornadaState();
+      }
+    };
+    window.addEventListener("sevalor-jornada-updated", handleRefresh);
+    window.addEventListener("online", handleRefresh);
+    window.addEventListener("focus", handleRefresh);
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      window.removeEventListener("sevalor-jornada-updated", handleRefresh);
+      window.removeEventListener("online", handleRefresh);
+      window.removeEventListener("focus", handleRefresh);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
   }, [loadJornadaState]);
 
   // Cronòmetre en viu
@@ -83,17 +170,12 @@ export default function ControlHorariBar({ fitxatgeOnly = false }: ControlHorari
       return;
     }
     const updateTimer = () => {
-      const startMs = new Date(jornada.data_inici).getTime();
-      const diffSec = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
-      const hrs = String(Math.floor(diffSec / 3600)).padStart(2, "0");
-      const mins = String(Math.floor((diffSec % 3600) / 60)).padStart(2, "0");
-      const secs = String(diffSec % 60).padStart(2, "0");
-      setElapsed(`${hrs}:${mins}:${secs}`);
+      setElapsed(formatElapsedFromIso(jornada.data_inici));
     };
     updateTimer();
-    const interval = setInterval(updateTimer, 1000);
-    return () => clearInterval(interval);
-  }, [jornada]);
+    const interval = window.setInterval(updateTimer, 1000);
+    return () => window.clearInterval(interval);
+  }, [jornada?.id, jornada?.data_inici]);
 
   const obtenirPosicioGPS = (): Promise<{ latitud: number; longitud: number }> => {
     return new Promise((resolve, reject) => {
@@ -129,12 +211,30 @@ export default function ControlHorariBar({ fitxatgeOnly = false }: ControlHorari
       }
       const nowIso = new Date().toISOString();
       let novaId = crypto.randomUUID();
+      let horaIniciEf = nowIso;
       if (navigator.onLine) {
-        const res = await apiFetch<{ id: string; hora_inici?: string }>("/operari/jornada/inici", {
-          method: "POST",
-          body: JSON.stringify({ latitud: lat, longitud: lon, lat, lon }),
-        });
-        novaId = res.id;
+        try {
+          const res = await apiFetch<{ id: string; hora_inici?: string }>("/operari/jornada/inici", {
+            method: "POST",
+            body: JSON.stringify({ latitud: lat, longitud: lon, lat, lon }),
+          });
+          novaId = res.id;
+          horaIniciEf = res.hora_inici || nowIso;
+        } catch (startErr: unknown) {
+          const msg = startErr instanceof Error ? startErr.message.toLowerCase() : "";
+          if (msg.includes("ja hi ha una jornada") || msg.includes("en curs")) {
+            const act = await apiFetch<any>("/operari/jornada/activa");
+            const synced = parseServerJornada(act);
+            if (synced) {
+              localStorage.setItem(STORAGE_KEY, JSON.stringify(synced));
+              setJornada(synced);
+              setElapsed(formatElapsedFromIso(synced.data_inici));
+              window.dispatchEvent(new Event("sevalor-jornada-updated"));
+              return;
+            }
+          }
+          throw startErr;
+        }
       } else {
         await localDB.sync_queue.add({
           id: crypto.randomUUID(),
@@ -147,12 +247,14 @@ export default function ControlHorariBar({ fitxatgeOnly = false }: ControlHorari
       }
       const jState: JornadaActivaState = {
         id: novaId,
-        data_inici: nowIso,
+        usuari_id: getCurrentUserIdLocal(),
+        data_inici: horaIniciEf,
         lat_inici: lat,
         lon_inici: lon,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(jState));
       setJornada(jState);
+      setElapsed(formatElapsedFromIso(jState.data_inici));
       window.dispatchEvent(new Event("sevalor-jornada-updated"));
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : "No s'ha pogut iniciar la jornada.");
@@ -167,7 +269,7 @@ export default function ControlHorariBar({ fitxatgeOnly = false }: ControlHorari
       return;
     }
     if (!jornada?.id) return;
-    // Mode només fitxatge (operari sota Cap de Colla): tancament directe amb GPS silenciós
+    // Mode només fitxatge (operari sota Cap de Colla / sense OT directa): tancament directe amb GPS silenciós
     setLoading(true);
     setErrorMsg(null);
     try {
@@ -182,10 +284,22 @@ export default function ControlHorariBar({ fitxatgeOnly = false }: ControlHorari
       }
       const nowIso = new Date().toISOString();
       if (navigator.onLine) {
-        await apiFetch(`/operari/jornada/${jornada.id}/fi`, {
-          method: "POST",
-          body: JSON.stringify({ latitud: lat, longitud: lon, lat, lon }),
-        });
+        try {
+          await apiFetch(`/operari/jornada/${jornada.id}/fi`, {
+            method: "POST",
+            body: JSON.stringify({ latitud: lat, longitud: lon, lat, lon }),
+          });
+        } catch (stopErr: unknown) {
+          const status = (stopErr as { status?: number })?.status;
+          const msg = stopErr instanceof Error ? stopErr.message.toLowerCase() : "";
+          const alreadyClosed =
+            status === 404 ||
+            msg.includes("ja està tancada") ||
+            msg.includes("no trobada");
+          if (!alreadyClosed) {
+            throw stopErr;
+          }
+        }
       } else {
         await localDB.sync_queue.add({
           id: crypto.randomUUID(),
@@ -198,6 +312,7 @@ export default function ControlHorariBar({ fitxatgeOnly = false }: ControlHorari
       }
       localStorage.removeItem(STORAGE_KEY);
       setJornada(null);
+      setElapsed("00:00:00");
       window.dispatchEvent(new Event("sevalor-jornada-updated"));
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : "No s'ha pogut finalitzar la jornada.");

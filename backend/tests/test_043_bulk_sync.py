@@ -19,12 +19,12 @@ async def setup_sync(admin_session, boss_token):
     admin_session.add(empresa)
     await admin_session.flush()
 
-    usuari = Usuari(id=uuid.UUID(user_id), empresa_id=empresa.id, nif=str(uuid.uuid4())[:9], email=f"user_{user_id}@test.com", nom="Operari", password_hash="pass", rol="OPERARI", estat="ACTIU")
+    usuari = Usuari(id=uuid.UUID(user_id), empresa_id=empresa.id, nif=str(uuid.uuid4())[:9], email=f"user_{user_id}@test.com", nom="Operari", password_hash="pass", rol="CAP_DE_COLLA", estat="ACTIU")
     admin_session.add(usuari)
     await admin_session.commit()
 
     from app.core.security import create_access_token
-    operari_token = create_access_token({"sub": str(user_id), "rol": "OPERARI", "empresa_id": str(empresa_id)})
+    operari_token = create_access_token({"sub": str(user_id), "rol": "CAP_DE_COLLA", "empresa_id": str(empresa_id)})
 
     return {
         "empresa_id": empresa_id,

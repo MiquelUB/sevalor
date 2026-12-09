@@ -241,6 +241,20 @@ async def resoldre_magatzem_furgoneta(
                     )
                 )
             ).scalars().first()
+        if mag is None and veh is not None:
+            mag = Magatzem(
+                empresa_id=empresa_id,
+                nom=f"Vehicle {veh.matricula} ({veh.marca} {veh.model})",
+                tipus="FURGONETA",
+                vehicle_id=veh.id,
+                actiu=True,
+            )
+            db.add(mag)
+            await db.flush()
+            veh.magatzem_id = mag.id
+            await db.flush()
+        elif mag is not None and veh is not None and veh.magatzem_id != mag.id:
+            veh.magatzem_id = mag.id
         return mag, veh
 
     return None, None

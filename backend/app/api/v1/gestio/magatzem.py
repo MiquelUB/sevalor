@@ -292,6 +292,8 @@ class MovimentEstocRequest(BaseModel):
 class EstocResponse(BaseModel):
     article_id: uuid.UUID
     referencia_article: Optional[str] = None
+    nom_article: Optional[str] = None
+    unitat_mesura: Optional[str] = None
     quantitat_fisica: float
     quantitat_virtual_reservada: float
     quantitat_disponible: float
@@ -487,6 +489,7 @@ async def alta_article(
                 quantitat_virtual_reservada=0.0,
             )
         )
+        nou_article.estoc_total_actual = estoc_inicial_val
         db.add(
             MovimentEstoc(
                 empresa_id=emp_uuid,
@@ -623,16 +626,21 @@ async def llistar_magatzems(
 
     hi_ha_nous = False
     for v in vehs:
-        if v.id not in mags_furg:
-            db.add(
-                Magatzem(
-                    empresa_id=emp_uuid,
-                    nom=f"Vehicle {v.matricula} ({v.marca} {v.model})",
-                    tipus="FURGONETA",
-                    vehicle_id=v.id,
-                    actiu=True,
-                )
+        mag_existent = mags_furg.get(v.id)
+        if mag_existent is None:
+            nou_mag = Magatzem(
+                empresa_id=emp_uuid,
+                nom=f"Vehicle {v.matricula} ({v.marca} {v.model})",
+                tipus="FURGONETA",
+                vehicle_id=v.id,
+                actiu=True,
             )
+            db.add(nou_mag)
+            await db.flush()
+            v.magatzem_id = nou_mag.id
+            hi_ha_nous = True
+        elif v.magatzem_id != mag_existent.id:
+            v.magatzem_id = mag_existent.id
             hi_ha_nous = True
 
     if hi_ha_nous:
@@ -696,6 +704,8 @@ async def llistar_estoc_magatzem(
             {
                 "article_id": estoc.article_id,
                 "referencia_article": article.referencia_inventari,
+                "nom_article": article.nom,
+                "unitat_mesura": article.unitat_mesura,
                 "quantitat_fisica": float(estoc.quantitat_fisica),
                 "quantitat_virtual_reservada": float(estoc.quantitat_virtual_reservada),
                 "quantitat_disponible": float(estoc.quantitat_fisica)
@@ -784,7 +794,6 @@ async def registrar_moviment_estoc(
             )
         estoc.quantitat_fisica = float(estoc.quantitat_fisica) - quantitat
         art_obj.darrer_moviment_sortida = date.today()
-        art_obj.estoc_total_actual = max(0.0, float(art_obj.estoc_total_actual or 0.0) - quantitat)
     elif payload.tipus == "RESERVA":
         disponible = float(estoc.quantitat_fisica) - float(estoc.quantitat_virtual_reservada)
         if quantitat > disponible:
@@ -793,6 +802,18 @@ async def registrar_moviment_estoc(
                 detail=f"Stock virtual insuficient per reservar: disponible {disponible}",
             )
         estoc.quantitat_virtual_reservada = float(estoc.quantitat_virtual_reservada) + quantitat
+
+    if payload.tipus in ("ENTRADA", "SORTIDA"):
+        await db.flush()
+        total_fisic = (
+            await db.execute(
+                select(func.coalesce(func.sum(EstocMagatzem.quantitat_fisica), 0.0)).where(
+                    EstocMagatzem.empresa_id == emp_uuid,
+                    EstocMagatzem.article_id == payload.article_id,
+                )
+            )
+        ).scalar_one()
+        art_obj.estoc_total_actual = float(total_fisic or 0.0)
 
     if payload.ubicacio_passadis is not None:
         estoc.ubicacio_passadis = payload.ubicacio_passadis
@@ -2662,6 +2683,8 @@ async def traspas_estoc(
 
     origen.quantitat_fisica = float(origen.quantitat_fisica) - payload.quantitat
     desti.quantitat_fisica = float(desti.quantitat_fisica) + payload.quantitat
+    estoc_origen_restant = float(origen.quantitat_fisica)
+    estoc_desti_actual = float(desti.quantitat_fisica)
 
     mov_sortida = MovimentEstoc(
         empresa_id=emp_uuid,
@@ -2669,7 +2692,7 @@ async def traspas_estoc(
         article_id=payload.article_id,
         tipus_moviment="SORTIDA",
         quantitat=payload.quantitat,
-        notes=f"Traspàs a {payload.desti_magatzem_id}",
+        notes=f"Traspàs a {mag_desti.nom}",
     )
     mov_entrada = MovimentEstoc(
         empresa_id=emp_uuid,
@@ -2677,14 +2700,30 @@ async def traspas_estoc(
         article_id=payload.article_id,
         tipus_moviment="ENTRADA",
         quantitat=payload.quantitat,
-        notes=f"Traspàs des de {payload.origen_magatzem_id}",
+        notes=f"Traspàs des de {mag_origen.nom}",
     )
     db.add(mov_sortida)
     db.add(mov_entrada)
+    await db.flush()
+    total_fisic = (
+        await db.execute(
+            select(func.coalesce(func.sum(EstocMagatzem.quantitat_fisica), 0.0)).where(
+                EstocMagatzem.empresa_id == emp_uuid,
+                EstocMagatzem.article_id == payload.article_id,
+            )
+        )
+    ).scalar_one()
+    art_obj.estoc_total_actual = float(total_fisic or 0.0)
 
+    await avaluar_i_sincronitzar_alertes_recompra(db, emp_uuid, [payload.article_id])
     await db.commit()
     await _sync_article_disc(db, emp_uuid, art_obj)
-    return {"estat": "OK", "missatge": "Traspàs completat amb èxit."}
+    return {
+        "estat": "OK",
+        "missatge": f"Traspàs completat de {mag_origen.nom} a {mag_desti.nom}.",
+        "estoc_origen_restant": estoc_origen_restant,
+        "estoc_desti_actual": estoc_desti_actual,
+    }
 
 
 @router.post("/entrades-pmp", status_code=status.HTTP_200_OK)

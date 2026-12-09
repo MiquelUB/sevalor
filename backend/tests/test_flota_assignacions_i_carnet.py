@@ -389,7 +389,7 @@ async def test_operari_pwa_rep_el_seu_vehicle_assignat(
         nom="Pol",
         cognoms="Roca",
         telefon="+34611222333",
-        rol="OPERARI",
+        rol="CAP_DE_COLLA",
         especialitat="SISTEMES_REG",
         carnet_conduir="B",
         carnet_caducitat=avui + timedelta(days=365),
@@ -435,7 +435,7 @@ async def test_operari_pwa_rep_el_seu_vehicle_assignat(
     payload_jwt = {
         "sub": str(op_id),
         "empresa_id": str(emp_uuid),
-        "rol": "OPERARI",
+        "rol": "CAP_DE_COLLA",
         "exp": int((datetime.now(timezone.utc) + timedelta(hours=2)).timestamp()),
     }
     operari_token = jwt.encode(payload_jwt, settings.SECRET_KEY, algorithm=settings.ALGORITHM)

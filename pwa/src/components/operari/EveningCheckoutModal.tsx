@@ -194,7 +194,13 @@ export default function EveningCheckoutModal({
     setLoading(true);
     setError(null);
     try {
-      const coords = await obtenirGPS();
+      let coords = { latitud: 0.0, longitud: 0.0 };
+      try {
+        const gps = await obtenirGPS();
+        coords = { latitud: gps.latitud, longitud: gps.longitud };
+      } catch {
+        // GPS silenciós: mai bloquejar el tancament del torn si falla o es denega el GPS
+      }
       const nowIso = new Date().toISOString();
 
       if (navigator.onLine) {
@@ -218,15 +224,27 @@ export default function EveningCheckoutModal({
           }).catch(() => {});
         }
 
-        await apiFetch(`/operari/jornada/${jornada.id}/fi`, {
-          method: "POST",
-          body: JSON.stringify({
-            latitud: coords.latitud,
-            longitud: coords.longitud,
-            lat: coords.latitud,
-            lon: coords.longitud,
-          }),
-        });
+        try {
+          await apiFetch(`/operari/jornada/${jornada.id}/fi`, {
+            method: "POST",
+            body: JSON.stringify({
+              latitud: coords.latitud,
+              longitud: coords.longitud,
+              lat: coords.latitud,
+              lon: coords.longitud,
+            }),
+          });
+        } catch (closeErr: unknown) {
+          const status = (closeErr as { status?: number })?.status;
+          const msg = closeErr instanceof Error ? closeErr.message.toLowerCase() : "";
+          const alreadyClosed =
+            status === 404 ||
+            msg.includes("ja està tancada") ||
+            msg.includes("no trobada");
+          if (!alreadyClosed) {
+            throw closeErr;
+          }
+        }
       } else {
         await localDB.sync_queue.add({
           id: crypto.randomUUID(),

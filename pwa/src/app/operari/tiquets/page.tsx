@@ -15,6 +15,7 @@ import {
 import { apiFetch } from "@/lib/api";
 import { localDB } from "@/lib/db";
 import CameraInput from "@/components/CameraInput";
+import { getActiveOrdreId, isOrdreActivaEstat } from "@/lib/active-ot";
 
 type CategoriaTiquet = "CARBURANT" | "FERRETERIA" | "PEATGES" | "DIETES" | "ALTRES";
 
@@ -50,7 +51,13 @@ export default function OperariTiquetsPage() {
   const [mostrarFormulari, setMostrarFormulari] = useState<boolean>(false);
 
   const [categoria, setCategoria] = useState<CategoriaTiquet>("FERRETERIA");
-  const [ordreTreballId, setOrdreTreballId] = useState<string>("");
+  const [ordreTreballId, setOrdreTreballId] = useState<string>(() => {
+    if (typeof window !== "undefined") {
+      const p = new URLSearchParams(window.location.search).get("ordre_id");
+      if (p) return p;
+    }
+    return getActiveOrdreId();
+  });
   const [fotoTiquet, setFotoTiquet] = useState<Blob | null>(null);
   const [fotoOdometre, setFotoOdometre] = useState<Blob | null>(null);
   const [guardant, setGuardant] = useState(false);
@@ -81,11 +88,19 @@ export default function OperariTiquetsPage() {
           remoteItems = [];
         }
         try {
-          const ordresData = (await apiFetch<OrdreSimple[]>("/operari/feines")) || [];
-          setOrdres(ordresData);
+          const ordresData = (await apiFetch<(OrdreSimple & { estat?: string })[]>("/operari/feines")) || [];
+          const actives = ordresData.filter((o) => isOrdreActivaEstat(o.estat));
+          setOrdres(actives);
+          if (ordreTreballId && !actives.some((o) => o.id === ordreTreballId)) {
+            setOrdreTreballId(actives[0]?.id || "");
+          }
         } catch {
           const locals = await localDB.ordres.toArray();
-          setOrdres(locals.map((o) => ({ id: o.id, codi: o.codi, titol: o.titol })));
+          setOrdres(
+            locals
+              .filter((o) => isOrdreActivaEstat(o.estat_local))
+              .map((o) => ({ id: o.id, codi: o.codi, titol: o.titol }))
+          );
         }
       } else {
         const locals = await localDB.ordres.toArray();

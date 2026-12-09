@@ -107,6 +107,13 @@
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;
   }
+
+  input,
+  textarea,
+  [contenteditable] {
+    user-select: text;
+    -webkit-user-select: text;
+  }
 }
 
 .material-symbols-outlined {

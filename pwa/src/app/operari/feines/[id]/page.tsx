@@ -36,6 +36,7 @@ import { apiFetch, extractTenantId, getApiBaseUrl, getAuthToken } from "@/lib/ap
 import { db } from "@/lib/offline/db";
 import { encryptWithPin, decryptWithPin } from "@/lib/crypto";
 import { netejarDadesRemanentsTascaConfirmada } from "@/lib/task-cleanup";
+import { isOrdreActivaEstat, setActiveOrdreId } from "@/lib/active-ot";
 
 type TipusFotoQA = "INICIAL" | "INTERMEDIA" | "FINAL";
 
@@ -513,10 +514,17 @@ export default function LlistaMaquinesPage() {
             observacions_tancament: data.observacions_tancament || null,
             data_signatura: data.data_signatura || null,
           };
+          if (!isOrdreActivaEstat(mapped.estat)) {
+            await netejarDadesRemanentsTascaConfirmada(mapped.id).catch(() => {});
+            setOrdre(null);
+            router.replace("/operari/feines?tancada=1");
+            return;
+          }
+          setActiveOrdreId(mapped.id);
           setOrdre(mapped);
-          if (mapped.nom_receptor) setNomReceptor(mapped.nom_receptor);
-          if (mapped.dni_receptor) setDniReceptor(mapped.dni_receptor);
-          if (mapped.observacions_tancament) setObservacionsTancament(mapped.observacions_tancament);
+          setNomReceptor(mapped.nom_receptor || "");
+          setDniReceptor(mapped.dni_receptor || "");
+          setObservacionsTancament(mapped.observacions_tancament || "");
           await carregarEstatFotos();
 
           // Guardar xifrat a IndexedDB si tenim el PIN
@@ -709,7 +717,7 @@ export default function LlistaMaquinesPage() {
         ordre?.hores_imputades_facturables != null && ordre.hores_imputades_facturables > 0
           ? ordre.hores_imputades_facturables
           : undefined;
-      const res = await apiFetch<any>(`/operari/feines/${id}/finalitzar`, {
+      await apiFetch<any>(`/operari/feines/${id}/finalitzar`, {
         method: "PUT",
         body: JSON.stringify({
           nom_receptor: nomReceptor.trim() || undefined,
@@ -718,28 +726,9 @@ export default function LlistaMaquinesPage() {
           hores: horesAImputar,
         }),
       });
-      setOrdre((prev) =>
-        prev
-          ? {
-              ...prev,
-              estat: res?.estat || "COMPLERT",
-              te_tram_obert: false,
-              nom_receptor: res?.nom_receptor ?? prev.nom_receptor,
-              dni_receptor: res?.dni_receptor ?? prev.dni_receptor,
-              observacions_tancament:
-                res?.observacions_tancament ?? prev.observacions_tancament,
-              signatura_client_path:
-                res?.signatura_client_path ?? prev.signatura_client_path,
-              data_signatura: res?.data_signatura ?? prev.data_signatura,
-            }
-          : null
-      );
-      const cleanup = await netejarDadesRemanentsTascaConfirmada(id).catch(() => null);
-      setSignaturaFeedback(
-        cleanup?.cleaned
-          ? "Ordre finalitzada, validada al servidor i dades locals remanents netejades!"
-          : "Ordre finalitzada i tancada correctament!"
-      );
+      await netejarDadesRemanentsTascaConfirmada(id).catch(() => null);
+      setOrdre(null);
+      router.replace("/operari/feines?tancada=1");
     } catch (e: unknown) {
       setSignaturaError(
         e instanceof Error ? e.message : "No s'ha pogut tancar l'ordre de treball."
@@ -750,6 +739,28 @@ export default function LlistaMaquinesPage() {
   };
 
   useEffect(() => {
+    // En canviar d'OT, netejar immediatament tot l'estat previ abans de carregar la nova OT
+    setOrdre(null);
+    setTempsTranscorregut("00:00:00");
+    setTempsSessioActual("00:00:00");
+    setHoresLiveEstimades(0);
+    setEstatFotos({
+      fotos_pujades: [],
+      protocol_complet: false,
+      falten: ["INICIAL", "INTERMEDIA", "FINAL"],
+    });
+    setNomReceptor("");
+    setDniReceptor("");
+    setObservacionsTancament("");
+    setGpsFeedback(null);
+    setGpsError(null);
+    setTrajecteFeedback(null);
+    setTrajecteError(null);
+    setSignaturaFeedback(null);
+    setSignaturaError(null);
+    setMostrarReSignar(false);
+    setActiveOrdreId(id);
+
     loadFeina();
     apiFetch<any>("/auth/me")
       .then((me) => {

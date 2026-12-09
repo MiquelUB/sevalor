@@ -205,7 +205,7 @@ async def test_materials_and_alias_route(admin_session):
         empresa_id=emp_id,
         nif=nif + "O",
         nom="Operari Materials",
-        rol="OPERARI",
+        rol="CAP_DE_COLLA",
         pin_hash="dummy_hash",
     )
     admin_session.add(usuari)
@@ -266,7 +266,7 @@ async def test_materials_and_alias_route(admin_session):
     admin_session.add(linia)
     await admin_session.flush()
 
-    token = _crear_token_operari(str(operari_id), str(emp_id), rol="OPERARI")
+    token = _crear_token_operari(str(operari_id), str(emp_id), rol="CAP_DE_COLLA")
     headers = {
         "Authorization": f"Bearer {token}",
         "X-Empresa-ID": str(emp_id),
@@ -313,7 +313,7 @@ async def test_vehicles_stock_and_alias_route(admin_session):
         empresa_id=emp_id,
         nif=nif + "O",
         nom="Operari Furgoneta",
-        rol="OPERARI",
+        rol="CAP_DE_COLLA",
         pin_hash="dummy_hash",
     )
     admin_session.add(usuari)
@@ -362,7 +362,7 @@ async def test_vehicles_stock_and_alias_route(admin_session):
     admin_session.add(estoc)
     await admin_session.flush()
 
-    token = _crear_token_operari(str(operari_id), str(emp_id), rol="OPERARI")
+    token = _crear_token_operari(str(operari_id), str(emp_id), rol="CAP_DE_COLLA")
     headers = {
         "Authorization": f"Bearer {token}",
         "X-Empresa-ID": str(emp_id),
@@ -409,7 +409,7 @@ async def test_planols_and_alias_route(admin_session):
         empresa_id=emp_id,
         nif=nif + "O",
         nom="Operari Dibuix",
-        rol="OPERARI",
+        rol="CAP_DE_COLLA",
         pin_hash="dummy_hash",
     )
     admin_session.add(usuari)
@@ -449,7 +449,7 @@ async def test_planols_and_alias_route(admin_session):
     admin_session.add(capa)
     await admin_session.flush()
 
-    token = _crear_token_operari(str(operari_id), str(emp_id), rol="OPERARI")
+    token = _crear_token_operari(str(operari_id), str(emp_id), rol="CAP_DE_COLLA")
     headers = {
         "Authorization": f"Bearer {token}",
         "X-Empresa-ID": str(emp_id),
@@ -650,7 +650,7 @@ async def test_estat_tancament_jornada_copilot_material_tiquets_i_vehicle_no_inv
         empresa_id=emp_id,
         nif="Y" + str(uuid.uuid4())[:7].upper(),
         nom="Laia Copilot",
-        rol="OPERARI",
+        rol="CAP_DE_COLLA",
         pin_hash="pin_hash_9999",
         vehicle_assignat_id=None,
     )
@@ -667,7 +667,7 @@ async def test_estat_tancament_jornada_copilot_material_tiquets_i_vehicle_no_inv
     admin_session.add(jornada)
     await admin_session.flush()
 
-    token = _crear_token_operari(str(operari_id), str(emp_id), rol="OPERARI")
+    token = _crear_token_operari(str(operari_id), str(emp_id), rol="CAP_DE_COLLA")
     headers = {
         "Authorization": f"Bearer {token}",
         "X-Empresa-ID": str(emp_id),

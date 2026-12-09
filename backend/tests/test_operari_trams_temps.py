@@ -184,7 +184,7 @@ async def test_trams_temps_aillament_rls_multi_tenant(admin_session: AsyncSessio
 
     admin_session.add_all([
         Usuari(id=op_a, empresa_id=emp_a, nom="Op A", nif=f"NA{op_a.hex[:5].upper()}", rol="OPERARI", pin_hash="x"),
-        Usuari(id=op_b, empresa_id=emp_b, nom="Op B", nif=f"NB{op_b.hex[:5].upper()}", rol="OPERARI", pin_hash="x"),
+        Usuari(id=op_b, empresa_id=emp_b, nom="Op B", nif=f"NB{op_b.hex[:5].upper()}", rol="CAP_DE_COLLA", pin_hash="x"),
         Client(id=cli_a, empresa_id=emp_a, codi="CA1", rao_social="Cli A", nif="B99001122"),
     ])
     await admin_session.flush()
@@ -204,7 +204,7 @@ async def test_trams_temps_aillament_rls_multi_tenant(admin_session: AsyncSessio
     await admin_session.commit()
 
     tok_a = _crear_token(op_a, emp_a, "OPERARI")
-    tok_b = _crear_token(op_b, emp_b, "OPERARI")
+    tok_b = _crear_token(op_b, emp_b, "CAP_DE_COLLA")
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test/api/v1") as client:
