@@ -181,8 +181,9 @@ export default function OperariLoginPage() {
             })
           );
         }
-        // Netejar estat de torn i OT activa d'una sessió anterior perquè el nou usuari carregui dades pròpies
+        // Netejar estat de torn, CAE i OT activa d'una sessió anterior perquè el nou usuari carregui dades pròpies
         localStorage.removeItem("sevalor_jornada_activa");
+        localStorage.removeItem("sevalor_cae_cache");
         localStorage.removeItem("sevalor_active_ordre_id");
         sessionStorage.removeItem("sevalor_active_ordre_id");
         if (response.dispositiu_referencia) {

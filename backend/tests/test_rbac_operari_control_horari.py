@@ -459,6 +459,18 @@ async def test_operari_sense_tasca_directa_nomes_fitxatge(setup_rbac_ch, admin_s
         assert r_fi.status_code == 200, r_fi.text
         assert r_fi.json()["estat"] == "COMPLERT"
 
+        # Té accés al seu Carnet CAE i codi QR públic d'identificació
+        r_id = await ac.get("/api/v1/operari/identificacio", headers=headers)
+        assert r_id.status_code == 200, r_id.text
+        id_body = r_id.json()
+        assert id_body["pwa_mode"] == "FITXATGE_ONLY"
+        assert id_body["operari_id"] == str(op_sense_ot.id)
+        assert f"/api/v1/public/identificacio/{op_sense_ot.id}" in id_body["public_url"]
+
+        r_pub_qr = await ac.get(f"/api/v1/public/identificacio/{op_sense_ot.id}?format=json")
+        assert r_pub_qr.status_code == 200, r_pub_qr.text
+        assert r_pub_qr.json()["operari_id"] == str(op_sense_ot.id)
+
         # NO té accés als mòduls operatius (feines, materials, vehicles, picking)
         for path in (
             "/api/v1/operari/feines",

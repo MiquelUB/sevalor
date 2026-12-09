@@ -42,12 +42,16 @@ export default function OperariLayout({
 }) {
   const pathname = usePathname();
   const router = useRouter();
+  const normalizedPathname = (pathname || "").replace(/\/+$/, "") || "/";
   const isLoginPage =
     !pathname ||
-    pathname === "/operari/login" ||
-    pathname.startsWith("/operari/login") ||
-    pathname === "/login" ||
-    pathname.startsWith("/login");
+    normalizedPathname === "/operari/login" ||
+    normalizedPathname.startsWith("/operari/login/") ||
+    normalizedPathname === "/login" ||
+    normalizedPathname.startsWith("/login/");
+  const isIdentificacioPage =
+    normalizedPathname === "/operari/identificacio" ||
+    normalizedPathname.startsWith("/operari/identificacio/");
 
   // Gestió de Dark / Light Mode (Mandat de la Constitució i el disseny de la PWA)
   const [isDark, setIsDark] = useState<boolean>(false);
@@ -569,7 +573,7 @@ export default function OperariLayout({
             </div>
           ) : !isLoginPage &&
             pwaMode === "FITXATGE_ONLY" &&
-            pathname !== "/operari/identificacio" ? (
+            !isIdentificacioPage ? (
             <div className="flex-1 flex flex-col items-center justify-center p-6 text-center gap-4">
               <div className="p-5 rounded-2xl bg-surface-container-lowest dark:bg-slate-900 border border-outline-variant/25 dark:border-slate-800 shadow-sm max-w-sm w-full space-y-3">
                 <div className="w-11 h-11 rounded-2xl bg-primary/10 text-primary mx-auto flex items-center justify-center">
@@ -579,15 +583,15 @@ export default function OperariLayout({
                   Mode Fitxatge de Jornada
                 </h2>
                 <p className="text-xs text-on-surface-variant dark:text-slate-400 leading-relaxed">
-                  Amb el rol d&apos;operari (dins d&apos;una quadrilla o sense tasca assignada directament) tens accés exclusiu a registrar l&apos;hora d&apos;inici i final de la teva jornada laboral amb la barra superior.
+                  Amb el rol d&apos;operari (dins d&apos;una quadrilla o sense tasca assignada directament) tens accés exclusiu a registrar l&apos;hora d&apos;inici i final de la teva jornada laboral amb la barra superior i a mostrar el teu Carnet CAE (QR).
                 </p>
                 <div className="pt-1 flex flex-wrap justify-center gap-2">
                   <Link
                     href="/operari/identificacio"
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-surface-container-high dark:bg-slate-800 text-on-surface dark:text-slate-200 text-xs font-semibold"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-primary text-on-primary text-xs font-semibold shadow-sm hover:opacity-90 transition-opacity"
                   >
                     <QrCode className="w-3.5 h-3.5" />
-                    <span>Carnet CAE</span>
+                    <span>Carnet CAE (QR)</span>
                   </Link>
                   <Link
                     href="/operari/login"
@@ -595,6 +599,7 @@ export default function OperariLayout({
                       try {
                         sessionStorage.removeItem("sevalor_session_pin");
                         localStorage.removeItem("sevalor_jornada_activa");
+                        localStorage.removeItem("sevalor_cae_cache");
                         setAuthToken("");
                         document.cookie = "sevalor_access_token=; path=/; max-age=0; SameSite=Lax";
                       } catch {
@@ -614,6 +619,39 @@ export default function OperariLayout({
           )}
         </div>
 
+        {/* Barra de navegació inferior mòbil — mode FITXATGE_ONLY (Fitxatge + Carnet CAE QR) */}
+        {!isLoginPage && pwaMode === "FITXATGE_ONLY" && (
+          <nav
+            aria-label="Navegació de fitxatge i identificació"
+            className="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-md h-16 bg-surface-container-lowest/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-outline-variant/25 dark:border-slate-800 px-4 pb-safe grid grid-cols-2 gap-2 items-center z-40 shadow-[0_-4px_20px_rgba(2,36,72,0.06)]"
+          >
+            <Link
+              href="/operari/feines"
+              data-testid="footer-nav-fitxatge"
+              className={`flex items-center justify-center gap-2 h-11 rounded-xl text-xs font-bold transition-all ${
+                !isIdentificacioPage
+                  ? "bg-primary/10 text-primary dark:text-sky-300"
+                  : "text-on-surface-variant dark:text-slate-400 hover:text-primary"
+              }`}
+            >
+              <Clock className="w-4 h-4 shrink-0" />
+              <span>Fitxatge</span>
+            </Link>
+            <Link
+              href="/operari/identificacio"
+              data-testid="footer-nav-identificacio"
+              className={`flex items-center justify-center gap-2 h-11 rounded-xl text-xs font-bold transition-all ${
+                isIdentificacioPage
+                  ? "bg-primary/10 text-primary dark:text-sky-300"
+                  : "text-on-surface-variant dark:text-slate-400 hover:text-primary"
+              }`}
+            >
+              <QrCode className="w-4 h-4 shrink-0" />
+              <span>Carnet QR</span>
+            </Link>
+          </nav>
+        )}
+
         {/* Barra de navegació inferior mòbil — només en mode FULL (Cap de Colla / Operari sol / OT activa) */}
         {!isLoginPage && pwaMode === "FULL" && (
           <nav
@@ -622,8 +660,8 @@ export default function OperariLayout({
           >
             {navItems.map((item) => {
               const isActive =
-                pathname === item.matchHref ||
-                (item.matchHref !== "/operari/feines" && pathname?.startsWith(item.matchHref));
+                normalizedPathname === item.matchHref ||
+                (item.matchHref !== "/operari/feines" && normalizedPathname.startsWith(item.matchHref));
 
               return (
                 <Link
