@@ -180,16 +180,239 @@ def _es_model_visio(model_id: str) -> bool:
     return any(h in low for h in _VISION_MODEL_HINTS)
 
 
+_EINA_KEYWORDS = (
+    "eina",
+    "eines",
+    "pinça",
+    "pinca",
+    "clau",
+    "tornavís",
+    "tornavis",
+    "càmera",
+    "camera",
+    "mesurador",
+    "pelacables",
+    "arnès",
+    "arnes",
+    "trepant",
+    "radial",
+    "bomba",
+    "manòmet",
+    "manomet",
+    "manoreductor",
+    "detector",
+    "bàscula",
+    "bascula",
+    "tallatub",
+    "doblegadora",
+    "soldadura",
+    "oxigas",
+    "amperimètric",
+    "amperimetric",
+    "termogràfic",
+    "termografic",
+    "multímetre",
+    "multimetre",
+    "nivell",
+    "serra",
+    "premsa",
+    "alicates",
+    "martell",
+    "xerrac",
+    "llima",
+    "calibre",
+    "flexòmetre",
+    "esmeriladora",
+    "pistola",
+    "bufador",
+    "recuperador",
+    "analitzador",
+    "comprovador",
+    "escàner",
+    "làser",
+    "laser",
+)
+
+
+def _classificar_tipus_article(
+    nom: str,
+    ref: str = "",
+    raw_tipus: Optional[str] = None,
+) -> str:
+    """Classifica deterministament si una línia d'albarà és `EINA` o `MATERIAL`."""
+    t_up = str(raw_tipus or "").strip().upper()
+    if t_up in ("E", "EINA", "EINES", "TOOL", "HERRAMIENTA"):
+        return "EINA"
+    haystack = f"{nom} {ref}".lower()
+    if any(k in haystack for k in _EINA_KEYWORDS):
+        return "EINA"
+    return "MATERIAL"
+
+
+def _parse_float_segur(val: Any, default: float = 0.0) -> float:
+    """Converteix nombres amb coma o punt europeu ('1.410,50 €', '5%') a float segur."""
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip()
+    if not s or s.lower() in ("null", "none", "n/a", "-"):
+        return default
+    s = re.sub(r"[^\d,.\-]", "", s)
+    if not s:
+        return default
+    if "," in s and "." in s:
+        # Format europeu 1.410,50 -> 1410.50
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "," in s:
+        s = s.replace(",", ".")
+    try:
+        return float(s)
+    except ValueError:
+        return default
+
+
+def _netejar_valor_str(val: Any) -> Optional[str]:
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s or s.lower() in ("null", "none", "n/a", "nil"):
+        return None
+    return s
+
+
+def _reparar_json_truncat(raw_text: str) -> Optional[Dict[str, Any]]:
+    """Parseja un JSON d'OCR i, si ha quedat truncat al final d'un array, rescata les línies completes."""
+    start = raw_text.find("{")
+    if start < 0:
+        return None
+    candidate = raw_text[start:].strip()
+    # 1. Intent directe sobre el bloc balancejat {...}
+    end = candidate.rfind("}")
+    if end > 0:
+        try:
+            parsed = json.loads(candidate[: end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+
+    # 2. Rescat estricte si la resposta s'ha truncat dins `"linies":[...`
+    linies_pos = candidate.find('"linies"')
+    if linies_pos > 0:
+        arr_start = candidate.find("[", linies_pos)
+        if arr_start > 0:
+            # Cercar l'últim element complet dins `"linies"` (tancat per `]` o `}`)
+            in_str = False
+            esc = False
+            depth = 0
+            last_item_end = -1
+            for idx in range(arr_start + 1, len(candidate)):
+                ch = candidate[idx]
+                if in_str:
+                    if esc:
+                        esc = False
+                    elif ch == "\\":
+                        esc = True
+                    elif ch == '"':
+                        in_str = False
+                    continue
+                if ch == '"':
+                    in_str = True
+                elif ch in ("[", "{"):
+                    depth += 1
+                elif ch in ("]", "}"):
+                    if depth == 1:
+                        last_item_end = idx
+                        depth = 0
+                    elif depth > 1:
+                        depth -= 1
+                    else:
+                        break
+            if last_item_end > arr_start:
+                repaired = candidate[: last_item_end + 1] + "]}"
+                try:
+                    parsed = json.loads(repaired)
+                    if isinstance(parsed, dict):
+                        return parsed
+                except json.JSONDecodeError:
+                    pass
+    return None
+
+
+def _detectar_clip_contingut_pagina(page: Any) -> Optional[Any]:
+    """Detecta la caixa útil amb tinta d'una pàgina escanejada per retallar marges blancs sobrants."""
+    try:
+        import pymupdf
+
+        rect = page.rect
+        if rect.width <= 0 or rect.height <= 0:
+            return None
+        probe_scale = min(1.0, 240.0 / max(float(rect.width), float(rect.height), 1.0))
+        pix = page.get_pixmap(
+            matrix=pymupdf.Matrix(probe_scale, probe_scale),
+            colorspace=pymupdf.csGRAY,
+            alpha=False,
+        )
+        w, h = pix.width, pix.height
+        if w < 20 or h < 20:
+            return None
+        samples = pix.samples
+        # Un píxel amb luminància < 230 indica tinta/contingut (no paper blanc ni ombra suau)
+        min_x, min_y = w, h
+        max_x, max_y = -1, -1
+        for y in range(h):
+            row_start = y * w
+            row = samples[row_start : row_start + w]
+            # Saltar files completament blanques ràpidament
+            if min(row) >= 230:
+                continue
+            if y < min_y:
+                min_y = y
+            if y > max_y:
+                max_y = y
+            for x, px in enumerate(row):
+                if px < 230:
+                    if x < min_x:
+                        min_x = x
+                    if x > max_x:
+                        max_x = x
+        if max_x <= min_x or max_y <= min_y:
+            return None
+        pad_x = max(4, int(w * 0.03))
+        pad_y = max(4, int(h * 0.03))
+        x0 = max(0, min_x - pad_x)
+        y0 = max(0, min_y - pad_y)
+        x1 = min(w, max_x + pad_x)
+        y1 = min(h, max_y + pad_y)
+        area_ratio = ((x1 - x0) * (y1 - y0)) / float(w * h)
+        # Només retallar si realment eliminem >= 12% de marge blanc
+        if area_ratio >= 0.88:
+            return None
+        inv = 1.0 / probe_scale
+        return pymupdf.Rect(
+            rect.x0 + x0 * inv,
+            rect.y0 + y0 * inv,
+            rect.x0 + x1 * inv,
+            rect.y0 + y1 * inv,
+        ) & rect
+    except Exception:
+        return None
+
+
 def _preparar_imatge_ocr_b64(
     file_bytes: bytes,
     *,
-    max_side: int = 1280,
-    jpg_quality: int = 75,
+    max_side: int = 1008,
+    jpg_quality: int = 76,
 ) -> Optional[str]:
     """Converteix una pàgina PDF o foto (JPEG/PNG/WEBP) a JPEG compacte <= max_side px en base64.
 
-    Evita enviar fotos de mòbil sense redimensionar (3000-4000 px) que generen >10.000 tokens
-    de visió i col·lapsen LM Studio local fins al timeout.
+    Retalla marges blancs sobrants i ajusta la mida a múltiples òptims de 28 px (1008 px per defecte)
+    per minimitzar tokens de visió a Qwen2.5-VL sense perdre llegibilitat de xifres ni referències.
     """
     if not file_bytes:
         return None
@@ -214,14 +437,15 @@ def _preparar_imatge_ocr_b64(
             try:
                 if len(doc) > 0:
                     page = doc[0]
-                    rect = page.rect
-                    longest = max(float(rect.width), float(rect.height), 1.0)
+                    clip = _detectar_clip_contingut_pagina(page)
+                    target_rect = clip if clip is not None and not clip.is_empty else page.rect
+                    longest = max(float(target_rect.width), float(target_rect.height), 1.0)
                     if filetype == "pdf":
-                        scale = min(1.55, max_side / longest)
+                        scale = min(1.5, max_side / longest)
                     else:
                         scale = min(1.0, max_side / longest)
                     mat = pymupdf.Matrix(scale, scale)
-                    pix = page.get_pixmap(matrix=mat, alpha=False)
+                    pix = page.get_pixmap(matrix=mat, clip=target_rect, alpha=False)
                     jpg_bytes = pix.tobytes("jpeg", jpg_quality=jpg_quality)
                     return base64.b64encode(jpg_bytes).decode("utf-8")
             finally:
@@ -364,7 +588,7 @@ async def _cridar_ia_vision(
         "_sevalor_priority": "LOW",
     }
     payload = apply_qwen3_no_think_payload(model_name, base_payload)
-    rpc_timeout = 150.0 if imatge_b64 else 110.0
+    rpc_timeout = 240.0 if imatge_b64 else 120.0
 
     def _parse_llm_json(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         content_net, hit_len, reasoning_only = extract_choice_content_and_meta(data)
@@ -382,12 +606,7 @@ async def _cridar_ia_vision(
                     reasoning_only,
                 )
             return None
-        json_match = re.search(r"\{[\s\S]*\}", content_net)
-        if json_match:
-            parsed = json.loads(json_match.group(0))
-            if isinstance(parsed, dict):
-                return parsed
-        return None
+        return _reparar_json_truncat(content_net)
 
     try:
         data = await vault_tunnel_broker.call_llm_chat(target_key, payload, timeout=rpc_timeout)
@@ -1545,88 +1764,111 @@ async def processar_albara_ocr(
     falta_camp_clau = not resultat["proveidor_nif"] or not resultat["linies"]
     if falta_camp_clau and node_ia_url:
         prompt = (
-            "Ets un extractor OCR industrial d'albarans i factures de proveïdors de Sevalor Suite.\n"
-            "Analitza el document i extreu les dades en format JSON pur diferenciant clarament el PROVEÏDOR EMISSOR del CLIENT/DESTINATARI.\n"
-            "REGLA ESTRICTA: Si un camp (com proveidor_iban o preu) NO apareix al document, posa null o 0.0. MAI inventis un IBAN ni dades fictícies.\n"
-            "{\n"
-            '  "proveidor_nom": "Nom oficial de l\'empresa proveïdora emissora",\n'
-            '  "proveidor_nif": "NIF o CIF del proveïdor emissor (ex: B12345678)",\n'
-            '  "proveidor_adreca": "Adreça fiscal completa del proveïdor o null",\n'
-            '  "proveidor_telefon": "Telèfon de contacte del proveïdor o null",\n'
-            '  "proveidor_email": "Correu electrònic del proveïdor o null",\n'
-            '  "proveidor_iban": "Compte bancari IBAN real si apareix al document, sinó null",\n'
-            '  "receptor_nom": "Nom del client/empresa destinatària de l\'albarà o factura",\n'
-            '  "receptor_nif": "NIF o CIF del client/empresa destinatària o null",\n'
-            '  "receptor_adreca": "Adreça del client/empresa destinatària o null",\n'
-            '  "tipus_document": "FACTURA o ALBARA",\n'
-            '  "numero_albarans_vinculats": ["ALB-2026-001"],\n'
-            '  "numero_albara": "Número o codi del document (ex: FAC-2026-042 o ALB-2026-042)",\n'
-            '  "data_albara": "YYYY-MM-DD",\n'
-            '  "linies": [\n'
-            "    {\n"
-            '      "referencia": "Codi o referència de l\'article segons el proveïdor",\n'
-            '      "nom": "Descripció clara del material o eina",\n'
-            '      "quantitat": 10.0,\n'
-            '      "preu": 15.50,\n'
-            '      "descompte_percent": 5.0,\n'
-            '      "tipus": "MATERIAL"\n'
-            "    }\n"
-            "  ]\n"
-            "}\n"
-            "EXTRACCIÓ RIGUROSA: Extreu TOTS els articles de la taula (preu 0.0 si l'albarà no és valorat), tipus ha de ser 'EINA' o 'MATERIAL'. Retorna EXCLUSIVAMENT el JSON pur començant per '{', sense explicacions ni markdown."
+            "Extractor OCR d'albarans/factures. Retorna NOMÉS JSON minificat en 1 sola línia, sense ``` ni text extra.\n"
+            'Esquema: {"p_nom":"proveïdor emissor","p_nif":"NIF/CIF","p_adr":"adreça postal o null","p_tel":"tel o null","p_email":"email o null","p_iban":"IBAN o null",'
+            '"r_nom":"client receptor","r_nif":"NIF client o null","r_adr":"adreça client o null",'
+            '"tipus":"ALBARA|FACTURA","num":"núm document","data":"YYYY-MM-DD","vinc":[],'
+            '"linies":[["ref","nom article",qtat,preu_unit,dte_pct,"M|E"]]}\n'
+            "Regles: M=material consumible; E=eina/equip/instrument (detector, bàscula, tallatubs, doblegadora, soldadura, pinça, càmera, manoreductor, trepant, multímetre). "
+            "Extreu TOTES les línies de la taula (preu 0 si no valorat). Si falta IBAN/email posa null, mai inventis dades. En ALBARA posa vinc:[]. Nombres amb punt decimal."
         )
         b64 = None
         # Només enviar imatge (Vision) si el PDF/fitxer NO té text seleccionable (escanejat o foto).
         # Si ja tenim text PDF net (>=80 caràcters), l'extracció text-only és ~10x més ràpida (evita >4000 tokens de visió).
         te_text_seleccionable = len((text or "").strip()) >= 80
         if not te_text_seleccionable and len(file_bytes) > 0:
-            b64 = _preparar_imatge_ocr_b64(file_bytes, max_side=1280, jpg_quality=75)
+            b64 = _preparar_imatge_ocr_b64(file_bytes, max_side=1008, jpg_quality=76)
 
         ai_res = await _cridar_ia_vision(
-            prompt, text, b64, max_tokens=2000, node_ia_url=node_ia_url, vault_token=vault_token
+            prompt, text, b64, max_tokens=1600, node_ia_url=node_ia_url, vault_token=vault_token
         )
         if ai_res:
-            for k in (
-                "proveidor_nif",
-                "proveidor_nom",
-                "proveidor_adreca",
-                "proveidor_telefon",
-                "proveidor_email",
-                "proveidor_iban",
-                "receptor_nom",
-                "receptor_nif",
-                "receptor_adreca",
-                "numero_albara",
-                "data_albara",
-            ):
-                if ai_res.get(k) and not resultat.get(k):
-                    val = str(ai_res[k]).strip()
-                    if k == "proveidor_iban":
-                        val = re.sub(r"[\s-]+", "", val.upper())
-                    resultat[k] = val
-            if ai_res.get("tipus_document") in ("ALBARA", "FACTURA"):
-                resultat["tipus_document"] = ai_res["tipus_document"]
-            if ai_res.get("numero_albarans_vinculats") and not resultat["numero_albarans_vinculats"]:
-                raw_vinc = ai_res["numero_albarans_vinculats"]
-                if isinstance(raw_vinc, list):
-                    resultat["numero_albarans_vinculats"] = [str(x).strip() for x in raw_vinc if str(x).strip()]
-            if ai_res.get("linies") and not resultat["linies"]:
+            # Suportar tant l'esquema compacte (`p_nom`, `r_nom`, `num`, ...) com l'esquema complet legacy
+            key_aliases = (
+                ("proveidor_nif", ("proveidor_nif", "p_nif")),
+                ("proveidor_nom", ("proveidor_nom", "p_nom")),
+                ("proveidor_adreca", ("proveidor_adreca", "p_adr")),
+                ("proveidor_telefon", ("proveidor_telefon", "p_tel")),
+                ("proveidor_email", ("proveidor_email", "p_email")),
+                ("proveidor_iban", ("proveidor_iban", "p_iban")),
+                ("receptor_nom", ("receptor_nom", "r_nom")),
+                ("receptor_nif", ("receptor_nif", "r_nif")),
+                ("receptor_adreca", ("receptor_adreca", "r_adr")),
+                ("numero_albara", ("numero_albara", "num")),
+                ("data_albara", ("data_albara", "data")),
+            )
+            for dest_k, aliases in key_aliases:
+                if resultat.get(dest_k):
+                    continue
+                raw_v = next((ai_res.get(a) for a in aliases if _netejar_valor_str(ai_res.get(a))), None)
+                val = _netejar_valor_str(raw_v)
+                if not val:
+                    continue
+                if dest_k == "proveidor_iban":
+                    val = re.sub(r"[\s-]+", "", val.upper())
+                elif dest_k == "data_albara":
+                    val = _normalitzar_data_iso_general(val) or val
+                resultat[dest_k] = val
+
+            tipus_ai = _netejar_valor_str(ai_res.get("tipus_document") or ai_res.get("tipus"))
+            if tipus_ai and tipus_ai.upper() in ("ALBARA", "FACTURA"):
+                resultat["tipus_document"] = tipus_ai.upper()
+
+            raw_vinc = ai_res.get("numero_albarans_vinculats")
+            if raw_vinc is None:
+                raw_vinc = ai_res.get("vinc")
+            if resultat["tipus_document"] == "ALBARA":
+                resultat["numero_albarans_vinculats"] = []
+            elif isinstance(raw_vinc, list) and not resultat["numero_albarans_vinculats"]:
+                doc_num_up = str(resultat.get("numero_albara") or "").strip().upper()
+                resultat["numero_albarans_vinculats"] = [
+                    str(x).strip()
+                    for x in raw_vinc
+                    if _netejar_valor_str(x) and str(x).strip().upper() != doc_num_up
+                ]
+
+            raw_linies = ai_res.get("linies")
+            if isinstance(raw_linies, list) and not resultat["linies"]:
                 linies_netes: List[Dict[str, Any]] = []
-                for ln in ai_res["linies"]:
-                    if not isinstance(ln, dict):
-                        continue
-                    tipus_raw = str(ln.get("tipus") or "MATERIAL").strip().upper()
-                    tipus_norm = "EINA" if tipus_raw == "EINA" else "MATERIAL"
-                    linies_netes.append(
-                        {
-                            "referencia": str(ln.get("referencia") or "").strip(),
-                            "nom": str(ln.get("nom") or "").strip(),
-                            "quantitat": float(ln.get("quantitat") or 1.0),
-                            "preu": float(ln.get("preu") or 0.0),
-                            "descompte_percent": float(ln.get("descompte_percent") or 0.0),
-                            "tipus": tipus_norm,
-                        }
-                    )
+                for ln in raw_linies:
+                    if isinstance(ln, list) and len(ln) >= 2:
+                        ref_s = _netejar_valor_str(ln[0]) or f"ART-{len(linies_netes) + 1:03d}"
+                        nom_s = _netejar_valor_str(ln[1]) or ref_s
+                        qtat_f = _parse_float_segur(ln[2] if len(ln) > 2 else 1.0, 1.0)
+                        preu_f = _parse_float_segur(ln[3] if len(ln) > 3 else 0.0, 0.0)
+                        dte_f = _parse_float_segur(ln[4] if len(ln) > 4 else 0.0, 0.0)
+                        tipus_raw = ln[5] if len(ln) > 5 else None
+                        tipus_norm = _classificar_tipus_article(nom_s, ref_s, str(tipus_raw or ""))
+                        linies_netes.append(
+                            {
+                                "referencia": ref_s,
+                                "nom": nom_s,
+                                "quantitat": qtat_f if qtat_f > 0 else 1.0,
+                                "preu": preu_f,
+                                "descompte_percent": dte_f if 0.0 <= dte_f <= 100.0 else 0.0,
+                                "tipus": tipus_norm,
+                            }
+                        )
+                    elif isinstance(ln, dict):
+                        ref_s = _netejar_valor_str(ln.get("referencia") or ln.get("ref")) or f"ART-{len(linies_netes) + 1:03d}"
+                        nom_s = _netejar_valor_str(ln.get("nom") or ln.get("descripcio")) or ref_s
+                        qtat_f = _parse_float_segur(ln.get("quantitat") if ln.get("quantitat") is not None else ln.get("qtat"), 1.0)
+                        preu_f = _parse_float_segur(ln.get("preu"), 0.0)
+                        dte_f = _parse_float_segur(
+                            ln.get("descompte_percent") if ln.get("descompte_percent") is not None else ln.get("dte"),
+                            0.0,
+                        )
+                        tipus_norm = _classificar_tipus_article(nom_s, ref_s, str(ln.get("tipus") or ""))
+                        linies_netes.append(
+                            {
+                                "referencia": ref_s,
+                                "nom": nom_s,
+                                "quantitat": qtat_f if qtat_f > 0 else 1.0,
+                                "preu": preu_f,
+                                "descompte_percent": dte_f if 0.0 <= dte_f <= 100.0 else 0.0,
+                                "tipus": tipus_norm,
+                            }
+                        )
                 resultat["linies"] = linies_netes
 
     # 3. Conciliació obligatòria del destinatari contra les dades de l'empresa propietària

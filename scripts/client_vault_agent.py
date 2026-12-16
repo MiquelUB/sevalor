@@ -772,7 +772,7 @@ class SovereignWssAgent:
 
         effective_timeout = max(
             2.0,
-            min(timeout_s - 3.0 if timeout_s > 10.0 else timeout_s, 175.0),
+            min(timeout_s - 3.0 if timeout_s > 10.0 else timeout_s, 250.0),
         )
         try:
             async with self._llm_limiter.acquire(priority):

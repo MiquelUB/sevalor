@@ -231,3 +231,132 @@ async def test_client_vault_agent_reports_llm_timeout_distinct_from_offline(tmp_
 
     assert exc_info.value.code == "LLM_TIMEOUT"
     assert exc_info.value.status_code == 504
+
+
+def test_reparar_json_truncat_rescata_linies_completes_del_log_real():
+    """Si LM Studio queda truncat a mitja línia, `_reparar_json_truncat` salva capçalera i totes les línies completes."""
+    truncated_dict_json = (
+        '```json\n{\n'
+        '  "proveidor_nom": "EINES PROFESSIONALS MONTSEC",\n'
+        '  "proveidor_nif": "B00000003",\n'
+        '  "numero_albara": "M-7720",\n'
+        '  "linies": [\n'
+        '    {"referencia": "DF-22", "nom": "Detector de fuites de refrigerant", "quantitat": 1.0, "preu": 229.00, "descompte_percent": 0.0, "tipus": "MATERIAL"},\n'
+        '    {"referencia": "BC-100", "nom": "Bàscula de càrrega refrigerant 100 kg", "quantitat": 1.0, "preu": 158.00, "descompte_percent": 5.0, "tipus": "MATERIAL"},\n'
+        '    {"referencia": "SO-KIT", "nom": "Equip de soldadura ox'
+    )
+    salvaged = ocr_service._reparar_json_truncat(truncated_dict_json)
+    assert salvaged is not None
+    assert salvaged["proveidor_nom"] == "EINES PROFESSIONALS MONTSEC"
+    assert salvaged["numero_albara"] == "M-7720"
+    assert len(salvaged["linies"]) == 2
+    assert salvaged["linies"][0]["referencia"] == "DF-22"
+    assert salvaged["linies"][1]["referencia"] == "BC-100"
+
+    truncated_compact = (
+        '{"p_nom":"EINES PROFESSIONALS MONTSEC","p_nif":"B00000003","num":"M-7720",'
+        '"linies":[["DF-22","Detector de fuites",1,229,0,"E"],["BC-100","Bàscula 100 kg",1,158,5,"E"],["SO-KIT","Equip de soldad'
+    )
+    salvaged_compact = ocr_service._reparar_json_truncat(truncated_compact)
+    assert salvaged_compact is not None
+    assert len(salvaged_compact["linies"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_processar_albara_ocr_compact_json_montsec_all_8_tools_and_clean_vinc(monkeypatch):
+    """El format compacte d'albarà escanejat extreu les 8 línies d'eines, classifica EINA i neteja vinc en ALBARA."""
+    emp_id = uuid.uuid4()
+
+    async def fake_cridar_ia_vision(
+        prompt_sistema: str,
+        text_contingut: str = "",
+        imatge_b64=None,
+        max_tokens: int = 1600,
+        node_ia_url=None,
+        vault_token=None,
+        empresa_id=None,
+    ):
+        assert imatge_b64 is not None
+        return {
+            "p_nom": "EINES PROFESSIONALS MONTSEC",
+            "p_nif": "B00000003",
+            "p_adr": "Ctra. Fictícia km 3, 25620 Tremp",
+            "p_tel": "900 000 003",
+            "p_email": None,
+            "p_iban": None,
+            "r_nom": "Sevalormante Manteniment de fred i calor",
+            "r_nif": "B00000000",
+            "r_adr": "Polígon Industrial de Prova, nau 7 25000 Lleida",
+            "tipus": "ALBARA",
+            "num": "M-7720",
+            "data": "14/12/2026",
+            "vinc": ["M-7720"],
+            "linies": [
+                ["DF-22", "Detector de fuites de refrigerant", 1, "229,00", 0, "M"],
+                ["BC-100", "Bàscula de càrrega refrigerant 100 kg", 1, 158, 5, "M"],
+                ["CT-35", "Tallatubs de coure 3-35 mm", 2, 21.5, 0, "M"],
+                ["DB-12", 'Doblegadora de tub 1/4"-7/8"', 1, 96.8, 0, "M"],
+                ["SO-KIT", "Equip de soldadura oxigas portàtil", 1, 345, 10, "E"],
+                ["PA-05", "Pinça amperimètrica TRMS", 2, 87.4, 0, "E"],
+                ["TI-160", "Càmera termogràfica 160x120", 1, 412, 8, "E"],
+                ["NI-REG", "Manoreductor de nitrogen 0-60 bar", 1, 74.9, 0, "M"],
+            ],
+        }
+
+    monkeypatch.setattr(ocr_service, "_cridar_ia_vision", fake_cridar_ia_vision)
+
+    # Crear un PDF escanejat (només imatge, zero text seleccionable)
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 800, 1200), False)
+    pix.clear_with(255)
+    img_bytes = pix.tobytes("jpeg")
+    pdf_doc = pymupdf.open()
+    page = pdf_doc.new_page(width=595, height=842)
+    page.insert_image(page.rect, stream=img_bytes)
+    scanned_pdf = pdf_doc.tobytes()
+    pdf_doc.close()
+
+    res = await ocr_service.processar_albara_ocr(
+        scanned_pdf,
+        node_ia_url=f"wss-tunnel://{emp_id}",
+        empresa_context={
+            "nom": "Sevalormante",
+            "rao_social_fiscal": "Sevalormante Manteniment de fred i calor",
+            "nif": "B00000000",
+            "adreca": "Polígon Industrial de Prova, nau 7, 25000 Lleida",
+        },
+    )
+
+    assert res["status"] == "EXTRET_AUTOMATIC"
+    assert res["proveidor_nom"] == "EINES PROFESSIONALS MONTSEC"
+    assert res["proveidor_nif"] == "B00000003"
+    assert res["numero_albara"] == "M-7720"
+    assert res["data_albara"] == "2026-12-14"
+    assert res["tipus_document"] == "ALBARA"
+    assert res["numero_albarans_vinculats"] == []
+    assert res["validacio_empresa"]["estat"] == "OK"
+    assert len(res["linies"]) == 8
+    assert res["linies"][0]["preu"] == 229.0
+    assert res["linies"][4]["descompte_percent"] == 10.0
+    # Tots 8 articles d'aquest albarà són eines/instruments tècnics
+    assert all(ln["tipus"] == "EINA" for ln in res["linies"])
+
+
+def test_preparar_imatge_ocr_b64_crops_blank_bottom_whitespace():
+    """Una pàgina escanejada amb la meitat inferior en blanc es retalla automàticament per reduir tokens de visió."""
+    pdf_doc = pymupdf.open()
+    page = pdf_doc.new_page(width=600, height=1000)
+    # Dibuixar contingut fosc només a la meitat superior (y=60..420)
+    page.draw_rect(pymupdf.Rect(50, 60, 540, 420), color=(0, 0, 0), fill=(0.1, 0.1, 0.1))
+    pdf_bytes = pdf_doc.tobytes()
+    pdf_doc.close()
+
+    b64 = ocr_service._preparar_imatge_ocr_b64(pdf_bytes, max_side=1008, jpg_quality=76)
+    assert b64 is not None
+    out_doc = pymupdf.open(stream=base64.b64decode(b64), filetype="jpeg")
+    try:
+        rect = out_doc[0].rect
+        # Si ha retallat el 50% inferior blanc, l'alçada ha de ser significativament inferior a l'amplada
+        assert rect.height < rect.width
+        assert max(rect.width, rect.height) <= 1008.5
+    finally:
+        out_doc.close()
