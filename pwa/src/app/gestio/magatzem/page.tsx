@@ -2332,9 +2332,22 @@ function MagatzemContent() {
             <div className="p-5 space-y-4 overflow-y-auto flex-1">
               {!resultatOcr ? (
                 <form onSubmit={handlePujarOcr} className="space-y-4">
-                  <div>
+                  <div
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (processantOcr) return;
+                      const dropped = e.dataTransfer?.files?.[0];
+                      if (dropped) setFitxerOcr(dropped);
+                    }}
+                    className="p-4 rounded-2xl border-2 border-dashed border-slate-300 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 hover:border-primary transition-colors"
+                  >
                     <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 mb-2">
-                      Puja l'albarà o factura (PDF / Imatge)
+                      Puja o arrossega l&apos;albarà o factura (PDF / Imatge)
                     </label>
                     <input
                       type="file"
@@ -2343,6 +2356,11 @@ function MagatzemContent() {
                       className="w-full text-xs"
                       disabled={processantOcr}
                     />
+                    {fitxerOcr && (
+                      <p className="mt-2 text-[11px] font-medium text-primary truncate">
+                        Fitxer seleccionat: {fitxerOcr.name}
+                      </p>
+                    )}
                   </div>
                   <div className="flex justify-end">
                     <button

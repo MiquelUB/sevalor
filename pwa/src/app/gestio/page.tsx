@@ -12,7 +12,7 @@ import {
   Eye,
 } from "lucide-react";
 import Link from "next/link";
-import { apiFetch, extractTenantId, getApiBaseUrl } from "@/lib/api";
+import { apiFetch, extractTenantId, getWsApiBaseUrl } from "@/lib/api";
 import { CrearOTModal } from "@/components/gestio/CrearOTModal";
 import { EditarOTModal } from "@/components/gestio/EditarOTModal";
 import { PressupostModal } from "@/components/gestio/PressupostModal";
@@ -152,15 +152,27 @@ export default function GestioDashboardPage() {
 
     // Subscripció WebSocket en temps real per a coordenades GPS d'operaris
     let ws: WebSocket | null = null;
+    let disposed = false;
     try {
       const tenantId = extractTenantId();
       if (tenantId && typeof window !== "undefined") {
-        const apiBase = getApiBaseUrl();
-        const wsOrigin = apiBase.startsWith("http")
-          ? apiBase.replace(/^http/, "ws")
-          : `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}${apiBase}`;
-        ws = new WebSocket(`${wsOrigin}/gestio/ws?empresa_id=${encodeURIComponent(tenantId)}`);
-        ws.onmessage = (event) => {
+        const wsOrigin = getWsApiBaseUrl();
+        const socket = new WebSocket(`${wsOrigin}/gestio/ws?empresa_id=${encodeURIComponent(tenantId)}`);
+        ws = socket;
+        socket.onopen = () => {
+          if (disposed) {
+            try {
+              socket.close(1000, "Page unmounted");
+            } catch {
+              // ignore
+            }
+          }
+        };
+        socket.onerror = () => {
+          // Fallback silenciós al polling de 30s
+        };
+        socket.onmessage = (event) => {
+          if (disposed) return;
           try {
             const msg = JSON.parse(event.data);
             if (msg?.type === "OPERARI_GPS" && msg.operari_id && msg.latitud != null && msg.longitud != null) {
@@ -194,10 +206,11 @@ export default function GestioDashboardPage() {
     }
 
     return () => {
+      disposed = true;
       window.clearInterval(interval);
-      if (ws) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
         try {
-          ws.close();
+          ws.close(1000, "Page unmounted");
         } catch {
           // ignore
         }

@@ -137,6 +137,7 @@ export async function proxyToBackend(
 
   for (const baseRoot of candidates) {
     const targetUrl = `${baseRoot}${targetPath}${search}`;
+    const attemptStartedAt = Date.now();
     try {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
@@ -177,6 +178,17 @@ export async function proxyToBackend(
       const contentType = (upstreamRes.headers.get("content-type") || "").toLowerCase();
       const isAppJsonError = upstreamRes.status === 503 && contentType.includes("application/json");
 
+      // En endpoints llargs (OCR, Copilot, imports) o mutacions, un 504 indica que el backend ja ha rebut
+      // i processat la petició fins al timeout; NO reintentar altres candidats per evitar crides LLM duplicades.
+      if (upstreamRes.status === 504 && (isLongRunningEndpoint || hasBody)) {
+        const resBody = method === "HEAD" ? null : await upstreamRes.arrayBuffer();
+        return new Response(resBody, {
+          status: upstreamRes.status,
+          statusText: upstreamRes.statusText,
+          headers: buildResponseHeaders(upstreamRes.headers),
+        });
+      }
+
       // Si l'upstream respon amb 502, 503 no-JSON o 504 (ex. Traefik Bad Gateway), provar el següent candidat
       if ([502, 503, 504].includes(upstreamRes.status) && !isAppJsonError) {
         if (cachedBackendRoot === baseRoot) {
@@ -198,15 +210,19 @@ export async function proxyToBackend(
         cachedBackendRoot = null;
       }
       lastError = err;
-      // Si la petició ha esgotat el timeout propi (AbortError) sobre un endpoint llarg o mutació,
-      // no reintentar altres candidats per evitar duplicar imports/accions ni falsificar "backend caigut".
-      if (err instanceof Error && err.name === "AbortError" && (isLongRunningEndpoint || hasBody)) {
+      const elapsedMs = Date.now() - attemptStartedAt;
+      const isAbortOrLongTimeout =
+        (err instanceof Error && err.name === "AbortError") || elapsedMs >= 5000;
+      // Si la petició ha esgotat el timeout propi (AbortError) o ha estat esperant >=5s sobre un
+      // endpoint llarg/mutació (p.ex. headersTimeout d'undici), no reintentar altres candidats
+      // per evitar duplicar peticions OCR/LLM concurrents sobre el mateix node local.
+      if (isAbortOrLongTimeout && (isLongRunningEndpoint || hasBody)) {
         return Response.json(
           {
             detail:
               "La petició ha superat el temps màxim d'espera del servidor. Si estàs important un fitxer amb el Copilot, comprova que LM Studio respongui o torna-ho a provar.",
             code: "BACKEND_TIMEOUT",
-            error: err.message,
+            error: err instanceof Error ? err.message : String(err || ""),
           },
           { status: 504 }
         );

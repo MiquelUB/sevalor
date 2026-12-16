@@ -19,9 +19,14 @@ from typing import Any, Dict, List, Optional
 
 from app.core.config import settings
 from app.core.network_utils import extract_wss_tunnel_target
-from app.services.llm_utils import strip_think
+from app.services.llm_utils import (
+    apply_qwen3_no_think_payload,
+    extract_choice_content_and_meta,
+    strip_think,
+)
 from app.services.vault_tunnel import (
     VaultTunnelError,
+    VaultTunnelRemoteError,
     empresa_target_key,
     vault_tunnel_broker,
 )
@@ -156,6 +161,137 @@ def _extreure_text_de_fitxer(file_bytes: bytes, filename: Optional[str] = None) 
     return ""
 
 
+_OCR_MAX_TEXT_CHARS = 12000
+_VISION_MODEL_HINTS = (
+    "-vl-",
+    "vl-",
+    "-vl",
+    "vision",
+    "llava",
+    "pixtral",
+    "minicpm",
+    "internvl",
+    "gemma-3",
+)
+
+
+def _es_model_visio(model_id: str) -> bool:
+    low = (model_id or "").lower()
+    return any(h in low for h in _VISION_MODEL_HINTS)
+
+
+def _preparar_imatge_ocr_b64(
+    file_bytes: bytes,
+    *,
+    max_side: int = 1280,
+    jpg_quality: int = 75,
+) -> Optional[str]:
+    """Converteix una pàgina PDF o foto (JPEG/PNG/WEBP) a JPEG compacte <= max_side px en base64.
+
+    Evita enviar fotos de mòbil sense redimensionar (3000-4000 px) que generen >10.000 tokens
+    de visió i col·lapsen LM Studio local fins al timeout.
+    """
+    if not file_bytes:
+        return None
+
+    filetype: Optional[str] = None
+    if file_bytes.startswith(b"%PDF"):
+        filetype = "pdf"
+    elif file_bytes.startswith(b"\xff\xd8\xff"):
+        filetype = "jpeg"
+    elif file_bytes.startswith(b"\x89PNG"):
+        filetype = "png"
+    elif file_bytes.startswith(b"RIFF") and file_bytes[8:12] == b"WEBP":
+        filetype = "webp"
+    elif file_bytes.startswith((b"BM", b"II*\x00", b"MM\x00*")):
+        filetype = "bmp" if file_bytes.startswith(b"BM") else "tiff"
+
+    if filetype:
+        try:
+            import pymupdf
+
+            doc = pymupdf.open(stream=file_bytes, filetype=filetype)
+            try:
+                if len(doc) > 0:
+                    page = doc[0]
+                    rect = page.rect
+                    longest = max(float(rect.width), float(rect.height), 1.0)
+                    if filetype == "pdf":
+                        scale = min(1.55, max_side / longest)
+                    else:
+                        scale = min(1.0, max_side / longest)
+                    mat = pymupdf.Matrix(scale, scale)
+                    pix = page.get_pixmap(matrix=mat, alpha=False)
+                    jpg_bytes = pix.tobytes("jpeg", jpg_quality=jpg_quality)
+                    return base64.b64encode(jpg_bytes).decode("utf-8")
+            finally:
+                doc.close()
+        except Exception as exc:
+            logger.debug("No s'ha pogut redimensionar imatge OCR amb PyMuPDF (%s): %s", filetype, exc)
+
+    if len(file_bytes) <= 2 * 1024 * 1024:
+        return base64.b64encode(file_bytes).decode("utf-8")
+    return None
+
+
+async def _resoldre_model_ocr_actiu(
+    target_key: str,
+    *,
+    has_image: bool,
+    vision_model_override: str,
+    chat_model_override: str,
+) -> str:
+    """Selecciona el model òptim ja carregat al LM Studio local per evitar recàrregues JIT lentes."""
+    default_vision = str(getattr(settings, "LM_STUDIO_VISION_MODEL", "qwen2.5-vl-7b-instruct") or "qwen2.5-vl-7b-instruct")
+
+    loaded_models: List[str] = []
+    try:
+        status_info = await vault_tunnel_broker.get_status(target_key)
+        health = status_info.get("health") if isinstance(status_info, dict) else {}
+        raw_models = health.get("models") if isinstance(health, dict) else []
+        if isinstance(raw_models, list):
+            loaded_models = [str(m).strip() for m in raw_models if m and str(m).strip()]
+    except Exception:
+        loaded_models = []
+
+    if not loaded_models:
+        return vision_model_override or default_vision
+
+    chat_models = [m for m in loaded_models if "embed" not in m.lower()]
+    if not chat_models:
+        chat_models = loaded_models
+
+    def _match_loaded(candidate: str) -> Optional[str]:
+        if not candidate:
+            return None
+        cand_low = candidate.strip().lower()
+        for m in chat_models:
+            if m.lower() == cand_low:
+                return m
+        return None
+
+    if has_image:
+        matched_vis = _match_loaded(vision_model_override)
+        if matched_vis:
+            return matched_vis
+        vision_loaded = [m for m in chat_models if _es_model_visio(m)]
+        if vision_loaded:
+            return vision_loaded[0]
+        return chat_models[0]
+
+    # Text-only (PDF digital): prioritzar model ja carregat (xat ràpid abans que forçar càrrega JIT d'un VL)
+    matched_chat = _match_loaded(chat_model_override)
+    if matched_chat:
+        return matched_chat
+    matched_vis = _match_loaded(vision_model_override)
+    if matched_vis:
+        return matched_vis
+    text_only = [m for m in chat_models if not _es_model_visio(m)]
+    if text_only:
+        return text_only[0]
+    return chat_models[0]
+
+
 async def _cridar_ia_vision(
     prompt_sistema: str,
     text_contingut: str = "",
@@ -180,14 +316,16 @@ async def _cridar_ia_vision(
         logger.info("Túnel WSS fora de línia per a OCR (%s). S'aplica extracció directa.", target_key)
         return None
 
-    # Resoldre `llm_vision_model` del Harness sobirà (`Copilot.md`) al PC amb fallback segur
+    # Resoldre models del Harness sobirà (`Copilot.md`) al PC amb fallback segur
     vision_model_override = ""
+    chat_model_override = ""
     try:
         from app.services.copilot.sovereign_loader import load_harness_optional
 
-        harness = await load_harness_optional(emp_target_str)
+        harness = await load_harness_optional(uuid.UUID(emp_target_str))
         if harness is not None:
             vision_model_override = harness.effective_vision_model
+            chat_model_override = harness.effective_chat_model
     except Exception as exc:
         logger.warning(
             "No s'ha pogut resoldre llm_vision_model del Harness sobirà (empresa=%s), s'aplica fallback: %s",
@@ -195,17 +333,27 @@ async def _cridar_ia_vision(
             exc,
         )
 
-    default_vision = getattr(settings, "LM_STUDIO_VISION_MODEL", "qwen2.5-vl-7b-instruct")
-    model_name = vision_model_override or default_vision
+    model_name = await _resoldre_model_ocr_actiu(
+        target_key,
+        has_image=bool(imatge_b64),
+        vision_model_override=vision_model_override,
+        chat_model_override=chat_model_override,
+    )
 
-    user_content: Any = text_contingut
+    text_segur = (text_contingut or "").strip()
+    if len(text_segur) > _OCR_MAX_TEXT_CHARS:
+        head_n = int(_OCR_MAX_TEXT_CHARS * 0.75)
+        tail_n = _OCR_MAX_TEXT_CHARS - head_n
+        text_segur = f"{text_segur[:head_n]}\n[...]\n{text_segur[-tail_n:]}"
+
+    user_content: Any = text_segur
     if imatge_b64:
         user_content = [
-            {"type": "text", "text": text_contingut or "Extreu les dades estructurades d'aquest document en format JSON."},
+            {"type": "text", "text": text_segur or "Extreu les dades estructurades d'aquest document en format JSON."},
             {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{imatge_b64}"}},
         ]
 
-    payload: Dict[str, Any] = {
+    base_payload: Dict[str, Any] = {
         "model": model_name,
         "messages": [
             {"role": "system", "content": prompt_sistema},
@@ -215,18 +363,73 @@ async def _cridar_ia_vision(
         "max_tokens": max_tokens,
         "_sevalor_priority": "LOW",
     }
+    payload = apply_qwen3_no_think_payload(model_name, base_payload)
+    rpc_timeout = 150.0 if imatge_b64 else 110.0
+
+    def _parse_llm_json(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        content_net, hit_len, reasoning_only = extract_choice_content_and_meta(data)
+        if not content_net:
+            choices = data.get("choices", [])
+            if choices and isinstance(choices[0], dict):
+                raw_content = str((choices[0].get("message") or {}).get("content") or "").strip()
+                content_net = strip_think(raw_content)
+        if not content_net:
+            if reasoning_only or hit_len:
+                logger.info(
+                    "Resposta OCR IA buida per truncament/reasoning (model=%s, hit_length=%s, reasoning_only=%s).",
+                    payload.get("model"),
+                    hit_len,
+                    reasoning_only,
+                )
+            return None
+        json_match = re.search(r"\{[\s\S]*\}", content_net)
+        if json_match:
+            parsed = json.loads(json_match.group(0))
+            if isinstance(parsed, dict):
+                return parsed
+        return None
 
     try:
-        data = await vault_tunnel_broker.call_llm_chat(target_key, payload, timeout=180.0)
-        choices = data.get("choices", [])
-        if choices:
-            raw_content = str(choices[0].get("message", {}).get("content", "")).strip()
-            content_str = strip_think(raw_content)
-            json_match = re.search(r"\{[\s\S]*\}", content_str)
-            if json_match:
-                parsed = json.loads(json_match.group(0))
-                if isinstance(parsed, dict):
-                    return parsed
+        data = await vault_tunnel_broker.call_llm_chat(target_key, payload, timeout=rpc_timeout)
+        parsed = _parse_llm_json(data)
+        if parsed is not None:
+            return parsed
+    except VaultTunnelRemoteError as e:
+        if e.code != "LLM_OFFLINE" and e.status_code in (400, 404, 422):
+            # Reintent net sense chat_template_kwargs i/o resolent model viu carregat a LM Studio
+            try:
+                retry_payload = dict(base_payload)
+                retry_payload.pop("chat_template_kwargs", None)
+                try:
+                    m_res = await vault_tunnel_broker.call_llm_models(target_key, timeout=4.0)
+                    loaded = [
+                        str(m.get("id")).strip()
+                        for m in (m_res.get("data") or [])
+                        if isinstance(m, dict) and m.get("id")
+                    ]
+                    chat_m = [m for m in loaded if "embed" not in m.lower()]
+                    if chat_m:
+                        if imatge_b64:
+                            vis_m = [m for m in chat_m if _es_model_visio(m)]
+                            retry_payload["model"] = vis_m[0] if vis_m else chat_m[0]
+                        else:
+                            txt_m = [m for m in chat_m if not _es_model_visio(m)]
+                            retry_payload["model"] = txt_m[0] if txt_m else chat_m[0]
+                except Exception:
+                    pass
+                data_retry = await vault_tunnel_broker.call_llm_chat(
+                    target_key, retry_payload, timeout=min(rpc_timeout, 95.0)
+                )
+                parsed_retry = _parse_llm_json(data_retry)
+                if parsed_retry is not None:
+                    return parsed_retry
+            except Exception as inner_e:
+                logger.info(
+                    "Reintent OCR via WSS fallit (%s). S'aplica extracció directa.",
+                    inner_e,
+                )
+                return None
+        logger.info("Node d'IA local via WSS no disponible per a OCR (%s). S'aplica extracció directa.", e)
     except (VaultTunnelError, Exception) as e:
         logger.info("Node d'IA local via WSS no disponible per a OCR (%s). S'aplica extracció directa.", e)
 
@@ -525,17 +728,8 @@ async def processar_ocr_document_operari(
             "prl_certificat_vigencia (YYYY-MM-DD), certificats_prl (llista de codis)."
         )
         b64 = None
-        if file_bytes.startswith(b"%PDF"):
-            try:
-                import fitz  # type: ignore[import-untyped]
-                doc = fitz.open(stream=file_bytes, filetype="pdf")
-                if len(doc) > 0:
-                    pix = doc[0].get_pixmap(dpi=150)
-                    b64 = base64.b64encode(pix.tobytes("jpeg")).decode("utf-8")
-            except Exception:
-                pass
-        elif len(file_bytes) > 0 and not text:
-            b64 = base64.b64encode(file_bytes).decode("utf-8")
+        if file_bytes.startswith(b"%PDF") or (len(file_bytes) > 0 and not text):
+            b64 = _preparar_imatge_ocr_b64(file_bytes)
 
         ai_res = await _cridar_ia_vision(
             prompt, text, b64, node_ia_url=node_ia_url, vault_token=vault_token
@@ -1089,19 +1283,19 @@ async def processar_albara_ocr(
         elif has_albara_hdr:
             resultat["tipus_document"] = "ALBARA"
 
-        # Número de document (prioritzar número de factura si és FACTURA)
+        # Número de document (prioritzar número de factura si és FACTURA; exigir almenys 1 dígit per no capturar "DE" o "D")
         if resultat["tipus_document"] == "FACTURA":
             num_m = re.search(
-                r"(?:N[úu]m\.?\s*Factura|Factura\s*(?:n[úu]m\.?|nº|#)|N[úu]m\.?\s*Document)[\s:]*([A-Z0-9\-_/]+)",
+                r"(?:N[úu]m\.?\s*Factura|Factura\s*(?:n[úu]m\.?|nº|#)|N[úu]m\.?\s*Document|N[úu]m\.?)[\s:]+([A-Z0-9\-_/]*\d[A-Z0-9\-_/]*)",
                 text,
                 re.IGNORECASE,
             ) or re.search(r"\b((?:FAC|FRA|FACT)-[0-9]{2,4}-[0-9A-Z]+)\b", text, re.IGNORECASE)
         else:
             num_m = re.search(
-                r"(?:Núm\.?\s*Albar[àa]|Albar[àa]\s*n[úu]m\.?|Albar[àa]|N[úu]m\.?\s*Document|Codi\s*Albar[àa])[\s:]*([A-Z0-9\-_/]+)",
+                r"(?:N[úu]m\.?\s*Albar[àa]|Albar[àa]\s*(?:n[úu]m\.?|nº|#)|Albar[àa]\s*:|N[úu]m\.?\s*Document|Codi\s*Albar[àa]|N[úu]m\.?)[\s:]+([A-Z0-9\-_/]*\d[A-Z0-9\-_/]*)",
                 text,
                 re.IGNORECASE,
-            ) or re.search(r"\b(ALB-[0-9]{2,4}-[0-9A-Z]+)\b", text, re.IGNORECASE)
+            ) or re.search(r"\b(ALB[-/][0-9]{2,4}[-/][0-9A-Z]+)\b", text, re.IGNORECASE)
         if num_m:
             resultat["numero_albara"] = num_m.group(1).strip()
 
@@ -1198,11 +1392,15 @@ async def processar_albara_ocr(
 
                     dte = 0.0
                     if len(parts) > 4:
-                        dte_m = re.search(r"-?\s*(\d+(?:[.,]\d+)?)\s*%?", parts[4])
-                        if dte_m:
-                            val_dte = float(dte_m.group(1).replace(",", "."))
-                            if 0.0 <= val_dte <= 100.0:
-                                dte = val_dte
+                        part4_low = parts[4].lower()
+                        # No confondre una columna d'import total ("50.00 EUR" / "50.00 €") amb un percentatge de descompte
+                        is_currency_col = ("€" in part4_low or "eur" in part4_low) and "%" not in part4_low
+                        if not is_currency_col:
+                            dte_m = re.search(r"-?\s*(\d+(?:[.,]\d+)?)\s*%?", parts[4])
+                            if dte_m:
+                                val_dte = float(dte_m.group(1).replace(",", "."))
+                                if 0.0 <= val_dte <= 100.0:
+                                    dte = val_dte
                     elif len(parts) > 3 and "%" in parts[3]:
                         dte_m = re.search(r"-?\s*(\d+(?:[.,]\d+)?)\s*%", parts[3])
                         if dte_m:
@@ -1225,20 +1423,26 @@ async def processar_albara_ocr(
                         })
 
         # Intent B: Format columnar / tabular de documents PDF (PyMuPDF word clustering)
-        if not linies and len(file_bytes) > 0:
+        if not linies and len(file_bytes) > 0 and file_bytes.startswith(b"%PDF"):
             try:
-                import fitz  # type: ignore[import-untyped]
-                doc_pdf = fitz.open(stream=file_bytes, filetype="pdf")
+                import pymupdf
+
+                doc_pdf = pymupdf.open(stream=file_bytes, filetype="pdf")
                 num_re = r"\d+(?:\.\d{3})*(?:[.,]\d+)?"
                 num_pattern = re.compile(
-                    rf"(?P<qtat>{num_re})\s*(?:un\.?|kit|par|bob\.?|m|kg|l|joc|uds\.?|u\.?|bid\.?|pcs|capsa)?\s+(?P<preu>{num_re})\s*(?:€|eur)?\s*(?:-?\s*(?P<dte>{num_re})\s*%?\s+)?(?P<total>{num_re})?\s*(?:€|eur)?",
+                    rf"(?P<qtat>{num_re})\s*(?:un\.?|kit|par|bob\.?|m|kg|l|joc|uds\.?|u\.?|bid\.?|pcs|capsa)?\s+(?P<preu>{num_re})\s*(?:€|eur)?\s*(?:-?\s*(?P<dte>{num_re})\s*%?\s+)?(?P<total>{num_re})?\s*(?:€|eur)?\s*$",
+                    re.IGNORECASE,
+                )
+                skip_non_item_re = re.compile(
+                    r"^(?:IBAN|COMPTE|CUENTA|PAGAMENT|PAGO|CIF|NIF|DNI|TEL|TELF|EMAIL|CORREU|ADRE[ÇC]A|DIRECCI[ÓO]N|BASE\s+IMPOSABLE|SUBTOTAL|TOTAL|IVA\b|DATA\b|FECHA\b|PROVE[ÏI]DOR|CLIENT\b|FACTURA\b|ALBAR[ÀA]\b)",
                     re.IGNORECASE,
                 )
 
-                for page in doc_pdf:
+                for page_idx in range(len(doc_pdf)):
+                    page = doc_pdf[page_idx]
                     words = page.get_text("words")
                     header_y = next((w[1] for w in words if w[4].upper() in ("CODI", "REF", "REFERENCIA", "ARTICLE", "DESCRIPCIO", "DESCRIPCIÓ")), 150)
-                    footer_y = next((w[1] for w in words if w[1] > header_y + 40 and w[4].upper() in ("OBSERVACIONS", "SUBTOTAL", "BASE", "TOTAL")), 700)
+                    footer_y = next((w[1] for w in words if w[1] > header_y + 40 and w[4].upper() in ("OBSERVACIONS", "SUBTOTAL", "BASE", "TOTAL", "IBAN")), 700)
                     table_words = [w for w in words if header_y + 10 < w[1] < footer_y - 5]
                     table_words.sort(key=lambda w: (w[1], w[0]))
 
@@ -1260,6 +1464,8 @@ async def processar_albara_ocr(
 
                     unconsumed_desc = ""
                     for y, lstr in lines_grouped:
+                        if skip_non_item_re.match(lstr.strip()):
+                            continue
                         m = num_pattern.search(lstr)
                         if m:
                             qtat_str = m.group("qtat").replace(".", "").replace(",", ".") if "," in m.group("qtat") else m.group("qtat")
@@ -1373,18 +1579,8 @@ async def processar_albara_ocr(
         # Només enviar imatge (Vision) si el PDF/fitxer NO té text seleccionable (escanejat o foto).
         # Si ja tenim text PDF net (>=80 caràcters), l'extracció text-only és ~10x més ràpida (evita >4000 tokens de visió).
         te_text_seleccionable = len((text or "").strip()) >= 80
-        if not te_text_seleccionable:
-            if file_bytes.startswith(b"%PDF"):
-                try:
-                    import fitz  # type: ignore[import-untyped]
-                    doc = fitz.open(stream=file_bytes, filetype="pdf")
-                    if len(doc) > 0:
-                        pix = doc[0].get_pixmap(dpi=110)
-                        b64 = base64.b64encode(pix.tobytes("jpeg", jpg_quality=75)).decode("utf-8")
-                except Exception:
-                    pass
-            elif len(file_bytes) > 0:
-                b64 = base64.b64encode(file_bytes).decode("utf-8")
+        if not te_text_seleccionable and len(file_bytes) > 0:
+            b64 = _preparar_imatge_ocr_b64(file_bytes, max_side=1280, jpg_quality=75)
 
         ai_res = await _cridar_ia_vision(
             prompt, text, b64, max_tokens=2000, node_ia_url=node_ia_url, vault_token=vault_token
@@ -2062,17 +2258,7 @@ async def processar_ocr_document_vehicle(
         )
         b64 = None
         if not text and len(file_bytes) > 0:
-            if file_bytes.startswith(b"%PDF"):
-                try:
-                    import pymupdf
-                    doc = pymupdf.open(stream=file_bytes, filetype="pdf")
-                    if len(doc) > 0:
-                        pix = doc[0].get_pixmap(dpi=150)
-                        b64 = base64.b64encode(pix.tobytes("jpeg")).decode("utf-8")
-                except Exception:
-                    pass
-            else:
-                b64 = base64.b64encode(file_bytes).decode("utf-8")
+            b64 = _preparar_imatge_ocr_b64(file_bytes)
 
         ai_res = await _cridar_ia_vision(
             prompt, text, b64, node_ia_url=node_ia_url, vault_token=vault_token
@@ -2224,7 +2410,7 @@ async def processar_ocr_proveidor(
         )
         b64 = None
         if not text and len(file_bytes) > 0:
-            b64 = base64.b64encode(file_bytes).decode("utf-8")
+            b64 = _preparar_imatge_ocr_b64(file_bytes)
         ai_res = await _cridar_ia_vision(
             prompt, text, b64, node_ia_url=node_ia_url, vault_token=vault_token
         )
@@ -2283,7 +2469,7 @@ async def processar_tiquet_ocr(
         )
         b64 = None
         if not text and len(file_bytes) > 0:
-            b64 = base64.b64encode(file_bytes).decode("utf-8")
+            b64 = _preparar_imatge_ocr_b64(file_bytes)
         ai_res = await _cridar_ia_vision(
             prompt, text, b64, node_ia_url=node_ia_url, vault_token=vault_token
         )
@@ -2450,7 +2636,7 @@ async def extract_receipt_ocr_data(
             "vendor_name (str), vendor_nif (str o null), buyer_nif (str o null), date_str (YYYY-MM-DD), "
             "has_mixed_fuel_and_adblue (bool)."
         )
-        b64 = base64.b64encode(file_bytes).decode("utf-8") if file_bytes else None
+        b64 = _preparar_imatge_ocr_b64(file_bytes) if file_bytes else None
         ai_res = await _cridar_ia_vision(
             prompt, text, b64, node_ia_url=node_ia_url, vault_token=vault_token
         )

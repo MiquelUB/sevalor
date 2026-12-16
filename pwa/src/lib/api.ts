@@ -41,6 +41,72 @@ export function getApiBaseUrl(): string {
   return process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8001/api/v1";
 }
 
+const INTERNAL_BACKEND_HOSTS = new Set([
+  "backend",
+  "sevalor-backend",
+  "sevalor_backend",
+  "sevalor_sevalor-backend",
+]);
+
+const DEFAULT_PUBLIC_BACKEND_API =
+  "https://sevalor-sevalor-backend.80opze.easypanel.host/api/v1";
+
+/**
+ * Resol l'URL base `ws://` / `wss://` directe del backend FastAPI.
+ *
+ * Les rutes Next.js `/api/v1/[...path]` només fan proxy HTTP i no suporten WebSocket Upgrade;
+ * en dominis de client (EasyPanel) cal apuntar directament a l'origen WSS del backend.
+ */
+export function getWsApiBaseUrl(): string {
+  const toWs = (raw: string): string => {
+    const clean = raw.trim().replace(/\/+$/, "");
+    const withApi = clean.endsWith("/api/v1") ? clean : `${clean}/api/v1`;
+    return withApi.replace(/^http(s?):\/\//i, "ws$1://");
+  };
+
+  const isPublicHttpUrl = (raw: string | undefined): raw is string => {
+    if (!raw) return false;
+    const trimmed = raw.trim();
+    if (!/^https?:\/\//i.test(trimmed)) return false;
+    try {
+      const parsed = new URL(trimmed);
+      return !INTERNAL_BACKEND_HOSTS.has(parsed.hostname.toLowerCase());
+    } catch {
+      return false;
+    }
+  };
+
+  if (typeof window !== "undefined") {
+    const custom = localStorage.getItem("sevalor_api_url");
+    if (custom && /^https?:\/\//i.test(custom.trim())) {
+      return toWs(custom);
+    }
+
+    const envUrl = process.env.NEXT_PUBLIC_API_URL;
+    if (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1") {
+      if (isPublicHttpUrl(envUrl)) {
+        return toWs(envUrl);
+      }
+      return "ws://127.0.0.1:8001/api/v1";
+    }
+
+    if (isPublicHttpUrl(envUrl)) {
+      try {
+        const parsed = new URL(envUrl);
+        if (parsed.hostname !== "localhost" && parsed.hostname !== "127.0.0.1") {
+          return toWs(envUrl);
+        }
+      } catch {
+        // ignore invalid URL
+      }
+    }
+
+    return toWs(DEFAULT_PUBLIC_BACKEND_API);
+  }
+
+  return toWs(process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8001/api/v1");
+}
+
 /**
  * Extreu el tenant_id resolt pel hostname o guardat prèviament.
  */

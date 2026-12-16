@@ -351,6 +351,18 @@ def apply_qwen3_no_think(
             content = msg.get("content")
             if isinstance(content, str) and "/no_think" not in content:
                 msg["content"] = f"{content.rstrip()}\n/no_think"
+            elif isinstance(content, list):
+                new_parts = [dict(p) if isinstance(p, dict) else p for p in content]
+                injected = False
+                for p in reversed(new_parts):
+                    if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str):
+                        if "/no_think" not in p["text"]:
+                            p["text"] = f"{p['text'].rstrip()}\n/no_think"
+                        injected = True
+                        break
+                if not injected:
+                    new_parts.append({"type": "text", "text": "/no_think"})
+                msg["content"] = new_parts
             break
     return msg_list
 

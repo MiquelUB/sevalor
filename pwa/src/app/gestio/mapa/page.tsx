@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useCallback } from "react";
-import { apiFetch, extractTenantId, getApiBaseUrl } from "@/lib/api";
+import { apiFetch, extractTenantId, getWsApiBaseUrl } from "@/lib/api";
 import GestioMap, {
   Feina,
   Operari,
@@ -81,30 +81,43 @@ export default function GestioMapaPage() {
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
     let disposed = false;
+    let reconnectAttempts = 0;
 
     const connectWs = () => {
       if (disposed || typeof window === "undefined") return;
       const tenantId = extractTenantId();
       if (!tenantId) return;
       try {
-        const apiBase = getApiBaseUrl();
-        const wsOrigin = apiBase.startsWith("http")
-          ? apiBase.replace(/^http/, "ws")
-          : `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}${apiBase}`;
-        ws = new WebSocket(`${wsOrigin}/gestio/ws?empresa_id=${encodeURIComponent(tenantId)}`);
-        ws.onopen = () => {
-          if (!disposed) setWsConnected(true);
+        const wsOrigin = getWsApiBaseUrl();
+        const socket = new WebSocket(`${wsOrigin}/gestio/ws?empresa_id=${encodeURIComponent(tenantId)}`);
+        ws = socket;
+        socket.onopen = () => {
+          if (disposed) {
+            try {
+              socket.close(1000, "Page unmounted");
+            } catch {
+              // ignore
+            }
+            return;
+          }
+          reconnectAttempts = 0;
+          setWsConnected(true);
         };
-        ws.onclose = () => {
+        socket.onclose = () => {
           if (!disposed) {
             setWsConnected(false);
-            reconnectTimer = window.setTimeout(connectWs, 5000);
+            reconnectAttempts += 1;
+            if (reconnectAttempts <= 5) {
+              const delayMs = Math.min(5000 * Math.pow(2, reconnectAttempts - 1), 60000);
+              reconnectTimer = window.setTimeout(connectWs, delayMs);
+            }
           }
         };
-        ws.onerror = () => {
+        socket.onerror = () => {
           if (!disposed) setWsConnected(false);
         };
-        ws.onmessage = (event) => {
+        socket.onmessage = (event) => {
+          if (disposed) return;
           try {
             const msg = JSON.parse(event.data);
             if (
@@ -150,9 +163,9 @@ export default function GestioMapaPage() {
       disposed = true;
       window.clearInterval(pollInterval);
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
-      if (ws) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
         try {
-          ws.close();
+          ws.close(1000, "Page unmounted");
         } catch {
           // ignore
         }

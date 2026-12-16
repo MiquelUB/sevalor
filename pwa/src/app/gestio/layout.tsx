@@ -33,6 +33,32 @@ function GestioLayoutContent({ children }: { children: React.ReactNode }) {
     }
   }, [pathname]);
 
+  // Evitar que arrossegar fitxers del sistema sobre /gestio/* provoqui navegació a file:/// (Error de seguretat Firefox)
+  // Sense interferir amb el drag-and-drop intern d'ordres de treball (on dataTransfer no conté "Files").
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const isFileDrag = (e: DragEvent): boolean => {
+      const types = e.dataTransfer?.types;
+      return Boolean(types && Array.from(types).includes("Files"));
+    };
+    const handleGlobalFileDragOver = (e: DragEvent) => {
+      if (isFileDrag(e)) {
+        e.preventDefault();
+      }
+    };
+    const handleGlobalFileDrop = (e: DragEvent) => {
+      if (isFileDrag(e)) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener("dragover", handleGlobalFileDragOver);
+    window.addEventListener("drop", handleGlobalFileDrop);
+    return () => {
+      window.removeEventListener("dragover", handleGlobalFileDragOver);
+      window.removeEventListener("drop", handleGlobalFileDrop);
+    };
+  }, []);
+
   const [usuari, setUsuari] = useState<{ nom?: string; rol?: string; is_impersonation?: boolean } | null>(null);
 
   const handleLogout = () => {

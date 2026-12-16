@@ -770,7 +770,10 @@ class SovereignWssAgent:
         if api_key:
             req_headers["Authorization"] = f"Bearer {api_key}"
 
-        effective_timeout = max(2.0, min(timeout_s, 180.0))
+        effective_timeout = max(
+            2.0,
+            min(timeout_s - 3.0 if timeout_s > 10.0 else timeout_s, 175.0),
+        )
         try:
             async with self._llm_limiter.acquire(priority):
                 async with httpx.AsyncClient(
@@ -788,6 +791,12 @@ class SovereignWssAgent:
             return data if isinstance(data, dict) else {"raw": data}
         except AgentActionError:
             raise
+        except httpx.TimeoutException as exc:
+            raise AgentActionError(
+                f"LM Studio/Ollama local ha superat el temps màxim d'espera ({effective_timeout:.0f}s) a {base}.",
+                code="LLM_TIMEOUT",
+                status_code=504,
+            ) from exc
         except httpx.RequestError as exc:
             raise AgentActionError(
                 f"El PC de l'empresa està connectat, però LM Studio/Ollama local no respon a {base}.",
