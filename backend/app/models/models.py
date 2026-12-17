@@ -982,17 +982,43 @@ class Proveidor(Base):
     )
     codi: Mapped[str] = mapped_column(String(20), nullable=False)
     rao_social: Mapped[str] = mapped_column(String(200), nullable=False)
+    nom_comercial: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
     nif: Mapped[str] = mapped_column(String(20), nullable=False)
     telefon: Mapped[Optional[str]] = mapped_column(String(30))
+    telefon_secundari: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
     email: Mapped[Optional[str]] = mapped_column(String(200))
+    adreca_fiscal: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    codi_postal: Mapped[Optional[str]] = mapped_column(String(15), nullable=True)
+    poblacio: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    provincia: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    web: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    persona_contacte: Mapped[Optional[str]] = mapped_column(String(150), nullable=True)
+    dades_contacte: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     especialitat: Mapped[str] = mapped_column(
         String(50), default="MATERIALS", server_default="MATERIALS"
+    )
+    condicions_pagament: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    dies_pagament: Mapped[Optional[int]] = mapped_column(Integer, default=30, server_default=text("30"))
+    descompte_general_percent: Mapped[float] = mapped_column(
+        Numeric(5, 2), default=0.00, server_default=text("0.00")
+    )
+    percentatge_retencio_garantia: Mapped[float] = mapped_column(
+        Numeric(5, 2), default=0.00, server_default=text("0.00")
     )
     es_recc: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     aplica_isp_defecte: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=text("false")
     )
     iban_xifrat_simetric: Mapped[Optional[str]] = mapped_column(Text)
+    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    pendent_revisio: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false")
+    )
+    origen_alta: Mapped[str] = mapped_column(
+        String(30), default="MANUAL", server_default="MANUAL"
+    )
+    revisat_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    revisat_per_nom: Mapped[Optional[str]] = mapped_column(String(150), nullable=True)
     actiu: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -1000,6 +1026,94 @@ class Proveidor(Base):
         server_default=text("now()"),
     )
     updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        server_default=text("now()"),
+    )
+
+
+class DevolucioProveidor(Base):
+    """Registre de devolucions de material/defectuosos a proveïdors amb seguiment d'abonament."""
+
+    __tablename__ = "devolucions_proveidor"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    empresa_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("empreses.id", ondelete="CASCADE"), nullable=False
+    )
+    proveidor_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("proveidors.id", ondelete="CASCADE"), nullable=False
+    )
+    albara_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("albarans_proveidor.id", ondelete="SET NULL"), nullable=True
+    )
+    article_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("articles.id", ondelete="SET NULL"), nullable=True
+    )
+    numero_devolucio: Mapped[str] = mapped_column(String(60), nullable=False)
+    data_devolucio: Mapped[date] = mapped_column(
+        Date, default=date.today, server_default=text("CURRENT_DATE")
+    )
+    descripcio: Mapped[str] = mapped_column(String(300), nullable=False)
+    quantitat: Mapped[float] = mapped_column(
+        Numeric(12, 3), default=1.000, server_default=text("1.000")
+    )
+    import_eur: Mapped[float] = mapped_column(
+        Numeric(12, 2), default=0.00, server_default=text("0.00")
+    )
+    motiu: Mapped[str] = mapped_column(
+        String(50), default="DEFECTUOS", server_default="DEFECTUOS"
+    )
+    estat: Mapped[str] = mapped_column(
+        String(30), default="PENDENT_ABONAMENT", server_default="PENDENT_ABONAMENT"
+    )
+    numero_abonament: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    descomptat_estoc: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false")
+    )
+    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    usuari_nom: Mapped[Optional[str]] = mapped_column(String(150), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        server_default=text("now()"),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        server_default=text("now()"),
+    )
+
+
+class NotaProveidor(Base):
+    """Bitàcora cronològica de notes i comentaris interns per a cada proveïdor."""
+
+    __tablename__ = "notes_proveidor"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    empresa_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("empreses.id", ondelete="CASCADE"), nullable=False
+    )
+    proveidor_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("proveidors.id", ondelete="CASCADE"), nullable=False
+    )
+    tipus: Mapped[str] = mapped_column(
+        String(30), default="GENERAL", server_default="GENERAL"
+    )
+    contingut: Mapped[str] = mapped_column(Text, nullable=False)
+    autor_nom: Mapped[Optional[str]] = mapped_column(String(150), nullable=True)
+    autor_rol: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),
         server_default=text("now()"),
@@ -2391,6 +2505,10 @@ class AlbaraProveidor(Base):
     estat: Mapped[str] = mapped_column(
         String(30), default="PENDENT_AUDITORIA", server_default="PENDENT_AUDITORIA"
     )
+    import_total: Mapped[float] = mapped_column(
+        Numeric(12, 2), default=0.00, server_default=text("0.00")
+    )
+    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     fitxer_path: Mapped[Optional[str]] = mapped_column(String(500))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

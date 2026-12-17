@@ -63,6 +63,16 @@ class SubagentAuditoriaMarge(BaseSubagent):
             "diners",
             "facturacio",
             "facturació",
+            "gasto",
+            "despesa",
+            "compres",
+            "proveïdor",
+            "proveidor",
+            "proveïdors",
+            "proveidors",
+            "abonament",
+            "devolució",
+            "devolucio",
         ]
         return any(k in q for k in paraules_clau)
 
@@ -93,6 +103,13 @@ class SubagentAuditoriaMarge(BaseSubagent):
         if tool_name == "detect_margin_leak":
             return await self.tool_detect_margin_leak(
                 db, empresa_id, args.get("codi_ot") or args.get("ordre_treball_id")
+            )
+        if tool_name == "get_supplier_spending":
+            return await self.tool_get_supplier_spending(
+                db,
+                empresa_id,
+                proveidor_nom=args.get("proveidor_nom"),
+                limit=int(args.get("limit", 15)),
             )
         return {"error": f"Eina no suportada pel subagent financer: {tool_name}"}
 
@@ -350,6 +367,106 @@ class SubagentAuditoriaMarge(BaseSubagent):
             "cost_materials_consumit_pvp": round(cost_materials_esperat, 2),
             "facturat_real": round(facturat_real, 2),
             "diner_no_facturat": diferencia,
+            "missatge": missatge,
+        }
+
+    async def tool_get_supplier_spending(
+        self,
+        db: AsyncSession,
+        empresa_id: uuid.UUID,
+        proveidor_nom: Optional[str] = None,
+        limit: int = 15,
+    ) -> dict:
+        """Audita la despesa mensual, anual, total, pagaments pendents i devolucions de proveïdors (BOSS Only)."""
+        terme = (proveidor_nom or "").strip().lower()
+        raw_provs = await self.read_sovereign_category(db, empresa_id, "proveidors")
+
+        files: List[Dict[str, Any]] = []
+        tot_mes = 0.0
+        tot_any = 0.0
+        tot_hist = 0.0
+        tot_pendent = 0.0
+        tot_dev = 0.0
+        tot_dev_pend = 0.0
+
+        for p in raw_provs:
+            if not isinstance(p, dict):
+                continue
+            if str(p.get("id") or "").startswith("bec_pend_"):
+                continue
+            if terme:
+                haystack = " ".join(
+                    str(p.get(k) or "") for k in ("codi", "rao_social", "nom_comercial", "nif")
+                ).lower()
+                if terme not in haystack:
+                    continue
+
+            ec_raw = p.get("resum_economic")
+            ec: Dict[str, Any] = ec_raw if isinstance(ec_raw, dict) else {}
+            g_mes = round(float(ec.get("gasto_mensual_eur") or 0.0), 2)
+            g_any = round(float(ec.get("gasto_anual_eur") or 0.0), 2)
+            g_tot = round(float(ec.get("gasto_total_eur") or 0.0), 2)
+            pend = round(float(ec.get("pendent_pagament_eur") or 0.0), 2)
+            dev_tot = round(float(ec.get("total_devolucions_eur") or 0.0), 2)
+            dev_pend = round(float(ec.get("devolucions_pendents_eur") or 0.0), 2)
+
+            tot_mes += g_mes
+            tot_any += g_any
+            tot_hist += g_tot
+            tot_pendent += pend
+            tot_dev += dev_tot
+            tot_dev_pend += dev_pend
+
+            entry: Dict[str, Any] = {
+                "codi": p.get("codi"),
+                "rao_social": p.get("rao_social"),
+                "nif": p.get("nif"),
+                "especialitat": p.get("especialitat"),
+                "gasto_mensual_eur": g_mes,
+                "gasto_anual_eur": g_any,
+                "gasto_total_eur": g_tot,
+                "pendent_pagament_eur": pend,
+                "albarans_pendents_facturar_eur": round(
+                    float(ec.get("albarans_pendents_facturar_eur") or 0.0), 2
+                ),
+                "total_devolucions_eur": dev_tot,
+                "devolucions_pendents_eur": dev_pend,
+                "ultim_albara": p.get("ultim_albara"),
+                "num_albarans": int(ec.get("num_albarans") or len(p.get("albarans") or [])),
+                "num_factures": int(ec.get("num_factures") or 0),
+                "condicions_pagament": p.get("condicions_pagament"),
+                "estat_cae": p.get("estat_cae"),
+            }
+            if terme and isinstance(ec.get("evolucio_mensual"), list):
+                entry["evolucio_mensual"] = ec["evolucio_mensual"]
+            files.append(entry)
+
+        files.sort(key=lambda x: x["gasto_total_eur"], reverse=True)
+        files = files[:limit]
+
+        if not files:
+            return {
+                "trobat": False,
+                "proveidors": [],
+                "missatge": "No s'han trobat dades de despesa de proveïdors per al criteri indicat.",
+            }
+
+        missatge = (
+            f"Comptabilitat de proveïdors ({len(files)} registre(s)): "
+            f"despesa mensual {tot_mes:.2f}€, anual {tot_any:.2f}€, total acumulat {tot_hist:.2f}€, "
+            f"pendent de pagament {tot_pendent:.2f}€ i devolucions {tot_dev:.2f}€ "
+            f"(pendents d'abonament: {tot_dev_pend:.2f}€)."
+        )
+        return {
+            "trobat": True,
+            "total_proveidors": len(files),
+            "gasto_mensual_total_eur": round(tot_mes, 2),
+            "gasto_anual_total_eur": round(tot_any, 2),
+            "gasto_total_eur": round(tot_hist, 2),
+            "pendent_pagament_total_eur": round(tot_pendent, 2),
+            "devolucions_total_eur": round(tot_dev, 2),
+            "devolucions_pendents_eur": round(tot_dev_pend, 2),
+            "proveidors": files,
             "missatge": missatge,
         }
 

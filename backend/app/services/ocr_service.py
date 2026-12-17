@@ -3170,9 +3170,16 @@ async def processar_ocr_proveidor(
         "confidence": 0.0,
         "nif": None,
         "rao_social": None,
+        "nom_comercial": None,
         "adreca": None,
+        "codi_postal": None,
+        "poblacio": None,
+        "provincia": None,
         "telefon": None,
         "email": None,
+        "web": None,
+        "persona_contacte": None,
+        "iban": None,
     }
 
     if text:
@@ -3182,13 +3189,21 @@ async def processar_ocr_proveidor(
         if nif_m:
             resultat["nif"] = nif_m.group(0).replace(" ", "")
 
-        tel_m = re.search(r"\b(?:\+34\s*)?[689][0-9]{8}\b", text)
+        tel_m = re.search(r"\b(?:\+34\s*)?[6789][0-9]{2}[\s.\-]?[0-9]{2,3}[\s.\-]?[0-9]{2,3}[\s.\-]?[0-9]{0,2}\b", text)
         if tel_m:
-            resultat["telefon"] = tel_m.group(0)
+            resultat["telefon"] = tel_m.group(0).strip()
 
         email_m = re.search(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b", text)
         if email_m:
             resultat["email"] = email_m.group(0)
+
+        web_m = re.search(r"\b(?:https?://|www\.)[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[^\s]*)?", text, re.IGNORECASE)
+        if web_m:
+            resultat["web"] = web_m.group(0)
+
+        iban_m = re.search(r"\bES\d{2}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{2}[\s-]?\d{10}\b", text.upper())
+        if iban_m:
+            resultat["iban"] = iban_m.group(0).replace(" ", "").replace("-", "")
 
         prov_m = re.search(r"(?:Raó Social|Rao Social|Proveïdor|Distribució|Companyia)[\s:]*([^(\n\r]+)", text, re.IGNORECASE)
         if prov_m:
@@ -3202,23 +3217,46 @@ async def processar_ocr_proveidor(
         if adreca_m:
             resultat["adreca"] = adreca_m.group(1).strip()
 
+        from app.services.pressupost_service import parsejar_adreca_fiscal
+
+        parsed_adr = parsejar_adreca_fiscal(resultat["adreca"], None, None, None)
+        if parsed_adr.get("codi_postal"):
+            resultat["codi_postal"] = parsed_adr["codi_postal"]
+        if parsed_adr.get("poblacio"):
+            resultat["poblacio"] = parsed_adr["poblacio"]
+        if parsed_adr.get("provincia"):
+            resultat["provincia"] = parsed_adr["provincia"]
+
     llm_mode: Optional[str] = None
-    if (not resultat["nif"] or not resultat["rao_social"]) and node_ia_url:
+    if (not resultat["nif"] or not resultat["rao_social"] or not resultat["iban"]) and node_ia_url:
         prompt = (
             "Extractor OCR fiscal de proveïdor. Retorna NOMÉS JSON minificat en 1 línia sense ``` ometent claus null: "
-            "nif, rao_social, adreca, telefon, email."
+            "nif, rao_social, nom_comercial, adreca, codi_postal, poblacio, provincia, telefon, email, web, persona_contacte, iban."
         )
         ai_res, llm_mode = await _invocar_llm_ocr_estrategic(
             prompt_sistema=prompt,
             bundle=bundle,
             file_bytes=file_bytes,
-            max_tokens=300,
+            max_tokens=360,
             node_ia_url=node_ia_url,
             vault_token=vault_token,
             validator=lambda d: bool(d.get("nif") or d.get("rao_social")),
         )
         if ai_res:
-            for k in ("nif", "rao_social", "adreca", "telefon", "email"):
+            for k in (
+                "nif",
+                "rao_social",
+                "nom_comercial",
+                "adreca",
+                "codi_postal",
+                "poblacio",
+                "provincia",
+                "telefon",
+                "email",
+                "web",
+                "persona_contacte",
+                "iban",
+            ):
                 if ai_res.get(k) and not resultat.get(k):
                     resultat[k] = ai_res[k]
 

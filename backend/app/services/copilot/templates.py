@@ -168,7 +168,7 @@ def build_default_skills_bundle(vertical: str) -> List[Tuple[SkillFrontmatter, s
         (
             "subagent_logistica_estoc",
             ["BOSS", "ADMIN", "ENGINYER", "SECRETARIA", "OPERARI", "CAP_DE_COLLA", "CAP_DE_MAGATZEM"],
-            "Estoc de material i d'eines, eines actives en curs avui, alertes de mínims, moviments, comandes i albarans de proveïdors.",
+            "Estoc de material i d'eines, eines actives en curs avui, alertes de mínims, moviments, comandes, fitxes de proveïdors, CAE/pòlissa RC, proveïdors pendents de revisar d'OCR, albarans i devolucions.",
             "Agenda d'ordres de treball («feines actives»), vehicles, marges financers, garanties o OCR d'imatges.",
             (
                 "# Logística i estoc\n\n"
@@ -205,7 +205,7 @@ def build_default_skills_bundle(vertical: str) -> List[Tuple[SkillFrontmatter, s
         (
             "subagent_auditoria_marge",
             ["BOSS", "ADMIN"],
-            "Factures pendents de cobrar, prefactures, factures de proveïdors pendents, treballs no facturats i desviacions de marge.",
+            "Factures pendents de cobrar, prefactures, factures de proveïdors pendents, despesa mensual/anual/total de proveïdors, devolucions/abonaments, treballs no facturats i desviacions de marge.",
             "RESTRINGIT A DIRECCIÓ (BOSS/ADMIN). Mai activar per operaris ni enginyers.",
             (
                 "# Auditoria financera i marge\n\n"

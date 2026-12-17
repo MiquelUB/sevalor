@@ -1381,19 +1381,26 @@ async def _resoldre_o_crear_proveidor_albara(
     empresa_id: uuid.UUID,
     prov_ocr: ProveidorOcr,
 ) -> Proveidor:
-    """Cerca o dona d'alta automàticament el proveïdor d'un albarà OCR amb IBAN i dades de contacte."""
+    """Cerca o dona d'alta automàticament el proveïdor d'un albarà OCR amb IBAN, adreça i estat pendent de revisió."""
+    from app.services.pressupost_service import parsejar_adreca_fiscal
+
     iban_net = (prov_ocr.iban or "").replace(" ", "").replace("-", "").upper() or None
     tel_net = (prov_ocr.telefon or "").strip() or None
     email_net = (prov_ocr.email or "").strip().lower() or None
     nif_net = (prov_ocr.nif or "").strip().upper()
-    nom_net = (prov_ocr.nom or "").strip()
+    nom_net = (prov_ocr.nom or "").strip() or "Proveïdor per revisar"
+    adr_net = (prov_ocr.adreca or "").strip() or None
+    parsed_adr = parsejar_adreca_fiscal(adr_net, None, None, None)
+
+    conds = [func.lower(Proveidor.rao_social) == nom_net.lower()]
+    if nif_net and nif_net not in ("B00000000", "000000000"):
+        conds.insert(0, Proveidor.nif == nif_net)
+    elif nif_net:
+        conds.append(Proveidor.nif == nif_net)
 
     stmt_prov = select(Proveidor).where(
         Proveidor.empresa_id == empresa_id,
-        or_(
-            Proveidor.nif == nif_net,
-            func.lower(Proveidor.rao_social) == nom_net.lower(),
-        ),
+        or_(*conds),
     )
     prov = (await db.execute(stmt_prov)).scalars().first()
     if not prov:
@@ -1402,11 +1409,17 @@ async def _resoldre_o_crear_proveidor_albara(
             empresa_id=empresa_id,
             codi=codi_prov_auto,
             rao_social=nom_net,
-            nif=nif_net,
+            nif=nif_net or "B00000000",
             telefon=tel_net,
             email=email_net,
+            adreca_fiscal=adr_net,
+            codi_postal=parsed_adr["codi_postal"],
+            poblacio=parsed_adr["poblacio"],
+            provincia=parsed_adr["provincia"],
             iban_xifrat_simetric=iban_net,
             especialitat="MATERIALS",
+            pendent_revisio=True,
+            origen_alta="OCR_MAGATZEM",
         )
         db.add(prov)
         await db.flush()
@@ -1415,6 +1428,14 @@ async def _resoldre_o_crear_proveidor_albara(
             prov.telefon = tel_net
         if email_net and not prov.email:
             prov.email = email_net
+        if adr_net and not prov.adreca_fiscal:
+            prov.adreca_fiscal = adr_net
+            if not prov.codi_postal and parsed_adr["codi_postal"]:
+                prov.codi_postal = parsed_adr["codi_postal"]
+            if not prov.poblacio and parsed_adr["poblacio"]:
+                prov.poblacio = parsed_adr["poblacio"]
+            if not prov.provincia and parsed_adr["provincia"]:
+                prov.provincia = parsed_adr["provincia"]
         if iban_net and not prov.iban_xifrat_simetric:
             prov.iban_xifrat_simetric = iban_net
         await db.flush()
@@ -1764,22 +1785,16 @@ async def confirmar_document(
         await db.commit()
 
         try:
-            ruta_sobirana_proveidor = await SovereignStorageGateway.desar_entitat_json(
+            from app.services.proveidors_service import sincronitzar_fitxa_proveidor_disc
+
+            ruta_sync = await sincronitzar_fitxa_proveidor_disc(
                 db=db,
                 empresa_id=empresa_id,
-                categoria="proveidors",
-                item_id=str(prov.id),
-                dades={
-                    "id": str(prov.id),
-                    "codi": prov.codi,
-                    "rao_social": prov.rao_social,
-                    "nif": prov.nif,
-                    "telefon": prov.telefon,
-                    "email": prov.email,
-                    "iban": prov.iban_xifrat_simetric,
-                    "adreca": payload.proveidor.adreca or "",
-                },
+                prov=prov,
+                rol=rol_usuari,
             )
+            if ruta_sync:
+                ruta_sobirana_proveidor = ruta_sync
             await SovereignStorageGateway.desar_entitat_json(
                 db=db,
                 empresa_id=empresa_id,
@@ -1788,6 +1803,7 @@ async def confirmar_document(
                 dades={
                     "id": str(factura.id),
                     "proveidor_id": str(prov.id),
+                    "proveidor_nom": prov.rao_social,
                     "numero_factura": factura.numero_factura,
                     "data_factura": factura.data_factura.isoformat(),
                     "base_imposable": float(factura.base_imposable),
@@ -1877,12 +1893,22 @@ async def confirmar_document(
             albara_id_exclos=albara_existent.id if albara_existent else None,
         )
 
+        import_total_albara = round(
+            sum(
+                (float(lin.quantitat or 0.0) * float(lin.preu or 0.0))
+                * (1.0 - (max(0.0, min(100.0, float(lin.descompte_percent or 0.0))) / 100.0))
+                for lin in payload.linies
+            ),
+            2,
+        )
+
         articles_afectats: List[Article] = []
         if albara_existent is not None:
             albara_existent.proveidor_id = prov.id
             albara_existent.numero_albara = payload.numero_document
             albara_existent.data_albara = payload.data_document
             albara_existent.estat = "CONSOLIDAT"
+            albara_existent.import_total = import_total_albara
             nou_albara = albara_existent
         else:
             nou_albara = AlbaraProveidor(
@@ -1891,6 +1917,7 @@ async def confirmar_document(
                 numero_albara=payload.numero_document,
                 data_albara=payload.data_document,
                 estat="CONSOLIDAT",
+                import_total=import_total_albara,
             )
             db.add(nou_albara)
 
@@ -1908,24 +1935,17 @@ async def confirmar_document(
 
         try:
             from app.core.db import set_tenant_context
+            from app.services.proveidors_service import sincronitzar_fitxa_proveidor_disc
 
             await set_tenant_context(db, str(empresa_id), role=rol_usuari)
-            ruta_sobirana_proveidor = await SovereignStorageGateway.desar_entitat_json(
+            ruta_sync = await sincronitzar_fitxa_proveidor_disc(
                 db=db,
                 empresa_id=empresa_id,
-                categoria="proveidors",
-                item_id=str(prov.id),
-                dades={
-                    "id": str(prov.id),
-                    "codi": prov.codi,
-                    "rao_social": prov.rao_social,
-                    "nif": prov.nif,
-                    "telefon": prov.telefon,
-                    "email": prov.email,
-                    "iban": prov.iban_xifrat_simetric,
-                    "adreca": payload.proveidor.adreca or "",
-                },
+                prov=prov,
+                rol=rol_usuari,
             )
+            if ruta_sync:
+                ruta_sobirana_proveidor = ruta_sync
             await SovereignStorageGateway.desar_entitat_json(
                 db=db,
                 empresa_id=empresa_id,
@@ -1934,9 +1954,11 @@ async def confirmar_document(
                 dades={
                     "id": str(nou_albara.id),
                     "proveidor_id": str(prov.id),
+                    "proveidor_nom": prov.rao_social,
                     "numero_albara": nou_albara.numero_albara,
                     "data_albara": nou_albara.data_albara.isoformat(),
                     "estat": "CONSOLIDAT",
+                    "import_total": import_total_albara,
                     "linies": [lin.model_dump() for lin in payload.linies],
                 },
             )
@@ -1987,12 +2009,21 @@ async def desar_albara_pendent_auditoria(
             detail="Albarà ja pujat. Aquest document ja consta al sistema per aquest proveïdor.",
         )
 
+    import_total_pend = round(
+        sum(
+            (float(lin.quantitat or 0.0) * float(lin.preu or 0.0))
+            * (1.0 - (max(0.0, min(100.0, float(lin.descompte_percent or 0.0))) / 100.0))
+            for lin in payload.linies
+        ),
+        2,
+    )
     nou_albara = AlbaraProveidor(
         empresa_id=empresa_id,
         proveidor_id=prov.id,
         numero_albara=payload.numero_document,
         data_albara=payload.data_document,
         estat="PENDENT_AUDITORIA",
+        import_total=import_total_pend,
     )
     db.add(nou_albara)
     await db.flush()
@@ -2007,10 +2038,12 @@ async def desar_albara_pendent_auditoria(
             dades={
                 "id": str(nou_albara.id),
                 "proveidor_id": str(prov.id),
+                "proveidor_nom": prov.rao_social,
                 "proveidor": payload.proveidor.model_dump(),
                 "numero_albara": nou_albara.numero_albara,
                 "data_albara": nou_albara.data_albara.isoformat(),
                 "estat": "PENDENT_AUDITORIA",
+                "import_total": import_total_pend,
                 "linies": [lin.model_dump() for lin in payload.linies],
             },
         )
@@ -2019,6 +2052,12 @@ async def desar_albara_pendent_auditoria(
         logger.warning("No s'ha pogut desar esborrany JSON albarà pendent %s: %s", nou_albara.id, exc)
 
     await db.commit()
+    try:
+        from app.services.proveidors_service import sincronitzar_fitxa_proveidor_disc
+
+        await sincronitzar_fitxa_proveidor_disc(db, empresa_id, prov)
+    except Exception:
+        pass
     return {
         "id": str(nou_albara.id),
         "estat": nou_albara.estat,

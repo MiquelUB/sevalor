@@ -306,27 +306,88 @@ async def _collect_contractes(db: AsyncSession, emp_id: uuid.UUID) -> List[Tuple
 
 
 async def _collect_proveidors(db: AsyncSession, emp_id: uuid.UUID) -> List[Tuple[str, Dict[str, Any]]]:
+    from collections import defaultdict
+
+    from app.models.models import DevolucioProveidor, DocumentCAERC, NotaProveidor
+    from app.services.proveidors_service import construir_payload_sobirana_proveidor
+
     rows = (await db.execute(select(Proveidor).where(Proveidor.empresa_id == emp_id))).scalars().all()
-    return [
-        (
-            str(p.id),
-            {
-                "id": str(p.id),
-                "empresa_id": str(emp_id),
-                "codi": p.codi,
-                "rao_social": p.rao_social,
-                "nif": p.nif,
-                "telefon": p.telefon,
-                "email": p.email,
-                "especialitat": p.especialitat,
-                "es_recc": bool(p.es_recc),
-                "aplica_isp_defecte": bool(p.aplica_isp_defecte),
-                "actiu": bool(p.actiu) if p.actiu is not None else True,
-                "created_at": _iso(p.created_at),
-            },
+    if not rows:
+        return []
+
+    docs_by: Dict[uuid.UUID, List[DocumentCAERC]] = defaultdict(list)
+    for d in (
+        await db.execute(select(DocumentCAERC).where(DocumentCAERC.empresa_id == emp_id))
+    ).scalars().all():
+        docs_by[d.proveidor_id].append(d)
+
+    albs_by: Dict[uuid.UUID, List[AlbaraProveidor]] = defaultdict(list)
+    for a in (
+        await db.execute(
+            select(AlbaraProveidor)
+            .where(AlbaraProveidor.empresa_id == emp_id)
+            .order_by(AlbaraProveidor.data_albara.desc())
         )
-        for p in rows
-    ]
+    ).scalars().all():
+        albs_by[a.proveidor_id].append(a)
+
+    facs_by: Dict[uuid.UUID, List[FacturaProveidor]] = defaultdict(list)
+    try:
+        for f in (
+            await db.execute(
+                select(FacturaProveidor)
+                .where(FacturaProveidor.empresa_id == emp_id)
+                .order_by(FacturaProveidor.data_factura.desc())
+            )
+        ).scalars().all():
+            facs_by[f.proveidor_id].append(f)
+    except Exception:
+        pass
+
+    devs_by: Dict[uuid.UUID, List[DevolucioProveidor]] = defaultdict(list)
+    for dev in (
+        await db.execute(
+            select(DevolucioProveidor)
+            .where(DevolucioProveidor.empresa_id == emp_id)
+            .order_by(DevolucioProveidor.data_devolucio.desc())
+        )
+    ).scalars().all():
+        devs_by[dev.proveidor_id].append(dev)
+
+    notes_by: Dict[uuid.UUID, List[NotaProveidor]] = defaultdict(list)
+    for n in (
+        await db.execute(
+            select(NotaProveidor)
+            .where(NotaProveidor.empresa_id == emp_id)
+            .order_by(NotaProveidor.created_at.desc())
+        )
+    ).scalars().all():
+        notes_by[n.proveidor_id].append(n)
+
+    arts_by: Dict[uuid.UUID, List[Article]] = defaultdict(list)
+    for art in (
+        await db.execute(
+            select(Article).where(Article.empresa_id == emp_id, Article.proveidor_id.is_not(None))
+        )
+    ).scalars().all():
+        if art.proveidor_id:
+            arts_by[art.proveidor_id].append(art)
+
+    items: List[Tuple[str, Dict[str, Any]]] = []
+    for p in rows:
+        payload = await construir_payload_sobirana_proveidor(
+            db,
+            emp_id,
+            p,
+            docs_cae=docs_by.get(p.id, []),
+            albarans=albs_by.get(p.id, []),
+            factures=facs_by.get(p.id, []),
+            devolucions=devs_by.get(p.id, []),
+            notes_hist=notes_by.get(p.id, []),
+            articles=arts_by.get(p.id, []),
+        )
+        items.append((str(p.id), payload))
+    return items
 
 
 async def _collect_magatzem_articles(
@@ -495,6 +556,8 @@ async def _collect_albarans(db: AsyncSession, emp_id: uuid.UUID) -> List[Tuple[s
                 "numero_albara": a.numero_albara,
                 "data_albara": _iso(a.data_albara),
                 "estat": a.estat,
+                "import_total": _num(a.import_total, 0.0),
+                "notes": a.notes,
                 "fitxer_path": a.fitxer_path,
                 "created_at": _iso(a.created_at),
             },

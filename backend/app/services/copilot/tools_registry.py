@@ -152,9 +152,31 @@ class GetSupplierDocsArgs(_StrictToolArgs):
     tipus: Optional[str] = Field(
         default=None,
         max_length=40,
-        description="Tipus de document opcional ('albara' o 'factura')",
+        description="Tipus de document opcional ('albara', 'factura' o 'devolucio')",
     )
     limit: int = Field(default=5, ge=1, le=20, description="Nombre màxim de documents")
+
+
+class GetSupplierInfoArgs(_StrictToolArgs):
+    proveidor_nom: Optional[str] = Field(
+        default=None,
+        max_length=160,
+        description="Nom, nom comercial, NIF o codi PRV del proveïdor (buit per llistar proveïdors)",
+    )
+    nomes_pendents_revisio: bool = Field(
+        default=False,
+        description="True per filtrar només proveïdors creats per OCR pendents de revisió",
+    )
+    nomes_cae_caducat: bool = Field(
+        default=False,
+        description="True per filtrar proveïdors amb documentació CAE/RC caducada o imminent",
+    )
+    especialitat: Optional[str] = Field(
+        default=None,
+        max_length=40,
+        description="Filtre opcional d'especialitat ('MATERIALS', 'MAQUINARIA', 'SUBCONTRACTA', 'SERVEIS')",
+    )
+    limit: int = Field(default=10, ge=1, le=30, description="Nombre màxim de proveïdors a retornar")
 
 
 # ── 3. Flota i Desplaçaments ─────────────────────────────────────────────────
@@ -214,6 +236,15 @@ class DetectMarginLeakArgs(_StrictToolArgs):
         max_length=64,
         description="Codi opcional d'una OT concreta (buit audita totes les obres amb auditoria)",
     )
+
+
+class GetSupplierSpendingArgs(_StrictToolArgs):
+    proveidor_nom: Optional[str] = Field(
+        default=None,
+        max_length=160,
+        description="Nom, NIF o codi del proveïdor (buit per consultar rànquing i despesa total de proveïdors)",
+    )
+    limit: int = Field(default=15, ge=1, le=30, description="Nombre màxim de proveïdors al resum")
 
 
 # ── 5. OCR i Digitalització (Zero fitxer_path al LLM!) ───────────────────────
@@ -407,9 +438,20 @@ TOOL_REGISTRY: Dict[str, ToolSpec] = {
     "get_supplier_docs": ToolSpec(
         name="get_supplier_docs",
         subagent_id="subagent_logistica_estoc",
-        description="Consulta albarans o factures de proveïdors registrats al disc de l'empresa.",
+        description="Consulta albarans, factures o devolucions de proveïdors registrats al disc de l'empresa.",
         args_model=GetSupplierDocsArgs,
         handler_method="tool_get_supplier_docs",
+        allowed_roles=ROLES_GESTIO_I_CAMP,
+    ),
+    "get_supplier_info": ToolSpec(
+        name="get_supplier_info",
+        subagent_id="subagent_logistica_estoc",
+        description=(
+            "Consulta la fitxa 360 d'un proveïdor o llista proveïdors: contacte, adreça, pendents de revisar d'OCR, "
+            "estat CAE/pòlissa RC, últim albarà, devolucions, notes/comentaris i (per Direcció) despesa mensual/anual/total."
+        ),
+        args_model=GetSupplierInfoArgs,
+        handler_method="tool_get_supplier_info",
         allowed_roles=ROLES_GESTIO_I_CAMP,
     ),
     # 3. Flota i Desplaçaments
@@ -492,6 +534,17 @@ TOOL_REGISTRY: Dict[str, ToolSpec] = {
         description="Detecta fuites de marge o mermes operatives en una OT o al conjunt d'obres (exclusiu Direcció).",
         args_model=DetectMarginLeakArgs,
         handler_method="tool_detect_margin_leak",
+        allowed_roles=ROLES_BOSS_ONLY,
+    ),
+    "get_supplier_spending": ToolSpec(
+        name="get_supplier_spending",
+        subagent_id="subagent_auditoria_marge",
+        description=(
+            "Audita la comptabilitat i despesa de proveïdors: gasto mensual, anual, total històric, "
+            "pendent de pagament, devolucions abonades/pendents i evolució mensual (exclusiu Direcció)."
+        ),
+        args_model=GetSupplierSpendingArgs,
+        handler_method="tool_get_supplier_spending",
         allowed_roles=ROLES_BOSS_ONLY,
     ),
     # 5. OCR i Digitalització (Zero fitxer_path)

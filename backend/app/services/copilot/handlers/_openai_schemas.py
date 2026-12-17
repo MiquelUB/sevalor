@@ -30,6 +30,7 @@ SCHEMA_REPLANIFICAR_OT: Dict[str, Any] = to_openai_tool(TOOL_REGISTRY["replanifi
 SCHEMA_GET_STOCK_MOVEMENTS: Dict[str, Any] = to_openai_tool(TOOL_REGISTRY["get_stock_movements"])
 SCHEMA_GET_LOW_STOCK_ALERTS: Dict[str, Any] = to_openai_tool(TOOL_REGISTRY["get_low_stock_alerts"])
 SCHEMA_GET_SUPPLIER_DOCS: Dict[str, Any] = to_openai_tool(TOOL_REGISTRY["get_supplier_docs"])
+SCHEMA_GET_SUPPLIER_INFO: Dict[str, Any] = to_openai_tool(TOOL_REGISTRY["get_supplier_info"])
 SCHEMAS_LOGISTICA_ESTOC: List[Dict[str, Any]] = get_openai_tools_for_subagent(
     "subagent_logistica_estoc"
 )
@@ -56,6 +57,9 @@ SCHEMAS_FLOTA_DESPATX: List[Dict[str, Any]] = get_openai_tools_for_subagent(
 SCHEMA_GET_UNBILLED_MONEY: Dict[str, Any] = to_openai_tool(TOOL_REGISTRY["get_unbilled_money"])
 SCHEMA_RECONCILE_POST_OBRA: Dict[str, Any] = to_openai_tool(TOOL_REGISTRY["reconcile_post_obra"])
 SCHEMA_DETECT_MARGIN_LEAK: Dict[str, Any] = to_openai_tool(TOOL_REGISTRY["detect_margin_leak"])
+SCHEMA_GET_SUPPLIER_SPENDING: Dict[str, Any] = to_openai_tool(
+    TOOL_REGISTRY["get_supplier_spending"]
+)
 SCHEMAS_AUDITORIA_MARGE: List[Dict[str, Any]] = get_openai_tools_for_subagent(
     "subagent_auditoria_marge"
 )

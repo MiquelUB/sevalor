@@ -1,18 +1,41 @@
 import logging
+import mimetypes
 import uuid
+from collections import defaultdict
 from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import filetype
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_db_with_tenant_context
 from app.core.security import get_current_user_claims, require_roles
-from app.models.models import DocumentCAERC, Proveidor, RegistreEsdevenimentsSIF
+from app.models.models import (
+    AlbaraProveidor,
+    Article,
+    DevolucioProveidor,
+    DocumentCAERC,
+    EstocMagatzem,
+    FacturaProveidor,
+    Magatzem,
+    MovimentEstoc,
+    NotaProveidor,
+    Proveidor,
+    RegistreEsdevenimentsSIF,
+)
 from app.services.codis_service import generar_seguent_codi
+from app.services.pressupost_service import parsejar_adreca_fiscal
+from app.services.proveidors_service import (
+    calcular_comptabilitat_proveidor,
+    calcular_estat_cae_docs,
+    detectar_camps_incomplets,
+    estimar_imports_albarans,
+    sincronitzar_fitxa_proveidor_disc,
+)
 from app.services.sovereign_storage import SovereignStorageGateway
 
 logger = logging.getLogger("sevalor.proveidors")
@@ -22,6 +45,10 @@ router = APIRouter(
     tags=["Gestió Proveïdors"],
     dependencies=[Depends(require_roles(["BOSS", "SECRETARIA", "ENGINYER"]))],
 )
+
+MOTIUS_DEVOLUCIO_VALIDS = {"DEFECTUOS", "ERROR_COMANDA", "SOBRANT_OBRA", "GARANTIA", "ALTRE"}
+ESTATS_DEVOLUCIO_VALIDS = {"PENDENT_ABONAMENT", "ABONADA", "SUBSTITUIDA", "REBUTJADA"}
+TIPUS_NOTES_VALIDS = {"GENERAL", "INCIDENCIA", "COMERCIAL", "COMPTABILITAT", "CAE"}
 
 
 def _resolve_emp_uuid(request: Request, claims: Optional[dict[str, Any]] = None) -> uuid.UUID:
@@ -38,34 +65,124 @@ def _resolve_emp_uuid(request: Request, claims: Optional[dict[str, Any]] = None)
         raise HTTPException(status_code=400, detail="Identificador d'empresa invàlid") from exc
 
 
+def _resolve_actor_name(claims: Optional[dict[str, Any]]) -> str:
+    if not claims:
+        return "Usuari Gestió"
+    return str(
+        claims.get("nom")
+        or claims.get("name")
+        or claims.get("email")
+        or claims.get("rol")
+        or "Usuari Gestió"
+    )[:150]
+
+
 class ProveidorCreate(BaseModel):
     codi: Optional[str] = Field(None, max_length=20)
-    rao_social: str = Field(..., max_length=200)
-    nif: str = Field(..., max_length=20)
+    rao_social: str = Field(..., min_length=1, max_length=200)
+    nom_comercial: Optional[str] = Field(None, max_length=200)
+    nif: str = Field(..., min_length=1, max_length=20)
     telefon: Optional[str] = Field(None, max_length=30)
+    telefon_secundari: Optional[str] = Field(None, max_length=30)
     email: Optional[str] = Field(None, max_length=200)
+    adreca_fiscal: Optional[str] = Field(None, max_length=500)
+    codi_postal: Optional[str] = Field(None, max_length=15)
+    poblacio: Optional[str] = Field(None, max_length=100)
+    provincia: Optional[str] = Field(None, max_length=100)
+    web: Optional[str] = Field(None, max_length=255)
+    persona_contacte: Optional[str] = Field(None, max_length=150)
+    dades_contacte: Optional[str] = Field(None, max_length=2000)
     especialitat: str = Field("MATERIALS", max_length=50)
+    condicions_pagament: Optional[str] = Field(None, max_length=100)
+    dies_pagament: Optional[int] = Field(30, ge=0, le=365)
+    descompte_general_percent: float = Field(0.0, ge=0.0, le=100.0)
+    percentatge_retencio_garantia: float = Field(0.0, ge=0.0, le=100.0)
     iban: Optional[str] = Field(None, max_length=34)
     es_recc: bool = False
     aplica_isp_defecte: bool = False
+    notes: Optional[str] = Field(None, max_length=4000)
+    actiu: Optional[bool] = True
+    marcar_revisat: Optional[bool] = False
 
 
-class ProveidorResponse(ProveidorCreate):
+class ProveidorResponse(BaseModel):
     id: uuid.UUID
     codi: str
-    actiu: bool
-    es_recc: bool
-    aplica_isp_defecte: bool
-    # Ofuscat per defecte: només últims 4 dígits (Spec 003: veto d'IBAN per Enginyer)
+    rao_social: str
+    nom_comercial: Optional[str] = None
+    nif: str
+    telefon: Optional[str] = None
+    telefon_secundari: Optional[str] = None
+    email: Optional[str] = None
+    adreca_fiscal: Optional[str] = None
+    codi_postal: Optional[str] = None
+    poblacio: Optional[str] = None
+    provincia: Optional[str] = None
+    web: Optional[str] = None
+    persona_contacte: Optional[str] = None
+    dades_contacte: Optional[str] = None
+    especialitat: str = "MATERIALS"
+    condicions_pagament: Optional[str] = None
+    dies_pagament: Optional[int] = None
+    descompte_general_percent: Optional[float] = None
+    percentatge_retencio_garantia: Optional[float] = None
+    iban: Optional[str] = None
     iban_ofuscat: Optional[str] = None
     iban_visible: Optional[str] = None
+    actiu: bool = True
+    es_recc: bool = False
+    aplica_isp_defecte: bool = False
+    notes: Optional[str] = None
+    pendent_revisio: bool = False
+    origen_alta: str = "MANUAL"
+    camps_incomplets: List[str] = Field(default_factory=list)
+    revisat_at: Optional[str] = None
+    revisat_per_nom: Optional[str] = None
     estat_cae: str = "SENSE_DOCUMENTS"
     dies_restants_cae: Optional[int] = None
     alerta_cae: str = "PENDENT"
     bloqueig_bec: bool = False
     detall_antifrau: Optional[Dict[str, Any]] = None
     volum_compres_eur: Optional[float] = None
-    retencio_salvaguarda_percent: float = 0.0
+    gasto_mensual_eur: Optional[float] = None
+    gasto_anual_eur: Optional[float] = None
+    gasto_total_eur: Optional[float] = None
+    pendent_pagament_eur: Optional[float] = None
+    total_devolucions_eur: Optional[float] = None
+    retencio_salvaguarda_percent: Optional[float] = None
+    ultim_albara_num: Optional[str] = None
+    ultim_albara_data: Optional[str] = None
+    ultim_albara_estat: Optional[str] = None
+    num_albarans: int = 0
+    num_factures: int = 0
+    num_devolucions: int = 0
+    num_notes: int = 0
+
+
+class ValidarRevisioRequest(BaseModel):
+    rao_social: Optional[str] = Field(None, max_length=200)
+    nom_comercial: Optional[str] = Field(None, max_length=200)
+    nif: Optional[str] = Field(None, max_length=20)
+    telefon: Optional[str] = Field(None, max_length=30)
+    telefon_secundari: Optional[str] = Field(None, max_length=30)
+    email: Optional[str] = Field(None, max_length=200)
+    adreca_fiscal: Optional[str] = Field(None, max_length=500)
+    codi_postal: Optional[str] = Field(None, max_length=15)
+    poblacio: Optional[str] = Field(None, max_length=100)
+    provincia: Optional[str] = Field(None, max_length=100)
+    web: Optional[str] = Field(None, max_length=255)
+    persona_contacte: Optional[str] = Field(None, max_length=150)
+    dades_contacte: Optional[str] = Field(None, max_length=2000)
+    especialitat: Optional[str] = Field(None, max_length=50)
+    condicions_pagament: Optional[str] = Field(None, max_length=100)
+    dies_pagament: Optional[int] = Field(None, ge=0, le=365)
+    descompte_general_percent: Optional[float] = Field(None, ge=0.0, le=100.0)
+    percentatge_retencio_garantia: Optional[float] = Field(None, ge=0.0, le=100.0)
+    es_recc: Optional[bool] = None
+    aplica_isp_defecte: Optional[bool] = None
+    iban: Optional[str] = Field(None, max_length=34)
+    notes: Optional[str] = Field(None, max_length=4000)
+    fusionar_amb_proveidor_id: Optional[uuid.UUID] = None
 
 
 class CanviIBANRequest(BaseModel):
@@ -91,10 +208,37 @@ class ProveidorIBANResponse(BaseModel):
     iban_xifrat_simetric: Optional[str]
 
 
+class DevolucioCreateRequest(BaseModel):
+    albara_id: Optional[uuid.UUID] = None
+    article_id: Optional[uuid.UUID] = None
+    data_devolucio: Optional[date] = None
+    descripcio: str = Field(..., min_length=2, max_length=300)
+    quantitat: float = Field(1.0, gt=0.0)
+    import_eur: float = Field(0.0, ge=0.0)
+    motiu: str = Field("DEFECTUOS", max_length=50)
+    estat: str = Field("PENDENT_ABONAMENT", max_length=30)
+    numero_abonament: Optional[str] = Field(None, max_length=100)
+    descomptar_estoc: bool = False
+    notes: Optional[str] = Field(None, max_length=2000)
+
+
+class DevolucioUpdateRequest(BaseModel):
+    estat: Optional[str] = Field(None, max_length=30)
+    numero_abonament: Optional[str] = Field(None, max_length=100)
+    import_eur: Optional[float] = Field(None, ge=0.0)
+    motiu: Optional[str] = Field(None, max_length=50)
+    notes: Optional[str] = Field(None, max_length=2000)
+
+
+class NotaCreateRequest(BaseModel):
+    tipus: str = Field("GENERAL", max_length=30)
+    contingut: str = Field(..., min_length=1, max_length=4000)
+
+
 def _normalitzar_iban_valid(iban_raw: Optional[str]) -> Optional[str]:
     if not iban_raw:
         return None
-    net = iban_raw.upper().replace(" ", "").strip()
+    net = iban_raw.upper().replace(" ", "").replace("-", "").strip()
     if not net:
         return None
     if len(net) < 15 or len(net) > 34 or not net.isalnum():
@@ -102,11 +246,139 @@ def _normalitzar_iban_valid(iban_raw: Optional[str]) -> Optional[str]:
     return net
 
 
+def _serialitzar_proveidor_item(
+    p: Proveidor,
+    *,
+    is_enginyer: bool,
+    estat_cae: str = "SENSE_DOCUMENTS",
+    dies_restants_cae: Optional[int] = None,
+    alerta_cae: str = "PENDENT",
+    detall_bec: Optional[Dict[str, Any]] = None,
+    compt: Optional[Dict[str, Any]] = None,
+    ultim_albara: Optional[AlbaraProveidor] = None,
+    num_albarans: int = 0,
+    num_factures: int = 0,
+    num_devolucions: int = 0,
+    num_notes: int = 0,
+) -> Dict[str, Any]:
+    iban_ocult = f"****{p.iban_xifrat_simetric[-4:]}" if p.iban_xifrat_simetric else None
+    parsed_adr = parsejar_adreca_fiscal(
+        p.adreca_fiscal, p.codi_postal, p.poblacio, p.provincia
+    )
+
+    retencio_cfg = float(p.percentatge_retencio_garantia or 0.0)
+    if retencio_cfg <= 0.0 and p.especialitat == "SUBCONTRACTA":
+        retencio_eff = 60.0
+    else:
+        retencio_eff = retencio_cfg
+
+    gasto_mensual = None if is_enginyer else (compt.get("gasto_mensual_eur", 0.0) if compt else 0.0)
+    gasto_anual = None if is_enginyer else (compt.get("gasto_anual_eur", 0.0) if compt else 0.0)
+    gasto_total = None if is_enginyer else (compt.get("gasto_total_eur", 0.0) if compt else 0.0)
+    pendent_pag = None if is_enginyer else (compt.get("pendent_pagament_eur", 0.0) if compt else 0.0)
+    tot_dev = None if is_enginyer else (compt.get("total_devolucions_eur", 0.0) if compt else 0.0)
+
+    return {
+        "id": p.id,
+        "codi": p.codi,
+        "rao_social": p.rao_social,
+        "nom_comercial": p.nom_comercial,
+        "nif": p.nif,
+        "telefon": p.telefon,
+        "telefon_secundari": p.telefon_secundari,
+        "email": p.email,
+        "adreca_fiscal": p.adreca_fiscal,
+        "codi_postal": p.codi_postal or parsed_adr["codi_postal"],
+        "poblacio": p.poblacio or parsed_adr["poblacio"],
+        "provincia": p.provincia or parsed_adr["provincia"],
+        "web": p.web,
+        "persona_contacte": p.persona_contacte,
+        "dades_contacte": p.dades_contacte,
+        "especialitat": p.especialitat,
+        "condicions_pagament": None if is_enginyer else p.condicions_pagament,
+        "dies_pagament": None if is_enginyer else p.dies_pagament,
+        "descompte_general_percent": None if is_enginyer else float(p.descompte_general_percent or 0.0),
+        "percentatge_retencio_garantia": None if is_enginyer else retencio_cfg,
+        "iban": None,  # mai exposem l'IBAN complet al llistat
+        "iban_ofuscat": None if is_enginyer else iban_ocult,
+        "iban_visible": "**** (Restringit)" if is_enginyer else (iban_ocult or "Sense IBAN"),
+        "actiu": bool(p.actiu) if p.actiu is not None else True,
+        "es_recc": bool(p.es_recc),
+        "aplica_isp_defecte": bool(p.aplica_isp_defecte),
+        "notes": p.notes,
+        "pendent_revisio": bool(p.pendent_revisio),
+        "origen_alta": p.origen_alta or "MANUAL",
+        "camps_incomplets": detectar_camps_incomplets(p),
+        "revisat_at": p.revisat_at.isoformat() if p.revisat_at else None,
+        "revisat_per_nom": p.revisat_per_nom,
+        "estat_cae": estat_cae,
+        "dies_restants_cae": dies_restants_cae,
+        "alerta_cae": alerta_cae,
+        "bloqueig_bec": False if is_enginyer else (detall_bec is not None),
+        "detall_antifrau": None if is_enginyer else detall_bec,
+        "volum_compres_eur": gasto_total,
+        "gasto_mensual_eur": gasto_mensual,
+        "gasto_anual_eur": gasto_anual,
+        "gasto_total_eur": gasto_total,
+        "pendent_pagament_eur": pendent_pag,
+        "total_devolucions_eur": tot_dev,
+        "retencio_salvaguarda_percent": None if is_enginyer else retencio_eff,
+        "ultim_albara_num": ultim_albara.numero_albara if ultim_albara else None,
+        "ultim_albara_data": (
+            ultim_albara.data_albara.isoformat()
+            if ultim_albara and ultim_albara.data_albara
+            else None
+        ),
+        "ultim_albara_estat": ultim_albara.estat if ultim_albara else None,
+        "num_albarans": num_albarans,
+        "num_factures": 0 if is_enginyer else num_factures,
+        "num_devolucions": num_devolucions,
+        "num_notes": num_notes,
+    }
+
+
+async def _llegir_bec_map(
+    db: AsyncSession,
+    emp_uuid: uuid.UUID,
+) -> Dict[uuid.UUID, Dict[str, Any]]:
+    bec_map: Dict[uuid.UUID, Dict[str, Any]] = {}
+    try:
+        entitats_prov = await SovereignStorageGateway.llegir_entitats_json(
+            db, emp_uuid, "proveidors"
+        )
+    except Exception:
+        return bec_map
+
+    for item in entitats_prov:
+        if not isinstance(item, dict):
+            continue
+        item_id = str(item.get("id") or "")
+        if not item_id.startswith("bec_pend_"):
+            continue
+        if item.get("estat") != "BLOQUEIG_ANTIFRAU_IBAN":
+            continue
+        pid_str = str(item.get("proveidor_id") or "")
+        try:
+            pid_uuid = uuid.UUID(pid_str)
+        except ValueError:
+            continue
+        bec_map[pid_uuid] = {
+            "estat": "BLOQUEIG_ANTIFRAU_IBAN",
+            "iban_vell": item.get("iban_vell") or "Sense IBAN previ",
+            "iban_nou": item.get("iban_nou"),
+            "origen": item.get("origen") or "VERIFICACIO_MANUAL",
+            "data_deteccio": item.get("data_deteccio"),
+        }
+    return bec_map
+
+
 @router.get("", response_model=List[ProveidorResponse])
 async def llistar_proveidors(
     request: Request,
     q: Optional[str] = None,
-    limit: int = 50,
+    especialitat: Optional[str] = None,
+    pendent_revisio: Optional[bool] = None,
+    limit: int = 100,
     offset: int = 0,
     claims: Dict[str, Any] = Depends(require_roles(["BOSS", "SECRETARIA", "ENGINYER"])),
     db: AsyncSession = Depends(get_db_with_tenant_context),
@@ -118,24 +390,39 @@ async def llistar_proveidors(
     stmt = select(Proveidor).where(Proveidor.empresa_id == emp_uuid)
 
     if q:
-        search_term = f"%{q}%"
+        search_term = f"%{q.strip()}%"
         stmt = stmt.where(
             or_(
                 Proveidor.codi.ilike(search_term),
                 Proveidor.rao_social.ilike(search_term),
+                Proveidor.nom_comercial.ilike(search_term),
                 Proveidor.nif.ilike(search_term),
+                Proveidor.poblacio.ilike(search_term),
+                Proveidor.persona_contacte.ilike(search_term),
             )
         )
+    if especialitat and especialitat.upper() != "TOTS":
+        stmt = stmt.where(Proveidor.especialitat == especialitat.upper())
+    if pendent_revisio is not None:
+        stmt = stmt.where(Proveidor.pendent_revisio.is_(pendent_revisio))
 
-    stmt = stmt.limit(limit).offset(offset).order_by(Proveidor.created_at.desc())
+    stmt = (
+        stmt.limit(limit)
+        .offset(offset)
+        .order_by(Proveidor.pendent_revisio.desc(), Proveidor.created_at.desc())
+    )
 
-    result = await db.execute(stmt)
-    proveidors = result.scalars().all()
+    proveidors = (await db.execute(stmt)).scalars().all()
     prov_ids = [p.id for p in proveidors]
 
-    # Documents CAE reals per proveïdor
-    cae_map: Dict[uuid.UUID, DocumentCAERC] = {}
+    cae_by_prov: Dict[uuid.UUID, List[DocumentCAERC]] = defaultdict(list)
+    albarans_by_prov: Dict[uuid.UUID, List[AlbaraProveidor]] = defaultdict(list)
+    factures_by_prov: Dict[uuid.UUID, List[FacturaProveidor]] = defaultdict(list)
+    devolucions_by_prov: Dict[uuid.UUID, List[DevolucioProveidor]] = defaultdict(list)
+    notes_count_by_prov: Dict[uuid.UUID, int] = defaultdict(int)
     bec_map: Dict[uuid.UUID, Dict[str, Any]] = {}
+    imports_alb: Dict[uuid.UUID, float] = {}
+
     if prov_ids:
         res_docs = await db.execute(
             select(DocumentCAERC)
@@ -146,87 +433,422 @@ async def llistar_proveidors(
             .order_by(DocumentCAERC.data_caducitat.desc())
         )
         for doc in res_docs.scalars().all():
-            if doc.proveidor_id not in cae_map:
-                cae_map[doc.proveidor_id] = doc
+            cae_by_prov[doc.proveidor_id].append(doc)
+
+        res_alb = await db.execute(
+            select(AlbaraProveidor)
+            .where(
+                AlbaraProveidor.empresa_id == emp_uuid,
+                AlbaraProveidor.proveidor_id.in_(prov_ids),
+            )
+            .order_by(AlbaraProveidor.data_albara.desc(), AlbaraProveidor.created_at.desc())
+        )
+        tots_albarans = res_alb.scalars().all()
+        for alb in tots_albarans:
+            albarans_by_prov[alb.proveidor_id].append(alb)
+
+        res_dev = await db.execute(
+            select(DevolucioProveidor)
+            .where(
+                DevolucioProveidor.empresa_id == emp_uuid,
+                DevolucioProveidor.proveidor_id.in_(prov_ids),
+            )
+            .order_by(DevolucioProveidor.data_devolucio.desc())
+        )
+        for dev in res_dev.scalars().all():
+            devolucions_by_prov[dev.proveidor_id].append(dev)
+
+        stmt_notes = (
+            select(NotaProveidor.proveidor_id, func.count(NotaProveidor.id))
+            .where(
+                NotaProveidor.empresa_id == emp_uuid,
+                NotaProveidor.proveidor_id.in_(prov_ids),
+            )
+            .group_by(NotaProveidor.proveidor_id)
+        )
+        if is_enginyer:
+            stmt_notes = stmt_notes.where(NotaProveidor.tipus != "COMPTABILITAT")
+        for pid, cnt in (await db.execute(stmt_notes)).all():
+            notes_count_by_prov[pid] = int(cnt or 0)
 
         if not is_enginyer:
-            entitats_prov = await SovereignStorageGateway.llegir_entitats_json(
-                db, emp_uuid, "proveidors"
+            imports_alb = await estimar_imports_albarans(db, emp_uuid, tots_albarans)
+            res_fac = await db.execute(
+                select(FacturaProveidor)
+                .where(
+                    FacturaProveidor.empresa_id == emp_uuid,
+                    FacturaProveidor.proveidor_id.in_(prov_ids),
+                )
+                .order_by(FacturaProveidor.data_factura.desc())
             )
-            for item in entitats_prov:
-                if not isinstance(item, dict):
-                    continue
-                item_id = str(item.get("id") or "")
-                if not item_id.startswith("bec_pend_"):
-                    continue
-                if item.get("estat") != "BLOQUEIG_ANTIFRAU_IBAN":
-                    continue
-                pid_str = str(item.get("proveidor_id") or "")
-                try:
-                    pid_uuid = uuid.UUID(pid_str)
-                except ValueError:
-                    continue
-                bec_map[pid_uuid] = {
-                    "estat": "BLOQUEIG_ANTIFRAU_IBAN",
-                    "iban_vell": item.get("iban_vell") or "Sense IBAN previ",
-                    "iban_nou": item.get("iban_nou"),
-                    "origen": item.get("origen") or "VERIFICACIO_MANUAL",
-                    "data_deteccio": item.get("data_deteccio"),
-                }
+            for fac in res_fac.scalars().all():
+                factures_by_prov[fac.proveidor_id].append(fac)
+
+            bec_map = await _llegir_bec_map(db, emp_uuid)
 
     avui = date.today()
     resultat = []
     for p in proveidors:
-        iban_ocult = None
-        if p.iban_xifrat_simetric:
-            iban_ocult = "****" + p.iban_xifrat_simetric[-4:]
-
-        doc_cae = cae_map.get(p.id)
-        if not doc_cae:
-            estat_cae = "SENSE_DOCUMENTS"
-            dies_restants = None
-            alerta_cae = "PENDENT"
-        else:
-            dies_restants = (doc_cae.data_caducitat - avui).days
-            if dies_restants < 0:
-                estat_cae = "CADUCAT"
-                alerta_cae = "BLOQUEJAT"
-            elif dies_restants <= 15:
-                estat_cae = "URGENT"
-                alerta_cae = "CADUCITAT_PROPERA"
-            elif dies_restants <= 30:
-                estat_cae = "AVIS"
-                alerta_cae = "REVISAR"
-            else:
-                estat_cae = "EN_VIGOR"
-                alerta_cae = "OK"
-
-        detall_bec = bec_map.get(p.id)
+        estat_cae, dies_restants, alerta_cae = calcular_estat_cae_docs(cae_by_prov.get(p.id, []), avui)
+        albs_p = albarans_by_prov.get(p.id, [])
+        facs_p = factures_by_prov.get(p.id, [])
+        devs_p = devolucions_by_prov.get(p.id, [])
+        compt = (
+            None
+            if is_enginyer
+            else calcular_comptabilitat_proveidor(facs_p, albs_p, imports_alb, devs_p, avui)
+        )
         resultat.append(
-            {
-                "id": p.id,
-                "codi": p.codi,
-                "rao_social": p.rao_social,
-                "nif": p.nif,
-                "telefon": p.telefon,
-                "email": p.email,
-                "especialitat": p.especialitat,
-                "iban": None,  # mai exposem l'IBAN complet al llistat
-                "iban_ofuscat": None if is_enginyer else iban_ocult,
-                "iban_visible": "**** (Restringit)" if is_enginyer else (iban_ocult or "Sense IBAN"),
-                "actiu": p.actiu,
-                "es_recc": p.es_recc,
-                "aplica_isp_defecte": p.aplica_isp_defecte,
-                "estat_cae": estat_cae,
-                "dies_restants_cae": dies_restants,
-                "alerta_cae": alerta_cae,
-                "bloqueig_bec": detall_bec is not None,
-                "detall_antifrau": detall_bec,
-                "volum_compres_eur": None,
-                "retencio_salvaguarda_percent": 60.0 if p.especialitat == "SUBCONTRACTA" else 0.0,
-            }
+            _serialitzar_proveidor_item(
+                p,
+                is_enginyer=is_enginyer,
+                estat_cae=estat_cae,
+                dies_restants_cae=dies_restants,
+                alerta_cae=alerta_cae,
+                detall_bec=bec_map.get(p.id),
+                compt=compt,
+                ultim_albara=albs_p[0] if albs_p else None,
+                num_albarans=len(albs_p),
+                num_factures=len(facs_p),
+                num_devolucions=len(devs_p),
+                num_notes=notes_count_by_prov.get(p.id, 0),
+            )
         )
     return resultat
+
+
+@router.get("/subcontractes-alternatives")
+async def llistar_subcontractes_alternatives(
+    request: Request,
+    exclou_id: Optional[uuid.UUID] = None,
+    especialitat: str = "SUBCONTRACTA",
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "SECRETARIA", "ENGINYER"])),
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+) -> List[Dict[str, Any]]:
+    """Retorna subcontractes homologades actives amb CAE en vigor i sense bloqueig BEC (Spec 003 RF-14)."""
+    emp_uuid = _resolve_emp_uuid(request, claims)
+    stmt = select(Proveidor).where(
+        Proveidor.empresa_id == emp_uuid,
+        Proveidor.actiu.is_(True),
+        Proveidor.especialitat == especialitat.upper(),
+    )
+    if exclou_id:
+        stmt = stmt.where(Proveidor.id != exclou_id)
+
+    provs = (await db.execute(stmt)).scalars().all()
+    if not provs:
+        return []
+
+    prov_ids = [p.id for p in provs]
+    docs_by_prov: Dict[uuid.UUID, List[DocumentCAERC]] = defaultdict(list)
+    res_docs = await db.execute(
+        select(DocumentCAERC).where(
+            DocumentCAERC.empresa_id == emp_uuid,
+            DocumentCAERC.proveidor_id.in_(prov_ids),
+        )
+    )
+    for d in res_docs.scalars().all():
+        docs_by_prov[d.proveidor_id].append(d)
+
+    bec_map = await _llegir_bec_map(db, emp_uuid)
+    avui = date.today()
+    alternatives = []
+    for p in provs:
+        if p.id in bec_map:
+            continue
+        estat_cae, dies_restants, _ = calcular_estat_cae_docs(docs_by_prov.get(p.id, []), avui)
+        if estat_cae == "EN_VIGOR":
+            alternatives.append(
+                {
+                    "id": str(p.id),
+                    "codi": p.codi,
+                    "rao_social": p.rao_social,
+                    "nom_comercial": p.nom_comercial,
+                    "telefon": p.telefon,
+                    "email": p.email,
+                    "persona_contacte": p.persona_contacte,
+                    "poblacio": p.poblacio,
+                    "estat_cae": estat_cae,
+                    "dies_restants_cae": dies_restants,
+                }
+            )
+    alternatives.sort(key=lambda x: -(int(x["dies_restants_cae"]) if isinstance(x["dies_restants_cae"], int) else 0))
+    return alternatives
+
+
+@router.get("/{proveidor_id}/fitxa-360")
+async def obtenir_fitxa_360_proveidor(
+    request: Request,
+    proveidor_id: uuid.UUID,
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "SECRETARIA", "ENGINYER"])),
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+) -> Dict[str, Any]:
+    """Fitxa 360° completa del proveïdor: dades, comptabilitat, albarans, factures, devolucions, CAE, notes i articles."""
+    emp_uuid = _resolve_emp_uuid(request, claims)
+    rol = str(claims.get("rol", "")).upper()
+    is_enginyer = rol == "ENGINYER"
+
+    prov = (
+        await db.execute(
+            select(Proveidor).where(
+                Proveidor.id == proveidor_id,
+                Proveidor.empresa_id == emp_uuid,
+            )
+        )
+    ).scalars().first()
+    if not prov:
+        raise HTTPException(status_code=404, detail="Proveïdor no trobat")
+
+    docs_cae = (
+        await db.execute(
+            select(DocumentCAERC)
+            .where(DocumentCAERC.empresa_id == emp_uuid, DocumentCAERC.proveidor_id == prov.id)
+            .order_by(DocumentCAERC.data_caducitat.desc())
+        )
+    ).scalars().all()
+
+    albarans = (
+        await db.execute(
+            select(AlbaraProveidor)
+            .where(AlbaraProveidor.empresa_id == emp_uuid, AlbaraProveidor.proveidor_id == prov.id)
+            .order_by(AlbaraProveidor.data_albara.desc(), AlbaraProveidor.created_at.desc())
+        )
+    ).scalars().all()
+
+    devolucions = (
+        await db.execute(
+            select(DevolucioProveidor)
+            .where(
+                DevolucioProveidor.empresa_id == emp_uuid,
+                DevolucioProveidor.proveidor_id == prov.id,
+            )
+            .order_by(DevolucioProveidor.data_devolucio.desc(), DevolucioProveidor.created_at.desc())
+        )
+    ).scalars().all()
+
+    stmt_notes = (
+        select(NotaProveidor)
+        .where(NotaProveidor.empresa_id == emp_uuid, NotaProveidor.proveidor_id == prov.id)
+        .order_by(NotaProveidor.created_at.desc())
+    )
+    if is_enginyer:
+        stmt_notes = stmt_notes.where(NotaProveidor.tipus != "COMPTABILITAT")
+    notes_hist = (await db.execute(stmt_notes)).scalars().all()
+
+    articles = (
+        await db.execute(
+            select(Article)
+            .where(Article.empresa_id == emp_uuid, Article.proveidor_id == prov.id)
+            .order_by(Article.nom.asc())
+            .limit(100)
+        )
+    ).scalars().all()
+
+    # Estoc real per article vinculat
+    estoc_map: Dict[uuid.UUID, float] = defaultdict(float)
+    if articles:
+        art_ids = [a.id for a in articles]
+        res_est = await db.execute(
+            select(
+                EstocMagatzem.article_id,
+                func.coalesce(
+                    func.sum(EstocMagatzem.quantitat_fisica - EstocMagatzem.quantitat_virtual_reservada),
+                    0,
+                ),
+            )
+            .where(
+                EstocMagatzem.empresa_id == emp_uuid,
+                EstocMagatzem.article_id.in_(art_ids),
+            )
+            .group_by(EstocMagatzem.article_id)
+        )
+        for aid, qty in res_est.all():
+            estoc_map[aid] = float(qty or 0.0)
+
+    factures: List[FacturaProveidor] = []
+    imports_alb: Dict[uuid.UUID, float] = {}
+    bec_map: Dict[uuid.UUID, Dict[str, Any]] = {}
+    if not is_enginyer:
+        factures = list(
+            (
+                await db.execute(
+                    select(FacturaProveidor)
+                    .where(
+                        FacturaProveidor.empresa_id == emp_uuid,
+                        FacturaProveidor.proveidor_id == prov.id,
+                    )
+                    .order_by(FacturaProveidor.data_factura.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        imports_alb = await estimar_imports_albarans(db, emp_uuid, albarans)
+        bec_map = await _llegir_bec_map(db, emp_uuid)
+
+    avui = date.today()
+    estat_cae, dies_restants_cae, alerta_cae = calcular_estat_cae_docs(docs_cae, avui)
+    compt = (
+        None
+        if is_enginyer
+        else calcular_comptabilitat_proveidor(factures, albarans, imports_alb, devolucions, avui)
+    )
+
+    # Mapa invers: número d'albarà -> número de factura vinculada
+    albara_a_factura: Dict[str, str] = {}
+    for f in factures:
+        if f.albara_numero:
+            for tok in f.albara_numero.replace(";", ",").split(","):
+                t = tok.strip().upper()
+                if t:
+                    albara_a_factura[t] = f.numero_factura
+
+    albara_num_map = {a.id: a.numero_albara for a in albarans}
+    article_nom_map = {a.id: f"{a.referencia_inventari} — {a.nom}" for a in articles}
+
+    ultim_albara_dto = None
+    if albarans:
+        ua = albarans[0]
+        num_up = (ua.numero_albara or "").strip().upper()
+        ultim_albara_dto = {
+            "id": str(ua.id),
+            "numero_albara": ua.numero_albara,
+            "data_albara": ua.data_albara.isoformat() if ua.data_albara else None,
+            "estat": ua.estat,
+            "import_total": None if is_enginyer else imports_alb.get(ua.id, 0.0),
+            "factura_vinculada": None if is_enginyer else albara_a_factura.get(num_up),
+        }
+
+    prov_dto = _serialitzar_proveidor_item(
+        prov,
+        is_enginyer=is_enginyer,
+        estat_cae=estat_cae,
+        dies_restants_cae=dies_restants_cae,
+        alerta_cae=alerta_cae,
+        detall_bec=bec_map.get(prov.id),
+        compt=compt,
+        ultim_albara=albarans[0] if albarans else None,
+        num_albarans=len(albarans),
+        num_factures=len(factures),
+        num_devolucions=len(devolucions),
+        num_notes=len(notes_hist),
+    )
+
+    return {
+        "proveidor": prov_dto,
+        "comptabilitat": compt,
+        "ultim_albara": ultim_albara_dto,
+        "albarans": [
+            {
+                "id": str(a.id),
+                "numero_albara": a.numero_albara,
+                "data_albara": a.data_albara.isoformat() if a.data_albara else None,
+                "estat": a.estat,
+                "import_total": None if is_enginyer else imports_alb.get(a.id, 0.0),
+                "facturat": (
+                    False
+                    if is_enginyer
+                    else ((a.numero_albara or "").strip().upper() in albara_a_factura)
+                ),
+                "factura_numero": (
+                    None
+                    if is_enginyer
+                    else albara_a_factura.get((a.numero_albara or "").strip().upper())
+                ),
+                "notes": a.notes,
+                "created_at": a.created_at.isoformat() if a.created_at else None,
+            }
+            for a in albarans
+        ],
+        "factures": (
+            []
+            if is_enginyer
+            else [
+                {
+                    "id": str(f.id),
+                    "numero_factura": f.numero_factura,
+                    "data_factura": f.data_factura.isoformat() if f.data_factura else None,
+                    "data_venciment": f.data_venciment.isoformat() if f.data_venciment else None,
+                    "base_imposable": float(f.base_imposable or 0.0),
+                    "quota_iva": float(f.quota_iva or 0.0),
+                    "total": float(f.total or 0.0),
+                    "import_pagat": float(f.import_pagat or 0.0),
+                    "pagada": bool(f.pagada),
+                    "estat": f.estat,
+                    "estat_pagament": f.estat_pagament,
+                    "estat_conciliacio": f.estat_conciliacio,
+                    "albara_numero": f.albara_numero,
+                    "vencuda": bool(
+                        not f.pagada
+                        and str(f.estat_pagament or "").upper() != "PAGADA"
+                        and f.data_venciment
+                        and f.data_venciment < avui
+                    ),
+                }
+                for f in factures
+            ]
+        ),
+        "devolucions": [
+            {
+                "id": str(dev.id),
+                "numero_devolucio": dev.numero_devolucio,
+                "data_devolucio": dev.data_devolucio.isoformat() if dev.data_devolucio else None,
+                "albara_id": str(dev.albara_id) if dev.albara_id else None,
+                "albara_numero": albara_num_map.get(dev.albara_id) if dev.albara_id else None,
+                "article_id": str(dev.article_id) if dev.article_id else None,
+                "article_nom": article_nom_map.get(dev.article_id) if dev.article_id else None,
+                "descripcio": dev.descripcio,
+                "quantitat": float(dev.quantitat or 0.0),
+                "import_eur": None if is_enginyer else float(dev.import_eur or 0.0),
+                "motiu": dev.motiu,
+                "estat": dev.estat,
+                "numero_abonament": dev.numero_abonament,
+                "descomptat_estoc": bool(dev.descomptat_estoc),
+                "notes": dev.notes,
+                "usuari_nom": dev.usuari_nom,
+                "created_at": dev.created_at.isoformat() if dev.created_at else None,
+            }
+            for dev in devolucions
+        ],
+        "documents_cae": [
+            {
+                "id": str(d.id),
+                "tipus_document": d.tipus_document,
+                "data_caducitat": d.data_caducitat.isoformat(),
+                "dies_restants": (d.data_caducitat - avui).days,
+                "estat": "CADUCAT" if d.data_caducitat < avui else d.estat,
+                "fitxer_path": d.fitxer_path,
+                "created_at": d.created_at.isoformat() if d.created_at else None,
+            }
+            for d in docs_cae
+        ],
+        "notes_historial": [
+            {
+                "id": str(n.id),
+                "tipus": n.tipus,
+                "contingut": n.contingut,
+                "autor_nom": n.autor_nom,
+                "autor_rol": n.autor_rol,
+                "created_at": n.created_at.isoformat() if n.created_at else None,
+            }
+            for n in notes_hist
+        ],
+        "articles": [
+            {
+                "id": str(art.id),
+                "referencia_inventari": art.referencia_inventari,
+                "nom": art.nom,
+                "unitat_mesura": art.unitat_mesura,
+                "estoc_disponible": estoc_map.get(art.id, float(art.estoc_total_actual or 0.0)),
+                "estoc_minim": float(art.estoc_minim or 0.0),
+                "preu_cost": None if is_enginyer else float(art.preu_cost or 0.0),
+                "descompte_proveidor": (
+                    None if is_enginyer else float(art.descompte_proveidor or 0.0)
+                ),
+            }
+            for art in articles
+        ],
+    }
 
 
 @router.post("", response_model=ProveidorResponse, status_code=status.HTTP_201_CREATED)
@@ -238,74 +860,62 @@ async def alta_proveidor(
 ) -> Dict[str, Any]:
     emp_uuid = _resolve_emp_uuid(request, claims)
     rol = str(claims.get("rol", "")).upper()
+    is_enginyer = rol == "ENGINYER"
 
+    nif_net = proveidor.nif.strip().upper()
     stmt_nif = select(Proveidor).where(
         Proveidor.empresa_id == emp_uuid,
-        Proveidor.nif == proveidor.nif,
+        Proveidor.nif == nif_net,
     )
-    result_nif = await db.execute(stmt_nif)
-    if result_nif.scalars().first():
+    if (await db.execute(stmt_nif)).scalars().first():
         raise HTTPException(
             status_code=400, detail="El NIF/CIF ja es troba registrat en el sistema"
         )
 
     codi_auto = await generar_seguent_codi(db, Proveidor, emp_uuid, "PRV")
-    iban_net = None if rol == "ENGINYER" else _normalitzar_iban_valid(proveidor.iban)
+    iban_net = None if is_enginyer else _normalitzar_iban_valid(proveidor.iban)
+    parsed_adr = parsejar_adreca_fiscal(
+        proveidor.adreca_fiscal, proveidor.codi_postal, proveidor.poblacio, proveidor.provincia
+    )
 
     nou_proveidor = Proveidor(
         empresa_id=emp_uuid,
         codi=codi_auto,
-        rao_social=proveidor.rao_social,
-        nif=proveidor.nif,
-        telefon=proveidor.telefon,
-        email=proveidor.email,
-        especialitat=proveidor.especialitat,
-        es_recc=proveidor.es_recc,
-        aplica_isp_defecte=proveidor.aplica_isp_defecte,
+        rao_social=proveidor.rao_social.strip(),
+        nom_comercial=(proveidor.nom_comercial or "").strip() or None,
+        nif=nif_net,
+        telefon=(proveidor.telefon or "").strip() or None,
+        telefon_secundari=(proveidor.telefon_secundari or "").strip() or None,
+        email=(proveidor.email or "").strip().lower() or None,
+        adreca_fiscal=(proveidor.adreca_fiscal or "").strip() or None,
+        codi_postal=(proveidor.codi_postal or parsed_adr["codi_postal"] or "").strip() or None,
+        poblacio=(proveidor.poblacio or parsed_adr["poblacio"] or "").strip() or None,
+        provincia=(proveidor.provincia or parsed_adr["provincia"] or "").strip() or None,
+        web=(proveidor.web or "").strip() or None,
+        persona_contacte=(proveidor.persona_contacte or "").strip() or None,
+        dades_contacte=(proveidor.dades_contacte or "").strip() or None,
+        especialitat=proveidor.especialitat.strip().upper(),
+        condicions_pagament=None if is_enginyer else ((proveidor.condicions_pagament or "").strip() or None),
+        dies_pagament=30 if is_enginyer else (proveidor.dies_pagament if proveidor.dies_pagament is not None else 30),
+        descompte_general_percent=0.0 if is_enginyer else float(proveidor.descompte_general_percent or 0.0),
+        percentatge_retencio_garantia=(
+            0.0 if is_enginyer else float(proveidor.percentatge_retencio_garantia or 0.0)
+        ),
+        es_recc=False if is_enginyer else bool(proveidor.es_recc),
+        aplica_isp_defecte=False if is_enginyer else bool(proveidor.aplica_isp_defecte),
         iban_xifrat_simetric=iban_net,
+        notes=(proveidor.notes or "").strip() or None,
+        pendent_revisio=False,
+        origen_alta="MANUAL",
+        actiu=True if proveidor.actiu is None else bool(proveidor.actiu),
     )
 
     db.add(nou_proveidor)
     await db.commit()
 
-    try:
-        ruta = await SovereignStorageGateway.desar_entitat_json(
-            db=db,
-            empresa_id=emp_uuid,
-            categoria="proveidors",
-            item_id=str(nou_proveidor.id),
-            dades={
-                "id": str(nou_proveidor.id),
-                "codi": nou_proveidor.codi,
-                "rao_social": nou_proveidor.rao_social,
-                "nif": nou_proveidor.nif,
-                "telefon": nou_proveidor.telefon,
-                "email": nou_proveidor.email,
-                "especialitat": nou_proveidor.especialitat,
-                "actiu": nou_proveidor.actiu,
-            },
-        )
-        if not str(ruta).startswith("transit://"):
-            await SovereignStorageGateway.drenar_cua_transit_empresa(db, emp_uuid)
-    except Exception as exc:
-        logger.warning("No s'ha pogut sincronitzar proveïdor %s al disc sobirà: %s", nou_proveidor.id, exc)
+    await sincronitzar_fitxa_proveidor_disc(db, emp_uuid, nou_proveidor, rol=rol)
 
-    iban_ocult = "****" + iban_net[-4:] if iban_net else None
-    return {
-        "id": nou_proveidor.id,
-        "codi": nou_proveidor.codi,
-        "rao_social": nou_proveidor.rao_social,
-        "nif": nou_proveidor.nif,
-        "telefon": nou_proveidor.telefon,
-        "email": nou_proveidor.email,
-        "especialitat": nou_proveidor.especialitat,
-        "iban": None,
-        "iban_ofuscat": iban_ocult,
-        "iban_visible": "**** (Restringit)" if rol == "ENGINYER" else (iban_ocult or "Sense IBAN"),
-        "actiu": nou_proveidor.actiu,
-        "es_recc": nou_proveidor.es_recc,
-        "aplica_isp_defecte": nou_proveidor.aplica_isp_defecte,
-    }
+    return _serialitzar_proveidor_item(nou_proveidor, is_enginyer=is_enginyer)
 
 
 # ---------------------------------------------------------------------------
@@ -321,16 +931,15 @@ async def alta_proveidor(
 async def obtenir_iban_proveidor(
     request: Request,
     proveidor_id: uuid.UUID,
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
     db: AsyncSession = Depends(get_db_with_tenant_context),
 ) -> Dict[str, Any]:
     """Retorna l'IBAN complet del proveïdor. Només BOSS/SECRETARIA (403 per Enginyer)."""
-    empresa_id = request.state.empresa_id
-    if not empresa_id or empresa_id == "undefined":
-        raise HTTPException(status_code=401)
+    emp_uuid = _resolve_emp_uuid(request, claims)
 
     res = await db.execute(
         select(Proveidor).where(
-            Proveidor.id == proveidor_id, Proveidor.empresa_id == uuid.UUID(empresa_id)
+            Proveidor.id == proveidor_id, Proveidor.empresa_id == emp_uuid
         )
     )
     prov = res.scalars().first()
@@ -357,13 +966,14 @@ async def canviar_iban_proveidor(
     claims: Dict[str, Any] = Depends(get_current_user_claims),
 ) -> Dict[str, Any]:
     """Canvia l'IBAN d'un proveïdor amb autorització de BOSS i registre SIF (EDGE-01, RF-09)."""
-    empresa_id = request.state.empresa_id
-    if not empresa_id or empresa_id == "undefined":
-        raise HTTPException(status_code=401)
+    emp_uuid = _resolve_emp_uuid(request, claims)
+    nou_iban_net = _normalitzar_iban_valid(payload.nou_iban)
+    if not nou_iban_net:
+        raise HTTPException(status_code=422, detail="Cal indicar un IBAN vàlid")
 
     res = await db.execute(
         select(Proveidor).where(
-            Proveidor.id == proveidor_id, Proveidor.empresa_id == uuid.UUID(empresa_id)
+            Proveidor.id == proveidor_id, Proveidor.empresa_id == emp_uuid
         )
     )
     prov = res.scalars().first()
@@ -371,17 +981,12 @@ async def canviar_iban_proveidor(
         raise HTTPException(status_code=404, detail="Proveïdor no trobat")
 
     iban_anterior = prov.iban_xifrat_simetric
-    prov.iban_xifrat_simetric = payload.nou_iban
+    prov.iban_xifrat_simetric = nou_iban_net
     await db.commit()
 
-    # Registre SIF immutabilitat (Spec 007/024).
-    # NOTA: usuari_id=None perquè els tests (i alguns fluxos BFF) usen JWT amb
-    # `sub` aleatori que no existeix a la taula `usuaris`. El `sub` viatja a
-    # `dades_event` per traçabilitat. En producció real, l'endpoint hauria de
-    # validar l'existència de l'usuari o acceptar només usuaris registrats.
     await db.execute(
         RegistreEsdevenimentsSIF.__table__.insert().values(  # type: ignore
-            empresa_id=uuid.UUID(empresa_id),
+            empresa_id=emp_uuid,
             codi_esdeveniment="EV-05",
             usuari_id=None,
             descripcio=f"Canvi d'IBAN del proveïdor {prov.rao_social}",
@@ -393,6 +998,7 @@ async def canviar_iban_proveidor(
         )
     )
     await db.commit()
+    await sincronitzar_fitxa_proveidor_disc(db, emp_uuid, prov, rol="BOSS")
 
     return {
         "id": prov.id,
@@ -448,7 +1054,7 @@ async def registrar_alerta_canvi_iban(
             "usuari_sub": claims.get("sub"),
         },
     )
-    if str(claims.get("rol", "")).upper() == "BOSS":
+    if str(claims.get("rol", "")).upper() in ("BOSS", "SECRETARIA"):
         await db.execute(
             RegistreEsdevenimentsSIF.__table__.insert().values(  # type: ignore
                 empresa_id=emp_uuid,
@@ -459,7 +1065,7 @@ async def registrar_alerta_canvi_iban(
                 dades_event={
                     "proveidor_id": str(prov.id),
                     "iban_vell": iban_anterior,
-                    "iban_nou": nou_iban_net,
+                    "iban_nou_digest": f"****{nou_iban_net[-4:]}",
                     "origen": payload.origen_deteccio,
                     "estat": "BLOQUEIG_ANTIFRAU_IBAN",
                     "data_deteccio": ara_iso,
@@ -557,11 +1163,63 @@ async def autoritzar_canvi_iban_bec(
         )
     )
     await db.commit()
+    await sincronitzar_fitxa_proveidor_disc(db, emp_uuid, prov, rol="BOSS")
     return {
         "estat": "AUTORITZAT",
         "proveidor_id": str(prov.id),
         "iban_ofuscat": f"****{nou_iban[-4:]}",
     }
+
+
+# ---------------------------------------------------------------------------
+# Gestió Documental CAE & Pòlissa RC (RD 171/2004)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/{proveidor_id}/cae")
+async def llistar_documents_cae(
+    request: Request,
+    proveidor_id: uuid.UUID,
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "SECRETARIA", "ENGINYER"])),
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+) -> List[Dict[str, Any]]:
+    """Llista tots els documents CAE i pòlisses RC registrats per al proveïdor."""
+    emp_uuid = _resolve_emp_uuid(request, claims)
+    prov = (
+        await db.execute(
+            select(Proveidor.id).where(
+                Proveidor.id == proveidor_id, Proveidor.empresa_id == emp_uuid
+            )
+        )
+    ).scalar_one_or_none()
+    if not prov:
+        raise HTTPException(status_code=404, detail="Proveïdor no trobat")
+
+    docs = (
+        await db.execute(
+            select(DocumentCAERC)
+            .where(
+                DocumentCAERC.empresa_id == emp_uuid,
+                DocumentCAERC.proveidor_id == proveidor_id,
+            )
+            .order_by(DocumentCAERC.data_caducitat.desc())
+        )
+    ).scalars().all()
+
+    avui = date.today()
+    return [
+        {
+            "id": str(d.id),
+            "proveidor_id": str(d.proveidor_id),
+            "tipus_document": d.tipus_document,
+            "data_caducitat": d.data_caducitat.isoformat(),
+            "dies_restants": (d.data_caducitat - avui).days,
+            "estat": "CADUCAT" if d.data_caducitat < avui else d.estat,
+            "fitxer_path": d.fitxer_path,
+            "created_at": d.created_at.isoformat() if d.created_at else None,
+        }
+        for d in docs
+    ]
 
 
 @router.post(
@@ -580,6 +1238,7 @@ async def pujar_document_cae(
 ) -> Dict[str, Any]:
     """Puja un document CAE / Pòlissa RC validat per Magic Bytes al disc sobirà del client."""
     emp_uuid = _resolve_emp_uuid(request, claims)
+    rol = str(claims.get("rol", "BOSS")).upper()
     prov = (
         await db.execute(
             select(Proveidor).where(
@@ -634,14 +1293,100 @@ async def pujar_document_cae(
     db.add(doc)
     await db.commit()
 
+    await sincronitzar_fitxa_proveidor_disc(db, emp_uuid, prov, rol=rol)
+
     return {
         "id": str(doc.id),
         "proveidor_id": str(prov.id),
         "tipus_document": doc.tipus_document,
         "data_caducitat": doc.data_caducitat.isoformat(),
+        "dies_restants": (doc.data_caducitat - date.today()).days,
         "estat": doc.estat,
         "fitxer_path": doc.fitxer_path,
     }
+
+
+@router.get("/{proveidor_id}/cae/{doc_id}/descarregar")
+async def descarregar_document_cae(
+    request: Request,
+    proveidor_id: uuid.UUID,
+    doc_id: uuid.UUID,
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "SECRETARIA", "ENGINYER"])),
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+) -> Response:
+    """Serveix el fitxer CAE des del disc sobirà de l'empresa via Túnel WSS."""
+    emp_uuid = _resolve_emp_uuid(request, claims)
+    doc = (
+        await db.execute(
+            select(DocumentCAERC).where(
+                DocumentCAERC.id == doc_id,
+                DocumentCAERC.proveidor_id == proveidor_id,
+                DocumentCAERC.empresa_id == emp_uuid,
+            )
+        )
+    ).scalars().first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document CAE no trobat")
+
+    mime, _ = mimetypes.guess_type(doc.fitxer_path)
+    return await SovereignStorageGateway.servir_fitxer(
+        db=db,
+        empresa_id=emp_uuid,
+        fitxer_path=doc.fitxer_path,
+        media_type=mime or "application/octet-stream",
+        disposition="inline",
+    )
+
+
+@router.delete(
+    "/{proveidor_id}/cae/{doc_id}",
+    dependencies=[Depends(require_roles(["BOSS", "SECRETARIA"]))],
+)
+async def eliminar_document_cae(
+    request: Request,
+    proveidor_id: uuid.UUID,
+    doc_id: uuid.UUID,
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+) -> Dict[str, Any]:
+    emp_uuid = _resolve_emp_uuid(request, claims)
+    rol = str(claims.get("rol", "BOSS")).upper()
+    doc = (
+        await db.execute(
+            select(DocumentCAERC).where(
+                DocumentCAERC.id == doc_id,
+                DocumentCAERC.proveidor_id == proveidor_id,
+                DocumentCAERC.empresa_id == emp_uuid,
+            )
+        )
+    ).scalars().first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document CAE no trobat")
+
+    prov = (
+        await db.execute(
+            select(Proveidor).where(Proveidor.id == proveidor_id, Proveidor.empresa_id == emp_uuid)
+        )
+    ).scalars().first()
+
+    fitxer_path = doc.fitxer_path
+    await db.delete(doc)
+    await db.commit()
+
+    try:
+        if fitxer_path:
+            await SovereignStorageGateway.esborrar_fitxer_binari(db, emp_uuid, fitxer_path)
+    except Exception as exc:
+        logger.warning("No s'ha pogut esborrar fitxer físic CAE %s: %s", fitxer_path, exc)
+
+    if prov:
+        await sincronitzar_fitxa_proveidor_disc(db, emp_uuid, prov, rol=rol)
+    return {"estat": "ELIMINAT", "id": str(doc_id)}
+
+
+# ---------------------------------------------------------------------------
+# Edició completa i Validació de Proveïdors OCR (Revisió / Fusió)
+# ---------------------------------------------------------------------------
 
 
 @router.put("/{proveidor_id}", response_model=ProveidorResponse)
@@ -652,24 +1397,27 @@ async def editar_proveidor(
     claims: Dict[str, Any] = Depends(require_roles(["BOSS", "SECRETARIA", "ENGINYER"])),
     db: AsyncSession = Depends(get_db_with_tenant_context),
 ) -> Dict[str, Any]:
-    """Edita la fitxa del proveïdor amb filtre multi-tenant obligatori."""
+    """Edita la fitxa completa del proveïdor amb filtre multi-tenant obligatori i Veto d'Enginyer."""
     emp_uuid = _resolve_emp_uuid(request, claims)
     rol = str(claims.get("rol", "")).upper()
+    is_enginyer = rol == "ENGINYER"
 
-    stmt = select(Proveidor).where(
-        Proveidor.id == proveidor_id,
-        Proveidor.empresa_id == emp_uuid,
-    )
-    result = await db.execute(stmt)
-    prov = result.scalars().first()
+    prov = (
+        await db.execute(
+            select(Proveidor).where(
+                Proveidor.id == proveidor_id,
+                Proveidor.empresa_id == emp_uuid,
+            )
+        )
+    ).scalars().first()
     if not prov:
         raise HTTPException(status_code=404, detail="Proveïdor no trobat")
 
-    # Evitar codi o nif duplicat dins el mateix tenant
-    if prov.nif != proveidor.nif:
+    nif_net = proveidor.nif.strip().upper()
+    if prov.nif != nif_net:
         stmt_nif = select(Proveidor).where(
             Proveidor.empresa_id == emp_uuid,
-            Proveidor.nif == proveidor.nif,
+            Proveidor.nif == nif_net,
             Proveidor.id != proveidor_id,
         )
         if (await db.execute(stmt_nif)).scalars().first():
@@ -677,79 +1425,740 @@ async def editar_proveidor(
                 status_code=400, detail="Aquest NIF ja pertany a un altre proveïdor"
             )
 
-    # El codi del proveïdor s'assigna automàticament i no s'altera manualment
-    prov.rao_social = proveidor.rao_social
-    prov.nif = proveidor.nif
-    prov.telefon = proveidor.telefon
-    prov.email = proveidor.email
-    prov.especialitat = proveidor.especialitat
+    # Validar IBAN i conflicte BEC ABANS de mutar cap atribut de l'objecte ORM
+    iban_to_set: Optional[str] = None
+    if not is_enginyer and proveidor.iban is not None and proveidor.iban.strip():
+        iban_net = _normalitzar_iban_valid(proveidor.iban)
+        if prov.iban_xifrat_simetric and prov.iban_xifrat_simetric != iban_net:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "El proveïdor ja té un IBAN acreditat. Per modificar-lo cal utilitzar "
+                    "el protocol antifrau BEC (Canvi d'IBAN amb doble verificació telefònica)."
+                ),
+            )
+        iban_to_set = iban_net
 
+    parsed_adr = parsejar_adreca_fiscal(
+        proveidor.adreca_fiscal, proveidor.codi_postal, proveidor.poblacio, proveidor.provincia
+    )
+
+    # El codi del proveïdor s'assigna automàticament i no s'altera manualment
+    prov.rao_social = proveidor.rao_social.strip()
+    prov.nom_comercial = (proveidor.nom_comercial or "").strip() or None
+    prov.nif = nif_net
+    prov.telefon = (proveidor.telefon or "").strip() or None
+    prov.telefon_secundari = (proveidor.telefon_secundari or "").strip() or None
+    prov.email = (proveidor.email or "").strip().lower() or None
+    prov.adreca_fiscal = (proveidor.adreca_fiscal or "").strip() or None
+    prov.codi_postal = (proveidor.codi_postal or parsed_adr["codi_postal"] or "").strip() or None
+    prov.poblacio = (proveidor.poblacio or parsed_adr["poblacio"] or "").strip() or None
+    prov.provincia = (proveidor.provincia or parsed_adr["provincia"] or "").strip() or None
+    prov.web = (proveidor.web or "").strip() or None
+    prov.persona_contacte = (proveidor.persona_contacte or "").strip() or None
+    prov.dades_contacte = (proveidor.dades_contacte or "").strip() or None
+    prov.especialitat = proveidor.especialitat.strip().upper()
+    prov.notes = (proveidor.notes or "").strip() or None
+    if proveidor.actiu is not None:
+        prov.actiu = bool(proveidor.actiu)
+
+    if not is_enginyer:
+        prov.condicions_pagament = (proveidor.condicions_pagament or "").strip() or None
+        prov.dies_pagament = proveidor.dies_pagament
+        prov.descompte_general_percent = float(proveidor.descompte_general_percent or 0.0)
+        prov.percentatge_retencio_garantia = float(proveidor.percentatge_retencio_garantia or 0.0)
+        prov.es_recc = bool(proveidor.es_recc)
+        prov.aplica_isp_defecte = bool(proveidor.aplica_isp_defecte)
+        if iban_to_set is not None:
+            prov.iban_xifrat_simetric = iban_to_set
+
+    if proveidor.marcar_revisat:
+        prov.pendent_revisio = False
+        prov.revisat_at = datetime.now(timezone.utc)
+        prov.revisat_per_nom = _resolve_actor_name(claims)
+
+    prov.updated_at = datetime.now(timezone.utc)
     await db.commit()
 
-    try:
-        ruta = await SovereignStorageGateway.desar_entitat_json(
-            db=db,
-            empresa_id=emp_uuid,
-            categoria="proveidors",
-            item_id=str(prov.id),
-            dades={
-                "id": str(prov.id),
-                "codi": prov.codi,
-                "rao_social": prov.rao_social,
-                "nif": prov.nif,
-                "telefon": prov.telefon,
-                "email": prov.email,
-                "especialitat": prov.especialitat,
-                "actiu": prov.actiu,
-            },
-        )
-        if not str(ruta).startswith("transit://"):
-            await SovereignStorageGateway.drenar_cua_transit_empresa(db, emp_uuid)
-    except Exception as exc:
-        logger.warning("No s'ha pogut sincronitzar proveïdor %s al disc sobirà: %s", prov.id, exc)
+    await sincronitzar_fitxa_proveidor_disc(db, emp_uuid, prov, rol=rol)
 
-    iban_ocult = "****" + prov.iban_xifrat_simetric[-4:] if prov.iban_xifrat_simetric else None
+    docs_cae = (
+        await db.execute(
+            select(DocumentCAERC).where(
+                DocumentCAERC.empresa_id == emp_uuid, DocumentCAERC.proveidor_id == prov.id
+            )
+        )
+    ).scalars().all()
+    estat_cae, dies_restants, alerta_cae = calcular_estat_cae_docs(docs_cae)
+
+    return _serialitzar_proveidor_item(
+        prov,
+        is_enginyer=is_enginyer,
+        estat_cae=estat_cae,
+        dies_restants_cae=dies_restants,
+        alerta_cae=alerta_cae,
+    )
+
+
+@router.post("/{proveidor_id}/validar-revisio")
+async def validar_revisio_proveidor(
+    request: Request,
+    proveidor_id: uuid.UUID,
+    payload: ValidarRevisioRequest,
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "SECRETARIA", "ENGINYER"])),
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+) -> Dict[str, Any]:
+    """Revisa i valida un proveïdor pendent (creat per OCR Magatzem) o el fusiona amb un proveïdor existent."""
+    emp_uuid = _resolve_emp_uuid(request, claims)
+    rol = str(claims.get("rol", "")).upper()
+    is_enginyer = rol == "ENGINYER"
+    actor_nom = _resolve_actor_name(claims)
+
+    prov = (
+        await db.execute(
+            select(Proveidor).where(Proveidor.id == proveidor_id, Proveidor.empresa_id == emp_uuid)
+        )
+    ).scalars().first()
+    if not prov:
+        raise HTTPException(status_code=404, detail="Proveïdor no trobat")
+
+    # Cas A: Fusió amb un proveïdor existent (quan l'OCR va crear un duplicat temporal)
+    if payload.fusionar_amb_proveidor_id:
+        if payload.fusionar_amb_proveidor_id == proveidor_id:
+            raise HTTPException(status_code=422, detail="No es pot fusionar un proveïdor amb si mateix")
+        desti = (
+            await db.execute(
+                select(Proveidor).where(
+                    Proveidor.id == payload.fusionar_amb_proveidor_id,
+                    Proveidor.empresa_id == emp_uuid,
+                )
+            )
+        ).scalars().first()
+        if not desti:
+            raise HTTPException(status_code=404, detail="Proveïdor destí no trobat")
+
+        # Evitar col·lisions d'albarans amb mateix número al destí
+        albs_desti_nums = {
+            a.numero_albara
+            for a in (
+                await db.execute(
+                    select(AlbaraProveidor).where(
+                        AlbaraProveidor.empresa_id == emp_uuid,
+                        AlbaraProveidor.proveidor_id == desti.id,
+                    )
+                )
+            ).scalars().all()
+        }
+        albs_origen = (
+            await db.execute(
+                select(AlbaraProveidor).where(
+                    AlbaraProveidor.empresa_id == emp_uuid,
+                    AlbaraProveidor.proveidor_id == prov.id,
+                )
+            )
+        ).scalars().all()
+        for a in albs_origen:
+            if a.numero_albara in albs_desti_nums:
+                a.numero_albara = f"{a.numero_albara}-{str(a.id)[:4].upper()}"
+            a.proveidor_id = desti.id
+
+        await db.execute(
+            update(Article)
+            .where(Article.empresa_id == emp_uuid, Article.proveidor_id == prov.id)
+            .values(proveidor_id=desti.id)
+        )
+        await db.execute(
+            update(DocumentCAERC)
+            .where(DocumentCAERC.empresa_id == emp_uuid, DocumentCAERC.proveidor_id == prov.id)
+            .values(proveidor_id=desti.id)
+        )
+        await db.execute(
+            update(DevolucioProveidor)
+            .where(
+                DevolucioProveidor.empresa_id == emp_uuid,
+                DevolucioProveidor.proveidor_id == prov.id,
+            )
+            .values(proveidor_id=desti.id)
+        )
+        await db.execute(
+            update(NotaProveidor)
+            .where(NotaProveidor.empresa_id == emp_uuid, NotaProveidor.proveidor_id == prov.id)
+            .values(proveidor_id=desti.id)
+        )
+        if not is_enginyer:
+            facs_desti_nums = {
+                f.numero_factura
+                for f in (
+                    await db.execute(
+                        select(FacturaProveidor).where(
+                            FacturaProveidor.empresa_id == emp_uuid,
+                            FacturaProveidor.proveidor_id == desti.id,
+                        )
+                    )
+                ).scalars().all()
+            }
+            facs_origen = (
+                await db.execute(
+                    select(FacturaProveidor).where(
+                        FacturaProveidor.empresa_id == emp_uuid,
+                        FacturaProveidor.proveidor_id == prov.id,
+                    )
+                )
+            ).scalars().all()
+            for f in facs_origen:
+                if f.numero_factura in facs_desti_nums:
+                    f.numero_factura = f"{f.numero_factura}-{str(f.id)[:4].upper()}"
+                f.proveidor_id = desti.id
+
+        # Completar camps buits del destí amb les dades de l'origen si n'hi havia
+        if not desti.telefon and prov.telefon:
+            desti.telefon = prov.telefon
+        if not desti.email and prov.email:
+            desti.email = prov.email
+        if not desti.adreca_fiscal and prov.adreca_fiscal:
+            desti.adreca_fiscal = prov.adreca_fiscal
+
+        nota_fusio = NotaProveidor(
+            empresa_id=emp_uuid,
+            proveidor_id=desti.id,
+            tipus="GENERAL",
+            contingut=f"Fusionat proveïdor temporal OCR {prov.codi} ({prov.rao_social}, NIF {prov.nif}) dins aquesta fitxa.",
+            autor_nom=actor_nom,
+            autor_rol=rol,
+        )
+        db.add(nota_fusio)
+
+        orphan_id = str(prov.id)
+        await db.delete(prov)
+        await db.commit()
+
+        try:
+            await SovereignStorageGateway.esborrar_entitat_json(
+                db, emp_uuid, "proveidors", orphan_id
+            )
+        except Exception:
+            pass
+        await sincronitzar_fitxa_proveidor_disc(db, emp_uuid, desti, rol=rol)
+
+        return {
+            "estat": "FUSIONAT",
+            "proveidor_origen_id": orphan_id,
+            "proveidor_desti_id": str(desti.id),
+            "proveidor_desti_codi": desti.codi,
+            "proveidor_desti_nom": desti.rao_social,
+        }
+
+    # Cas B: Validar NIF i IBAN ABANS de mutar cap atribut de l'objecte ORM
+    nif_nou: Optional[str] = None
+    if payload.nif is not None and payload.nif.strip():
+        nif_net = payload.nif.strip().upper()
+        if nif_net != prov.nif:
+            dup = (
+                await db.execute(
+                    select(Proveidor).where(
+                        Proveidor.empresa_id == emp_uuid,
+                        Proveidor.nif == nif_net,
+                        Proveidor.id != prov.id,
+                    )
+                )
+            ).scalars().first()
+            if dup:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"El NIF {nif_net} ja existeix al proveïdor {dup.codi} ({dup.rao_social}). Pots fusionar-lo directament.",
+                )
+            nif_nou = nif_net
+
+    iban_nou: Optional[str] = None
+    if not is_enginyer and payload.iban is not None and payload.iban.strip():
+        iban_net = _normalitzar_iban_valid(payload.iban)
+        if prov.iban_xifrat_simetric and prov.iban_xifrat_simetric != iban_net:
+            raise HTTPException(
+                status_code=409,
+                detail="El proveïdor ja té un IBAN registrat; usa el protocol BEC per canviar-lo.",
+            )
+        iban_nou = iban_net
+
+    if payload.rao_social is not None and payload.rao_social.strip():
+        prov.rao_social = payload.rao_social.strip()
+    if payload.nom_comercial is not None:
+        prov.nom_comercial = payload.nom_comercial.strip() or None
+    if nif_nou is not None:
+        prov.nif = nif_nou
+    if payload.telefon is not None:
+        prov.telefon = payload.telefon.strip() or None
+    if payload.telefon_secundari is not None:
+        prov.telefon_secundari = payload.telefon_secundari.strip() or None
+    if payload.email is not None:
+        prov.email = payload.email.strip().lower() or None
+    if payload.adreca_fiscal is not None:
+        prov.adreca_fiscal = payload.adreca_fiscal.strip() or None
+    parsed_adr = parsejar_adreca_fiscal(
+        prov.adreca_fiscal, payload.codi_postal or prov.codi_postal, payload.poblacio or prov.poblacio, payload.provincia or prov.provincia
+    )
+    if payload.codi_postal is not None or parsed_adr["codi_postal"]:
+        prov.codi_postal = (payload.codi_postal or parsed_adr["codi_postal"] or "").strip() or None
+    if payload.poblacio is not None or parsed_adr["poblacio"]:
+        prov.poblacio = (payload.poblacio or parsed_adr["poblacio"] or "").strip() or None
+    if payload.provincia is not None or parsed_adr["provincia"]:
+        prov.provincia = (payload.provincia or parsed_adr["provincia"] or "").strip() or None
+    if payload.web is not None:
+        prov.web = payload.web.strip() or None
+    if payload.persona_contacte is not None:
+        prov.persona_contacte = payload.persona_contacte.strip() or None
+    if payload.dades_contacte is not None:
+        prov.dades_contacte = payload.dades_contacte.strip() or None
+    if payload.especialitat is not None and payload.especialitat.strip():
+        prov.especialitat = payload.especialitat.strip().upper()
+    if payload.notes is not None:
+        prov.notes = payload.notes.strip() or None
+
+    if not is_enginyer:
+        if payload.condicions_pagament is not None:
+            prov.condicions_pagament = payload.condicions_pagament.strip() or None
+        if payload.dies_pagament is not None:
+            prov.dies_pagament = payload.dies_pagament
+        if payload.descompte_general_percent is not None:
+            prov.descompte_general_percent = float(payload.descompte_general_percent)
+        if payload.percentatge_retencio_garantia is not None:
+            prov.percentatge_retencio_garantia = float(payload.percentatge_retencio_garantia)
+        if payload.es_recc is not None:
+            prov.es_recc = bool(payload.es_recc)
+        if payload.aplica_isp_defecte is not None:
+            prov.aplica_isp_defecte = bool(payload.aplica_isp_defecte)
+        if iban_nou is not None:
+            prov.iban_xifrat_simetric = iban_nou
+
+    prov.pendent_revisio = False
+    prov.revisat_at = datetime.now(timezone.utc)
+    prov.revisat_per_nom = actor_nom
+    prov.updated_at = datetime.now(timezone.utc)
+    await db.commit()
+
+    await sincronitzar_fitxa_proveidor_disc(db, emp_uuid, prov, rol=rol)
+    return {
+        "estat": "VALIDAT",
+        "proveidor": _serialitzar_proveidor_item(prov, is_enginyer=is_enginyer),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Devolucions a Proveïdor
+# ---------------------------------------------------------------------------
+
+
+@router.get("/{proveidor_id}/devolucions")
+async def llistar_devolucions_proveidor(
+    request: Request,
+    proveidor_id: uuid.UUID,
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "SECRETARIA", "ENGINYER"])),
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+) -> List[Dict[str, Any]]:
+    emp_uuid = _resolve_emp_uuid(request, claims)
+    is_enginyer = str(claims.get("rol", "")).upper() == "ENGINYER"
+
+    exists = (
+        await db.execute(
+            select(Proveidor.id).where(Proveidor.id == proveidor_id, Proveidor.empresa_id == emp_uuid)
+        )
+    ).scalar_one_or_none()
+    if not exists:
+        raise HTTPException(status_code=404, detail="Proveïdor no trobat")
+
+    devs = (
+        await db.execute(
+            select(DevolucioProveidor)
+            .where(
+                DevolucioProveidor.empresa_id == emp_uuid,
+                DevolucioProveidor.proveidor_id == proveidor_id,
+            )
+            .order_by(DevolucioProveidor.data_devolucio.desc(), DevolucioProveidor.created_at.desc())
+        )
+    ).scalars().all()
+
+    return [
+        {
+            "id": str(d.id),
+            "numero_devolucio": d.numero_devolucio,
+            "data_devolucio": d.data_devolucio.isoformat() if d.data_devolucio else None,
+            "albara_id": str(d.albara_id) if d.albara_id else None,
+            "article_id": str(d.article_id) if d.article_id else None,
+            "descripcio": d.descripcio,
+            "quantitat": float(d.quantitat or 0.0),
+            "import_eur": None if is_enginyer else float(d.import_eur or 0.0),
+            "motiu": d.motiu,
+            "estat": d.estat,
+            "numero_abonament": d.numero_abonament,
+            "descomptat_estoc": bool(d.descomptat_estoc),
+            "notes": d.notes,
+            "usuari_nom": d.usuari_nom,
+            "created_at": d.created_at.isoformat() if d.created_at else None,
+        }
+        for d in devs
+    ]
+
+
+@router.post("/{proveidor_id}/devolucions", status_code=status.HTTP_201_CREATED)
+async def crear_devolucio_proveidor(
+    request: Request,
+    proveidor_id: uuid.UUID,
+    payload: DevolucioCreateRequest,
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "SECRETARIA", "ENGINYER"])),
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+) -> Dict[str, Any]:
+    """Registra una devolució de material a proveïdor amb opció de descompte atòmic d'estoc."""
+    emp_uuid = _resolve_emp_uuid(request, claims)
+    rol = str(claims.get("rol", "")).upper()
+    is_enginyer = rol == "ENGINYER"
+
+    prov = (
+        await db.execute(
+            select(Proveidor).where(Proveidor.id == proveidor_id, Proveidor.empresa_id == emp_uuid)
+        )
+    ).scalars().first()
+    if not prov:
+        raise HTTPException(status_code=404, detail="Proveïdor no trobat")
+
+    motiu_net = payload.motiu.strip().upper()
+    if motiu_net not in MOTIUS_DEVOLUCIO_VALIDS:
+        raise HTTPException(status_code=422, detail=f"Motiu de devolució invàlid: {motiu_net}")
+
+    estat_net = payload.estat.strip().upper()
+    if estat_net not in ESTATS_DEVOLUCIO_VALIDS:
+        raise HTTPException(status_code=422, detail=f"Estat de devolució invàlid: {estat_net}")
+
+    if payload.albara_id:
+        alb_ok = (
+            await db.execute(
+                select(AlbaraProveidor.id).where(
+                    AlbaraProveidor.id == payload.albara_id,
+                    AlbaraProveidor.proveidor_id == prov.id,
+                    AlbaraProveidor.empresa_id == emp_uuid,
+                )
+            )
+        ).scalar_one_or_none()
+        if not alb_ok:
+            raise HTTPException(status_code=404, detail="Albarà vinculat no trobat per a aquest proveïdor")
+
+    # Generar número correlatiu DEV-XXXX per empresa
+    total_exist = (
+        await db.execute(
+            select(func.count(DevolucioProveidor.id)).where(DevolucioProveidor.empresa_id == emp_uuid)
+        )
+    ).scalar() or 0
+    num_dev = f"DEV-{date.today().year}-{int(total_exist) + 1:04d}"
+
+    descomptat = False
+    if payload.descomptar_estoc and payload.article_id:
+        art = (
+            await db.execute(
+                select(Article)
+                .where(Article.id == payload.article_id, Article.empresa_id == emp_uuid)
+                .with_for_update()
+            )
+        ).scalars().first()
+        if not art:
+            raise HTTPException(status_code=404, detail="Article vinculat no trobat")
+
+        mag = (
+            await db.execute(
+                select(Magatzem).where(
+                    Magatzem.empresa_id == emp_uuid,
+                    Magatzem.tipus == "NAU_CENTRAL",
+                )
+            )
+        ).scalars().first()
+        if not mag:
+            mag = (
+                await db.execute(select(Magatzem).where(Magatzem.empresa_id == emp_uuid).limit(1))
+            ).scalars().first()
+
+        if mag:
+            estoc = (
+                await db.execute(
+                    select(EstocMagatzem)
+                    .where(
+                        EstocMagatzem.empresa_id == emp_uuid,
+                        EstocMagatzem.magatzem_id == mag.id,
+                        EstocMagatzem.article_id == art.id,
+                    )
+                    .with_for_update()
+                )
+            ).scalars().first()
+            if estoc:
+                nova_q = max(0.0, float(estoc.quantitat_fisica or 0.0) - float(payload.quantitat))
+                estoc.quantitat_fisica = nova_q
+                art.estoc_total_actual = max(
+                    0.0, float(art.estoc_total_actual or 0.0) - float(payload.quantitat)
+                )
+                db.add(
+                    MovimentEstoc(
+                        empresa_id=emp_uuid,
+                        magatzem_id=mag.id,
+                        article_id=art.id,
+                        tipus_moviment="DEVOLUCIO",
+                        quantitat=float(payload.quantitat),
+                        referencia_document=num_dev,
+                        notes=f"Devolució a proveïdor {prov.rao_social[:80]} ({motiu_net})",
+                    )
+                )
+                descomptat = True
+
+    dev = DevolucioProveidor(
+        empresa_id=emp_uuid,
+        proveidor_id=prov.id,
+        albara_id=payload.albara_id,
+        article_id=payload.article_id,
+        numero_devolucio=num_dev,
+        data_devolucio=payload.data_devolucio or date.today(),
+        descripcio=payload.descripcio.strip(),
+        quantitat=float(payload.quantitat),
+        import_eur=0.0 if is_enginyer else float(payload.import_eur or 0.0),
+        motiu=motiu_net,
+        estat=estat_net,
+        numero_abonament=(payload.numero_abonament or "").strip() or None,
+        descomptat_estoc=descomptat,
+        notes=(payload.notes or "").strip() or None,
+        usuari_nom=_resolve_actor_name(claims),
+    )
+    db.add(dev)
+    await db.commit()
+
+    await sincronitzar_fitxa_proveidor_disc(db, emp_uuid, prov, rol=rol)
 
     return {
-        "id": prov.id,
-        "codi": prov.codi,
-        "rao_social": prov.rao_social,
-        "nif": prov.nif,
-        "telefon": prov.telefon,
-        "email": prov.email,
-        "especialitat": prov.especialitat,
-        "iban": None,
-        "iban_ofuscat": iban_ocult,
-        "iban_visible": "**** (Restringit)" if rol == "ENGINYER" else (iban_ocult or "Sense IBAN"),
-        "actiu": prov.actiu,
-        "es_recc": prov.es_recc,
-        "aplica_isp_defecte": prov.aplica_isp_defecte,
+        "id": str(dev.id),
+        "numero_devolucio": dev.numero_devolucio,
+        "data_devolucio": dev.data_devolucio.isoformat(),
+        "albara_id": str(dev.albara_id) if dev.albara_id else None,
+        "article_id": str(dev.article_id) if dev.article_id else None,
+        "descripcio": dev.descripcio,
+        "quantitat": float(dev.quantitat),
+        "import_eur": None if is_enginyer else float(dev.import_eur),
+        "motiu": dev.motiu,
+        "estat": dev.estat,
+        "numero_abonament": dev.numero_abonament,
+        "descomptat_estoc": dev.descomptat_estoc,
+        "notes": dev.notes,
+        "usuari_nom": dev.usuari_nom,
     }
+
+
+@router.patch("/{proveidor_id}/devolucions/{devolucio_id}")
+async def actualitzar_devolucio_proveidor(
+    request: Request,
+    proveidor_id: uuid.UUID,
+    devolucio_id: uuid.UUID,
+    payload: DevolucioUpdateRequest,
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "SECRETARIA", "ENGINYER"])),
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+) -> Dict[str, Any]:
+    emp_uuid = _resolve_emp_uuid(request, claims)
+    rol = str(claims.get("rol", "")).upper()
+    is_enginyer = rol == "ENGINYER"
+
+    dev = (
+        await db.execute(
+            select(DevolucioProveidor).where(
+                DevolucioProveidor.id == devolucio_id,
+                DevolucioProveidor.proveidor_id == proveidor_id,
+                DevolucioProveidor.empresa_id == emp_uuid,
+            )
+        )
+    ).scalars().first()
+    if not dev:
+        raise HTTPException(status_code=404, detail="Devolució no trobada")
+
+    prov = (
+        await db.execute(
+            select(Proveidor).where(Proveidor.id == proveidor_id, Proveidor.empresa_id == emp_uuid)
+        )
+    ).scalars().first()
+
+    if payload.estat is not None:
+        estat_net = payload.estat.strip().upper()
+        if estat_net not in ESTATS_DEVOLUCIO_VALIDS:
+            raise HTTPException(status_code=422, detail=f"Estat invàlid: {estat_net}")
+        dev.estat = estat_net
+    if payload.motiu is not None:
+        motiu_net = payload.motiu.strip().upper()
+        if motiu_net not in MOTIUS_DEVOLUCIO_VALIDS:
+            raise HTTPException(status_code=422, detail=f"Motiu invàlid: {motiu_net}")
+        dev.motiu = motiu_net
+    if payload.numero_abonament is not None:
+        dev.numero_abonament = payload.numero_abonament.strip() or None
+    if payload.import_eur is not None and not is_enginyer:
+        dev.import_eur = float(payload.import_eur)
+    if payload.notes is not None:
+        dev.notes = payload.notes.strip() or None
+
+    dev.updated_at = datetime.now(timezone.utc)
+    await db.commit()
+
+    if prov:
+        await sincronitzar_fitxa_proveidor_disc(db, emp_uuid, prov, rol=rol)
+
+    return {
+        "id": str(dev.id),
+        "numero_devolucio": dev.numero_devolucio,
+        "estat": dev.estat,
+        "numero_abonament": dev.numero_abonament,
+        "import_eur": None if is_enginyer else float(dev.import_eur or 0.0),
+        "motiu": dev.motiu,
+        "notes": dev.notes,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Notes i Comentaris Cronològics del Proveïdor
+# ---------------------------------------------------------------------------
+
+
+@router.get("/{proveidor_id}/notes")
+async def llistar_notes_proveidor(
+    request: Request,
+    proveidor_id: uuid.UUID,
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "SECRETARIA", "ENGINYER"])),
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+) -> List[Dict[str, Any]]:
+    emp_uuid = _resolve_emp_uuid(request, claims)
+    is_enginyer = str(claims.get("rol", "")).upper() == "ENGINYER"
+
+    stmt = (
+        select(NotaProveidor)
+        .where(
+            NotaProveidor.empresa_id == emp_uuid,
+            NotaProveidor.proveidor_id == proveidor_id,
+        )
+        .order_by(NotaProveidor.created_at.desc())
+    )
+    if is_enginyer:
+        stmt = stmt.where(NotaProveidor.tipus != "COMPTABILITAT")
+    notes = (await db.execute(stmt)).scalars().all()
+    return [
+        {
+            "id": str(n.id),
+            "tipus": n.tipus,
+            "contingut": n.contingut,
+            "autor_nom": n.autor_nom,
+            "autor_rol": n.autor_rol,
+            "created_at": n.created_at.isoformat() if n.created_at else None,
+        }
+        for n in notes
+    ]
+
+
+@router.post("/{proveidor_id}/notes", status_code=status.HTTP_201_CREATED)
+async def crear_nota_proveidor(
+    request: Request,
+    proveidor_id: uuid.UUID,
+    payload: NotaCreateRequest,
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "SECRETARIA", "ENGINYER"])),
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+) -> Dict[str, Any]:
+    emp_uuid = _resolve_emp_uuid(request, claims)
+    rol = str(claims.get("rol", "")).upper()
+    tipus_net = payload.tipus.strip().upper()
+    if tipus_net not in TIPUS_NOTES_VALIDS:
+        raise HTTPException(status_code=422, detail=f"Tipus de nota invàlid: {tipus_net}")
+    if rol == "ENGINYER" and tipus_net == "COMPTABILITAT":
+        raise HTTPException(
+            status_code=403,
+            detail="Veto d'Enginyer: les notes de comptabilitat són exclusives de Direcció/Secretaria.",
+        )
+
+    prov = (
+        await db.execute(
+            select(Proveidor).where(Proveidor.id == proveidor_id, Proveidor.empresa_id == emp_uuid)
+        )
+    ).scalars().first()
+    if not prov:
+        raise HTTPException(status_code=404, detail="Proveïdor no trobat")
+
+    nota = NotaProveidor(
+        empresa_id=emp_uuid,
+        proveidor_id=prov.id,
+        tipus=tipus_net,
+        contingut=payload.contingut.strip(),
+        autor_nom=_resolve_actor_name(claims),
+        autor_rol=rol,
+    )
+    db.add(nota)
+    await db.commit()
+
+    await sincronitzar_fitxa_proveidor_disc(db, emp_uuid, prov, rol=rol)
+
+    return {
+        "id": str(nota.id),
+        "tipus": nota.tipus,
+        "contingut": nota.contingut,
+        "autor_nom": nota.autor_nom,
+        "autor_rol": nota.autor_rol,
+        "created_at": nota.created_at.isoformat() if nota.created_at else None,
+    }
+
+
+@router.delete(
+    "/{proveidor_id}/notes/{note_id}",
+    dependencies=[Depends(require_roles(["BOSS", "SECRETARIA"]))],
+)
+async def eliminar_nota_proveidor(
+    request: Request,
+    proveidor_id: uuid.UUID,
+    note_id: uuid.UUID,
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+) -> Dict[str, Any]:
+    emp_uuid = _resolve_emp_uuid(request, claims)
+    rol = str(claims.get("rol", "BOSS")).upper()
+
+    nota = (
+        await db.execute(
+            select(NotaProveidor).where(
+                NotaProveidor.id == note_id,
+                NotaProveidor.proveidor_id == proveidor_id,
+                NotaProveidor.empresa_id == emp_uuid,
+            )
+        )
+    ).scalars().first()
+    if not nota:
+        raise HTTPException(status_code=404, detail="Nota no trobada")
+
+    prov = (
+        await db.execute(
+            select(Proveidor).where(Proveidor.id == proveidor_id, Proveidor.empresa_id == emp_uuid)
+        )
+    ).scalars().first()
+
+    await db.delete(nota)
+    await db.commit()
+
+    if prov:
+        await sincronitzar_fitxa_proveidor_disc(db, emp_uuid, prov, rol=rol)
+    return {"estat": "ELIMINADA", "id": str(note_id)}
 
 
 @router.post("/ocr-draft")
 async def ocr_proveidor_draft(
     request: Request,
     file: UploadFile = File(...),
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "SECRETARIA", "ENGINYER"])),
     db: AsyncSession = Depends(get_db_with_tenant_context),
 ) -> Dict[str, Any]:
-    """
-    (RF-00 Alta Màgica OCR) Processa una targeta CIF o factura proforma
-    per extreure estructuradament les dades del Proveïdor i fer un "Zero Data Entry".
-    """
-    empresa_id = request.state.empresa_id
-    if not empresa_id or empresa_id == "undefined":
-        raise HTTPException(status_code=401)
+    """(RF-00 Alta Màgica OCR) Processa una targeta CIF o factura proforma per extreure dades del Proveïdor."""
+    emp_uuid = _resolve_emp_uuid(request, claims)
+    rol = str(claims.get("rol", "")).upper()
 
     file_bytes = await file.read()
 
     from app.services.ocr_service import obtenir_context_ia_empresa, processar_ocr_proveidor
 
-    node_ia_url, vault_token, _ = await obtenir_context_ia_empresa(db, str(empresa_id))
+    node_ia_url, vault_token, _ = await obtenir_context_ia_empresa(db, str(emp_uuid))
     resultat = await processar_ocr_proveidor(
         file_bytes,
         node_ia_url=node_ia_url,
         vault_token=vault_token,
     )
-
+    if rol == "ENGINYER":
+        resultat["iban"] = None
     return resultat

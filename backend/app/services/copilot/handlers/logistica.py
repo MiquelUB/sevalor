@@ -92,6 +92,17 @@ class SubagentLogisticaEstoc(BaseSubagent):
             "magatzem",
             "proveïdor",
             "proveidor",
+            "proveïdors",
+            "proveidors",
+            "cae",
+            "pòlissa rc",
+            "polissa rc",
+            "devolució",
+            "devolucio",
+            "devolucions",
+            "revisar",
+            "subcontracta",
+            "subcontractes",
             "replanificar",
             "replanifica",
             "reprogramar",
@@ -206,6 +217,17 @@ class SubagentLogisticaEstoc(BaseSubagent):
                 proveidor_nom=args.get("proveidor_nom"),
                 tipus=args.get("tipus"),
                 limit=int(args.get("limit", 5)),
+                caller_role=caller_role,
+            )
+        if tool_name == "get_supplier_info":
+            return await self.tool_get_supplier_info(
+                db,
+                empresa_id,
+                proveidor_nom=args.get("proveidor_nom"),
+                nomes_pendents_revisio=bool(args.get("nomes_pendents_revisio", False)),
+                nomes_cae_caducat=bool(args.get("nomes_cae_caducat", False)),
+                especialitat=args.get("especialitat"),
+                limit=int(args.get("limit", 10)),
                 caller_role=caller_role,
             )
         return {"error": f"Eina no suportada pel subagent de logistica: {tool_name}"}
@@ -617,8 +639,14 @@ class SubagentLogisticaEstoc(BaseSubagent):
         docs: List[Dict[str, Any]] = []
         tipus_filtre = (tipus or "").strip().lower()
         prov_filter = (proveidor_nom or "").strip().lower()
+        rol_up = (caller_role or "").upper()
+        can_see_finances = rol_up in ("BOSS", "ADMIN", "SECRETARIA", "COMPTABILITAT")
 
-        proveidors = await self.read_sovereign_category(db, empresa_id, "proveidors")
+        proveidors_raw = await self.read_sovereign_category(db, empresa_id, "proveidors")
+        proveidors = [
+            p for p in proveidors_raw
+            if isinstance(p, dict) and not str(p.get("id") or "").startswith("bec_pend_")
+        ]
         prov_map = {str(p.get("id")): str(p.get("rao_social") or "") for p in proveidors if p.get("id")}
 
         if tipus_filtre in ("", "albara", "albarans", "albarà"):
@@ -630,24 +658,21 @@ class SubagentLogisticaEstoc(BaseSubagent):
                 )
                 if prov_filter and prov_filter not in p_nom.lower():
                     continue
-                docs.append(
-                    {
-                        "id": str(alb.get("id")),
-                        "tipus": "ALBARA",
-                        "numero": alb.get("numero_albara") or alb.get("numero"),
-                        "proveidor": p_nom,
-                        "data": alb.get("data_albara") or alb.get("data"),
-                        "estat": alb.get("estat"),
-                    }
-                )
+                item_doc: Dict[str, Any] = {
+                    "id": str(alb.get("id")),
+                    "tipus": "ALBARA",
+                    "numero": alb.get("numero_albara") or alb.get("numero"),
+                    "proveidor": p_nom,
+                    "data": alb.get("data_albara") or alb.get("data"),
+                    "estat": alb.get("estat"),
+                }
+                if can_see_finances and alb.get("import_total") is not None:
+                    item_doc["import_total"] = float(alb.get("import_total") or 0.0)
+                docs.append(item_doc)
                 if len(docs) >= limit:
                     break
 
-        if tipus_filtre in ("", "factura", "factures") and caller_role in (
-            "BOSS",
-            "ADMIN",
-            "COMPTABILITAT",
-        ):
+        if tipus_filtre in ("", "factura", "factures") and can_see_finances:
             factures_prov = await self.read_sovereign_category(db, empresa_id, "factures_proveidors")
             for fac in factures_prov:
                 p_nom = (
@@ -673,6 +698,32 @@ class SubagentLogisticaEstoc(BaseSubagent):
                 if len(docs) >= limit * 2:
                     break
 
+        if tipus_filtre in ("", "devolucio", "devolucions", "devolució"):
+            for p in proveidors:
+                p_nom = str(p.get("rao_social") or "Proveïdor")
+                if prov_filter and prov_filter not in p_nom.lower():
+                    continue
+                for dev in p.get("devolucions") or []:
+                    if not isinstance(dev, dict):
+                        continue
+                    dev_item: Dict[str, Any] = {
+                        "id": str(dev.get("id") or ""),
+                        "tipus": "DEVOLUCIO",
+                        "numero": dev.get("numero_devolucio"),
+                        "proveidor": p_nom,
+                        "data": dev.get("data_devolucio"),
+                        "descripcio": dev.get("descripcio"),
+                        "quantitat": dev.get("quantitat"),
+                        "motiu": dev.get("motiu"),
+                        "estat": dev.get("estat"),
+                        "numero_abonament": dev.get("numero_abonament"),
+                    }
+                    if can_see_finances:
+                        dev_item["import_eur"] = float(dev.get("import_eur") or 0.0)
+                    docs.append(dev_item)
+                    if len(docs) >= limit * 3:
+                        break
+
         return {
             "trobat": len(docs) > 0,
             "total_documents": len(docs),
@@ -682,6 +733,144 @@ class SubagentLogisticaEstoc(BaseSubagent):
                 if docs
                 else "No s'ha trobat cap document de proveïdor amb els criteris indicats."
             ),
+        }
+
+    async def tool_get_supplier_info(
+        self,
+        db: AsyncSession,
+        empresa_id: uuid.UUID,
+        proveidor_nom: Optional[str] = None,
+        nomes_pendents_revisio: bool = False,
+        nomes_cae_caducat: bool = False,
+        especialitat: Optional[str] = None,
+        limit: int = 10,
+        caller_role: Optional[str] = None,
+    ) -> dict:
+        """Consulta la fitxa 360 sobirana dels proveïdors (respectant la barrera econòmica per rol)."""
+        rol_up = (caller_role or "").upper()
+        can_see_finances = rol_up in ("BOSS", "ADMIN", "SECRETARIA", "COMPTABILITAT")
+        terme = (proveidor_nom or "").strip().lower()
+        esp_filter = (especialitat or "").strip().upper()
+
+        raw_provs = await self.read_sovereign_category(db, empresa_id, "proveidors")
+        proveidors: List[Dict[str, Any]] = []
+        for p in raw_provs:
+            if not isinstance(p, dict):
+                continue
+            if str(p.get("id") or "").startswith("bec_pend_"):
+                continue
+            if nomes_pendents_revisio and not bool(p.get("pendent_revisio")):
+                continue
+            if nomes_cae_caducat and str(p.get("estat_cae") or "").upper() not in (
+                "CADUCAT",
+                "CRITIC",
+                "URGENT",
+            ):
+                continue
+            if esp_filter and str(p.get("especialitat") or "").upper() != esp_filter:
+                continue
+            if terme:
+                haystack = " ".join(
+                    str(p.get(k) or "")
+                    for k in ("codi", "rao_social", "nom_comercial", "nif", "poblacio", "persona_contacte")
+                ).lower()
+                if terme not in haystack:
+                    continue
+
+            ult_alb = p.get("ultim_albara")
+            if isinstance(ult_alb, dict) and not can_see_finances:
+                ult_alb = {k: v for k, v in ult_alb.items() if k != "import_total"}
+
+            comentaris_raw = p.get("comentaris") or []
+            comentaris = [
+                c
+                for c in comentaris_raw
+                if isinstance(c, dict)
+                and (can_see_finances or str(c.get("tipus") or "").upper() != "COMPTABILITAT")
+            ][:10]
+
+            devolucions_raw = p.get("devolucions") or []
+            devolucions = []
+            for d in devolucions_raw[:10]:
+                if not isinstance(d, dict):
+                    continue
+                d_copy = dict(d)
+                if not can_see_finances:
+                    d_copy.pop("import_eur", None)
+                devolucions.append(d_copy)
+
+            item: Dict[str, Any] = {
+                "id": p.get("id"),
+                "codi": p.get("codi"),
+                "rao_social": p.get("rao_social"),
+                "nom_comercial": p.get("nom_comercial"),
+                "nif": p.get("nif"),
+                "especialitat": p.get("especialitat"),
+                "telefon": p.get("telefon"),
+                "telefon_secundari": p.get("telefon_secundari"),
+                "email": p.get("email"),
+                "web": p.get("web"),
+                "persona_contacte": p.get("persona_contacte"),
+                "adreca_fiscal": p.get("adreca_fiscal"),
+                "codi_postal": p.get("codi_postal"),
+                "poblacio": p.get("poblacio"),
+                "provincia": p.get("provincia"),
+                "pendent_revisio": bool(p.get("pendent_revisio")),
+                "origen_alta": p.get("origen_alta"),
+                "camps_incomplets": p.get("camps_incomplets") or [],
+                "estat_cae": p.get("estat_cae") or "SENSE_DOCUMENTS",
+                "dies_restants_cae": p.get("dies_restants_cae"),
+                "documents_cae": p.get("documents_cae") or [],
+                "ultim_albara": ult_alb,
+                "num_albarans": len(p.get("albarans") or []),
+                "devolucions": devolucions,
+                "notes": p.get("notes"),
+                "comentaris": comentaris,
+                "actiu": bool(p.get("actiu", True)),
+            }
+
+            if can_see_finances:
+                item["condicions_pagament"] = p.get("condicions_pagament")
+                item["dies_pagament"] = p.get("dies_pagament")
+                item["descompte_general_percent"] = p.get("descompte_general_percent")
+                item["percentatge_retencio_garantia"] = p.get("percentatge_retencio_garantia")
+                item["iban_ofuscat"] = p.get("iban_ofuscat")
+                resum_ec = p.get("resum_economic")
+                if isinstance(resum_ec, dict):
+                    item["resum_economic"] = {
+                        "gasto_mensual_eur": resum_ec.get("gasto_mensual_eur", 0.0),
+                        "gasto_anual_eur": resum_ec.get("gasto_anual_eur", 0.0),
+                        "gasto_total_eur": resum_ec.get("gasto_total_eur", 0.0),
+                        "pendent_pagament_eur": resum_ec.get("pendent_pagament_eur", 0.0),
+                        "albarans_pendents_facturar_eur": resum_ec.get(
+                            "albarans_pendents_facturar_eur", 0.0
+                        ),
+                        "total_devolucions_eur": resum_ec.get("total_devolucions_eur", 0.0),
+                        "devolucions_pendents_eur": resum_ec.get("devolucions_pendents_eur", 0.0),
+                        "num_factures": resum_ec.get("num_factures", 0),
+                    }
+
+            proveidors.append(item)
+            if len(proveidors) >= limit:
+                break
+
+        pendents_revisio_count = sum(1 for x in proveidors if x.get("pendent_revisio"))
+        cae_alerta_count = sum(
+            1 for x in proveidors if str(x.get("estat_cae") or "") in ("CADUCAT", "CRITIC", "URGENT")
+        )
+        missatge = (
+            f"S'han trobat {len(proveidors)} proveïdor(s) al disc sobirà"
+            f" ({pendents_revisio_count} pendent(s) de revisar, {cae_alerta_count} amb alerta CAE)."
+            if proveidors
+            else "No s'ha trobat cap proveïdor amb els criteris indicats."
+        )
+        return {
+            "trobat": len(proveidors) > 0,
+            "total_proveidors": len(proveidors),
+            "pendents_revisio": pendents_revisio_count,
+            "alertes_cae": cae_alerta_count,
+            "proveidors": proveidors,
+            "missatge": missatge,
         }
 
     async def tool_get_eines_stock(

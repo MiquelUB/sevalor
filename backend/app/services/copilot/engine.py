@@ -568,8 +568,10 @@ def _enllacos_per_eina(tool_name: Optional[str]) -> List[Dict[str, str]]:
         return []
     if tool_name in ("get_work_orders", "get_work_order_detail", "get_team_today", "get_timesheet", "get_open_incidents"):
         return [{"titol": "Ordres de Treball", "url": "/gestio/planificacio"}]
-    if tool_name in ("get_real_stock", "get_eines_stock", "get_stock_movements", "get_low_stock_alerts", "get_supplier_docs"):
+    if tool_name in ("get_real_stock", "get_eines_stock", "get_stock_movements", "get_low_stock_alerts"):
         return [{"titol": "Inventari de Magatzem", "url": "/gestio/magatzem"}]
+    if tool_name in ("get_supplier_docs", "get_supplier_info", "get_supplier_spending"):
+        return [{"titol": "Proveïdors & CAE", "url": "/gestio/proveidors"}]
     if tool_name in ("get_vehicle_info", "get_closest_vehicle", "get_fleet_status", "audit_itv_insurance_fleet", "get_vehicle_maintenance", "get_fuel_consumption"):
         return [{"titol": "Flota de Vehicles", "url": "/gestio/flota"}]
     if tool_name in ("search_clients", "get_client_history"):

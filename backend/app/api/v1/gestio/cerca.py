@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_db_with_tenant_context
 from app.core.security import require_roles
-from app.models.models import Article, Client, OrdreTreball, Usuari, Vehicle
+from app.models.models import Article, Client, OrdreTreball, Proveidor, Usuari, Vehicle
 
 router = APIRouter(
     prefix="/gestio/cerca",
@@ -220,6 +220,40 @@ async def cerca_spotlight(
                     entitat="USUARI",
                     tipus="OPERARI",
                     titol=f"{u.nom} {u.cognoms}".strip(),
+                    subtitol=sub,
+                    desc=sub,
+                    enllac=href,
+                    ref=href,
+                    esFinancera=False,
+                )
+            )
+
+    # 6. Proveïdors & CAE
+    if entitat_filtre in ("TOTS", "PROVEIDORS", "PROVEIDOR"):
+        stmt_prov = (
+            select(Proveidor)
+            .where(
+                Proveidor.empresa_id == emp_uuid,
+                or_(
+                    func.lower(Proveidor.rao_social).like(criteri),
+                    func.lower(func.coalesce(Proveidor.nom_comercial, "")).like(criteri),
+                    func.lower(Proveidor.nif).like(criteri),
+                    func.lower(Proveidor.codi).like(criteri),
+                ),
+            )
+            .limit(10)
+        )
+        res_prov = await db.execute(stmt_prov)
+        for p in res_prov.scalars().all():
+            revisio_tag = " [PER REVISAR]" if p.pendent_revisio else ""
+            sub = f"NIF: {p.nif} | {p.especialitat}{revisio_tag}"
+            href = f"/gestio/proveidors?id={p.id}"
+            resultats.append(
+                SpotlightResultItem(
+                    id=str(p.id),
+                    entitat="PROVEIDOR",
+                    tipus="PROVEIDOR",
+                    titol=f"{p.codi}: {p.rao_social}",
                     subtitol=sub,
                     desc=sub,
                     enllac=href,

@@ -1,175 +1,101 @@
 "use client";
-import { apiFetch, getApiBaseUrl } from "@/lib/api";
 
-
-import React, { useState, useEffect } from "react";
-import Link from "next/link";
+import React, { useState, useEffect, useRef, Suspense } from "react";
+import { useSearchParams } from "next/navigation";
 import {
   Factory,
-  Shield,
   ShieldAlert,
   ShieldCheck,
   AlertTriangle,
-  CheckCircle2,
-  Lock,
   PhoneCall,
-  FileCheck,
   PlusCircle,
   RefreshCw,
   Search,
-  Filter,
-  FileText,
-  AlertCircle,
-  Check,
-  X,
   CreditCard,
-  Building2,
+  X,
+  Eye,
+  Edit3,
+  CheckCircle2,
   HardHat,
-  ArrowRight,
-  ExternalLink,
-  ChevronRight,
+  FileText,
+  RotateCcw,
+  MessageSquare,
+  Sparkles,
 } from "lucide-react";
+import { apiFetch } from "@/lib/api";
 import { useGestio } from "@/lib/gestio-context";
+import ProveidorFitxa360Drawer, {
+  type ProveidorSummary,
+} from "@/components/gestio/ProveidorFitxa360Drawer";
+import ProveidorFormModal, {
+  type ProveidorFormInitial,
+} from "@/components/gestio/ProveidorFormModal";
 
-interface ProveidorItem {
-  id: string;
-  codi: string;
-  rao_social: string;
-  nif: string;
-  telefon: string;
-  email: string;
-  especialitat: string;
-  es_recc: boolean;
-  aplica_isp_defecte: boolean;
-  actiu: boolean;
-  estat_cae: "EN_VIGOR" | "PREVENTIU" | "AVIS" | "URGENT" | "CADUCAT" | "SENSE_DOCUMENTS";
-  dies_restants_cae: number | null;
-  alerta_cae: string;
-  bloqueig_bec: boolean;
-  detall_antifrau?: {
-    estat: string;
-    iban_vell: string;
-    iban_nou: string;
-    origen: string;
-    data_deteccio: string;
-  };
-  iban_visible: string;
-  volum_compres_eur: number | null;
-  retencio_salvaguarda_percent: number;
-}
+const fmtEur = (val: number | null | undefined) => {
+  if (val === null || val === undefined) return "—";
+  return new Intl.NumberFormat("ca-ES", {
+    style: "currency",
+    currency: "EUR",
+    minimumFractionDigits: 2,
+  }).format(val);
+};
 
-export default function GestioProveidorsPage() {
+const fmtDate = (iso: string | null | undefined) => {
+  if (!iso) return "—";
+  try {
+    return new Date(iso).toLocaleDateString("ca-ES", {
+      day: "2-digit",
+      month: "2-digit",
+      year: "numeric",
+    });
+  } catch {
+    return iso;
+  }
+};
+
+function GestioProveidorsContent() {
   const { rolActiu } = useGestio();
-  const [proveidors, setProveidors] = useState<ProveidorItem[]>([]);
+  const isEnginyer = rolActiu === "ENGINYER";
+  const searchParams = useSearchParams();
+
+  const [proveidors, setProveidors] = useState<ProveidorSummary[]>([]);
   const [carregant, setCarregant] = useState<boolean>(true);
   const [cerca, setCerca] = useState<string>("");
   const [filtreEspecialitat, setFiltreEspecialitat] = useState<string>("TOTS");
   const [filtreEstat, setFiltreEstat] = useState<string>("TOTS");
 
-  // Estat Modal Frau BEC / Canvi IBAN
+  // Fitxa 360° Drawer
+  const [fitxa360Id, setFitxa360Id] = useState<string | null>(null);
+  const [fitxa360Tab, setFitxa360Tab] = useState<
+    "resum" | "documents" | "devolucions" | "notes" | "cae"
+  >("resum");
+
+  // Modal Unificat Alta / Edició / Revisió OCR
+  const [formOpen, setFormOpen] = useState<boolean>(false);
+  const [formMode, setFormMode] = useState<"create" | "edit" | "review">("create");
+  const [formProv, setFormProv] = useState<ProveidorSummary | null>(null);
+  const [formInitial, setFormInitial] = useState<ProveidorFormInitial | null>(null);
+
+  // OCR Alta Màgica
+  const [hasCopilotIa, setHasCopilotIa] = useState<boolean>(true);
+  const [ocrLoading, setOcrLoading] = useState<boolean>(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Modals Frau BEC / Canvi IBAN
   const [modalBecObert, setModalBecObert] = useState<boolean>(false);
-  const [provSeleccionatBec, setProvSeleccionatBec] = useState<ProveidorItem | null>(null);
-  const [nouIbanInput, setNouIbanInput] = useState<string>("");
+  const [provSeleccionatBec, setProvSeleccionatBec] = useState<ProveidorSummary | null>(null);
   const [trucadaFeta, setTrucadaFeta] = useState<boolean>(false);
   const [personaContactada, setPersonaContactada] = useState<string>("");
   const [observacionsBec, setObservacionsBec] = useState<string>("");
 
-  // Estat Modal CAE / RC
-  const [modalCaeObert, setModalCaeObert] = useState<boolean>(false);
-  const [provSeleccionatCae, setProvSeleccionatCae] = useState<ProveidorItem | null>(null);
-  const [dataCaducitatCae, setDataCaducitatCae] = useState<string>("");
-  const [tipusDocCae, setTipusDocCae] = useState<string>("POLISSA_RC");
-  const [fitxerCae, setFitxerCae] = useState<File | null>(null);
-  const [pujantCae, setPujantCae] = useState<boolean>(false);
   const [modalSolicitudBecObert, setModalSolicitudBecObert] = useState<boolean>(false);
-  const [provSolicitudBec, setProvSolicitudBec] = useState<ProveidorItem | null>(null);
-  const [alternativesSubcontractes, setAlternativesSubcontractes] = useState<any[]>([]);
-  const [cercantAlternatives, setCercantAlternatives] = useState<boolean>(false);
-
-  // Estat Modal Alta Proveïdor
-  const [modalAltaObert, setModalAltaObert] = useState<boolean>(false);
-  const [hasCopilotIa, setHasCopilotIa] = useState<boolean>(true);
-  const [ocrLoading, setOcrLoading] = useState(false);
-  const [novaRaoSocial, setNovaRaoSocial] = useState<string>("");
-  const [nouNif, setNouNif] = useState<string>("");
-  const [nouTelefon, setNouTelefon] = useState<string>("");
-  const [nouEmail, setNouEmail] = useState<string>("");
-  const [novaEspecialitat, setNovaEspecialitat] = useState<string>("MATERIALS");
-  const [nouEsRecc, setNouEsRecc] = useState<boolean>(false);
-  const [nouAplicaIsp, setNouAplicaIsp] = useState<boolean>(false);
-  const [nouIban, setNouIban] = useState<string>("");
-
-  // Estat Modal Fitxa Proveïdor (Edició)
-  const [modalFitxaObert, setModalFitxaObert] = useState<boolean>(false);
-  const [provEdicio, setProvEdicio] = useState<ProveidorItem | null>(null);
-
-  const desarFitxa = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!provEdicio) return;
-    try {
-      await apiFetch(`/gestio/proveidors/${provEdicio.id}`, {
-        method: "PUT",
-        body: JSON.stringify({
-          rao_social: provEdicio.rao_social,
-          nif: provEdicio.nif,
-          telefon: provEdicio.telefon || null,
-          email: provEdicio.email || null,
-          especialitat: provEdicio.especialitat,
-          iban: null,
-        }),
-      });
-      setModalFitxaObert(false);
-      setProvEdicio(null);
-      await fetchProveidors();
-    } catch (err: any) {
-      alert(err?.message || "Error actualitzant la fitxa del proveïdor");
-    }
-  };
-
-
-  const fileInputRef = React.useRef<HTMLInputElement | null>(null);
-
-  const processFileOcr = async (file: File) => {
-    setOcrLoading(true);
-    try {
-      const formData = new FormData();
-      formData.append("file", file);
-
-      const data = await apiFetch<any>("/gestio/proveidors/ocr-draft", {
-        method: "POST",
-        body: formData,
-      });
-
-      if (data) {
-        setNouNif(data.nif || "");
-        setNovaRaoSocial(data.rao_social || "");
-        setNouEmail(data.email || "");
-        setNouTelefon(data.telefon || "");
-        if (data.iban) setNouIban(data.iban);
-
-        setModalAltaObert(true);
-      }
-    } catch (err: any) {
-      alert("Error processant OCR del Proveïdor: " + (err?.message || err));
-    } finally {
-      setOcrLoading(false);
-      if (fileInputRef.current) {
-        fileInputRef.current.value = "";
-      }
-    }
-  };
-
-  // Carregar proveïdors des del backend
-  const handleOcrUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    await processFileOcr(file);
-  };
+  const [provSolicitudBec, setProvSolicitudBec] = useState<ProveidorSummary | null>(null);
+  const [nouIbanInput, setNouIbanInput] = useState<string>("");
 
   const fetchProveidors = async () => {
     setCarregant(true);
     try {
-      const data = await apiFetch<any[]>("/gestio/proveidors");
+      const data = await apiFetch<ProveidorSummary[]>("/gestio/proveidors");
       if (data) {
         setProveidors(data);
       }
@@ -180,6 +106,47 @@ export default function GestioProveidorsPage() {
     }
   };
 
+  const processFileOcr = async (file: File) => {
+    setOcrLoading(true);
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      const data = await apiFetch<any>("/gestio/proveidors/ocr-draft", {
+        method: "POST",
+        body: formData,
+      });
+      if (data) {
+        setFormMode("create");
+        setFormProv(null);
+        setFormInitial({
+          nif: data.nif || "",
+          rao_social: data.rao_social || "",
+          nom_comercial: data.nom_comercial || "",
+          email: data.email || "",
+          telefon: data.telefon || "",
+          web: data.web || "",
+          adreca_fiscal: data.adreca || "",
+          codi_postal: data.codi_postal || "",
+          poblacio: data.poblacio || "",
+          provincia: data.provincia || "",
+          persona_contacte: data.persona_contacte || "",
+          iban: isEnginyer ? "" : data.iban || "",
+        });
+        setFormOpen(true);
+      }
+    } catch (err: any) {
+      alert("Error processant OCR del Proveïdor: " + (err?.message || err));
+    } finally {
+      setOcrLoading(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
+
+  const handleOcrUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) await processFileOcr(file);
+  };
+
   useEffect(() => {
     fetchProveidors();
     apiFetch<any>("/gestio/configuracio/empresa")
@@ -188,7 +155,6 @@ export default function GestioProveidorsPage() {
       })
       .catch(() => {});
 
-    // Evitar que arrossegar fitxers al navegador provoqui navegació a file:/// (Error de seguretat navegador)
     const handleGlobalDragOver = (e: DragEvent) => {
       e.preventDefault();
       e.stopPropagation();
@@ -197,9 +163,7 @@ export default function GestioProveidorsPage() {
       e.preventDefault();
       e.stopPropagation();
       const droppedFile = e.dataTransfer?.files?.[0];
-      if (droppedFile) {
-        processFileOcr(droppedFile);
-      }
+      if (droppedFile) processFileOcr(droppedFile);
     };
 
     window.addEventListener("dragover", handleGlobalDragOver);
@@ -210,7 +174,15 @@ export default function GestioProveidorsPage() {
     };
   }, [rolActiu]);
 
-  // Protocol antifrau BEC real: registrar sol·licitud de canvi d'IBAN i desbloquejar amb trucada SIF
+  // Obrir Fitxa 360° automàticament si ve `?id=<uuid>` des de Spotlight o Copilot
+  useEffect(() => {
+    const idParam = searchParams.get("id");
+    if (idParam) {
+      setFitxa360Tab("resum");
+      setFitxa360Id(idParam);
+    }
+  }, [searchParams]);
+
   const handleReportarCanviIban = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!provSolicitudBec || !nouIbanInput.trim()) return;
@@ -233,11 +205,9 @@ export default function GestioProveidorsPage() {
     }
   };
 
-  // Desbloquejar canvi d'IBAN pel Boss amb signatura SIF (Spec 003 RF-09)
   const handleAutoritzarCanviIban = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!provSeleccionatBec || !trucadaFeta) return;
-
     try {
       await apiFetch("/gestio/proveidors/autoritzar-canvi-iban", {
         method: "POST",
@@ -245,295 +215,364 @@ export default function GestioProveidorsPage() {
         body: JSON.stringify({
           proveidor_id: provSeleccionatBec.id,
           verificacio_telefonica_feta: true,
-          persona_contactada: personaContactada || "Responsable d'administració acreditat",
-          observacions: observacionsBec || null,
+          persona_contactada: personaContactada.trim(),
+          observacions: observacionsBec.trim() || null,
         }),
       });
-
       setModalBecObert(false);
       setProvSeleccionatBec(null);
+      setPersonaContactada("");
+      setObservacionsBec("");
       await fetchProveidors();
     } catch (err: any) {
       alert(err?.message || "Error autoritzant el canvi d'IBAN");
     }
   };
 
-  const handlePujarCae = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!provSeleccionatCae || !fitxerCae || !dataCaducitatCae) return;
-    setPujantCae(true);
-    try {
-      const formData = new FormData();
-      formData.append("tipus_document", tipusDocCae);
-      formData.append("data_caducitat", dataCaducitatCae);
-      formData.append("file", fitxerCae);
-
-      await apiFetch(`/gestio/proveidors/${provSeleccionatCae.id}/cae`, {
-        method: "POST",
-        body: formData,
-      });
-      setFitxerCae(null);
-      setModalCaeObert(false);
-      await fetchProveidors();
-    } catch (err: any) {
-      alert(err?.message || "Error pujant document CAE");
-    } finally {
-      setPujantCae(false);
-    }
+  const obrirFitxa360 = (
+    p: ProveidorSummary,
+    tab: "resum" | "documents" | "devolucions" | "notes" | "cae" = "resum"
+  ) => {
+    setFitxa360Tab(tab);
+    setFitxa360Id(p.id);
   };
 
-  // Consultar subcontractes alternatives (Spec 003 RF-14)
-  const handleCercarAlternatives = async () => {
-    setCercantAlternatives(true);
-    try {
-      const data = await apiFetch<any[]>("/gestio/proveidors");
-      setAlternativesSubcontractes((data || []).filter((p) => p.estat_cae === "EN_VIGOR"));
-    } catch {
-      // Fallback
-    } finally {
-      setCercantAlternatives(false);
-    }
+  const obrirRevisio = (p: ProveidorSummary) => {
+    setFormMode("review");
+    setFormProv(p);
+    setFormInitial(null);
+    setFormOpen(true);
   };
 
-  // Donar d'alta nou proveïdor (Spec 003 RF-04)
-  const handleCrearProveidor = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!novaRaoSocial || !nouNif) return;
-
-    try {
-      await apiFetch("/gestio/proveidors", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          rao_social: novaRaoSocial,
-          nif: nouNif,
-          telefon: nouTelefon || null,
-          email: nouEmail || null,
-          especialitat: novaEspecialitat,
-          es_recc: nouEsRecc,
-          aplica_isp_defecte: nouAplicaIsp,
-          iban: rolActiu === "ENGINYER" ? null : (nouIban.trim() || null),
-        }),
-      });
-      setModalAltaObert(false);
-      setNovaRaoSocial("");
-      setNouNif("");
-      setNouTelefon("");
-      setNouEmail("");
-      setNouIban("");
-      await fetchProveidors();
-    } catch (err: any) {
-      alert(err?.message || "Error donant d'alta el proveïdor");
-    }
+  const obrirEdicio = (p: ProveidorSummary) => {
+    setFormMode("edit");
+    setFormProv(p);
+    setFormInitial(null);
+    setFormOpen(true);
   };
 
-  // Filtrar llista
+  // Filtres
   const proveidorsFiltrats = proveidors.filter((p) => {
     if (filtreEspecialitat !== "TOTS" && p.especialitat !== filtreEspecialitat) return false;
+    if (filtreEstat === "PENDENT_REVISIO" && !p.pendent_revisio) return false;
     if (filtreEstat === "BLOQUEIG_BEC" && !p.bloqueig_bec) return false;
-    if (filtreEstat === "CADUCAT_CAE" && p.estat_cae !== "CADUCAT") return false;
-    if (!cerca) return true;
-    const q = cerca.toLowerCase();
+    if (
+      filtreEstat === "CADUCAT_CAE" &&
+      !["CADUCAT", "CRITIC", "URGENT"].includes(p.estat_cae)
+    )
+      return false;
+    if (filtreEstat === "INACTIUS" && p.actiu) return false;
+
+    if (!cerca.trim()) return true;
+    const q = cerca.trim().toLowerCase();
     return (
       p.codi.toLowerCase().includes(q) ||
       p.rao_social.toLowerCase().includes(q) ||
+      (p.nom_comercial || "").toLowerCase().includes(q) ||
       p.nif.toLowerCase().includes(q) ||
+      (p.poblacio || "").toLowerCase().includes(q) ||
+      (p.persona_contacte || "").toLowerCase().includes(q) ||
       p.especialitat.toLowerCase().includes(q)
     );
   });
 
+  // Agregats reals (Zero Mock Data)
+  const proveidorsPendentsRevisio = proveidors.filter((p) => p.pendent_revisio);
   const proveidorsAmbBloqueigBec = proveidors.filter((p) => p.bloqueig_bec);
   const subcontractesCaducades = proveidors.filter(
     (p) => p.especialitat === "SUBCONTRACTA" && p.estat_cae === "CADUCAT"
   );
+  const caeEnVigorCount = proveidors.filter((p) => p.estat_cae === "EN_VIGOR").length;
+  const caeAlertaCount = proveidors.filter((p) =>
+    ["CADUCAT", "CRITIC", "URGENT"].includes(p.estat_cae)
+  ).length;
+
+  const gastoMesGlobal = proveidors.reduce((acc, p) => acc + (p.gasto_mensual_eur || 0), 0);
+  const gastoAnyGlobal = proveidors.reduce((acc, p) => acc + (p.gasto_anual_eur || 0), 0);
+  const gastoTotalGlobal = proveidors.reduce((acc, p) => acc + (p.gasto_total_eur || 0), 0);
+  const pendentPagamentGlobal = proveidors.reduce(
+    (acc, p) => acc + (p.pendent_pagament_eur || 0),
+    0
+  );
 
   return (
     <div className="flex-1 p-6 space-y-6 overflow-y-auto bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-sans transition-colors">
-      {/* CAPÇALERA DE GESTIÓ */}
+      {/* CAPÇALERA */}
       <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
         <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-white flex items-center gap-2">
-              <Factory className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
-              Proveïdors, CAE & Prevenció de Frau BEC (Spec 003)
-            </h1>
-            <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800 font-bold">
-              RLS PROVEIDORS SCHEME
-            </span>
-          </div>
+          <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-white flex items-center gap-2.5">
+            <Factory className="w-5 h-5 text-primary" />
+            <span>Proveïdors, CAE i compres</span>
+          </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Directori mestre de proveïdors, caducitats documentals CAE (RD 171/2004) i bloqueig atòmic d'IBAN
+            Directori 360° de proveïdors, revisió d&apos;altes OCR, comptabilitat de compres, devolucions, documentació CAE (RD 171/2004) i prevenció antifrau BEC
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           <button
+            type="button"
             onClick={fetchProveidors}
             disabled={carregant}
-            className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-mono font-bold flex items-center gap-1.5 border border-slate-300 dark:border-slate-700 shadow-sm transition-colors"
+            className="px-3 py-2 rounded-lg bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 border border-slate-300 dark:border-slate-700 shadow-sm transition-colors"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${carregant ? "animate-spin text-emerald-500" : ""}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${carregant ? "animate-spin text-primary" : ""}`} />
             <span>Refrescar</span>
           </button>
-          <div className="flex items-center gap-2">
-            <input
-              ref={fileInputRef}
-              type="file"
-              className="hidden"
-              accept="image/*,.pdf,application/pdf"
-              onChange={handleOcrUpload}
-            />
-            {hasCopilotIa && (
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                }}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  const f = e.dataTransfer?.files?.[0];
-                  if (f) processFileOcr(f);
-                }}
-                disabled={ocrLoading}
-                className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-mono font-bold bg-indigo-600 text-white hover:bg-indigo-700 shadow-sm cursor-pointer transition-all ${ocrLoading ? 'opacity-50 pointer-events-none' : ''}`}
-                title="Clica o arrossega un document o factura (PDF o Imatge)"
-              >
-                {ocrLoading ? <span className="animate-spin text-lg leading-none">⚙</span> : <span className="text-lg leading-none">✨</span>}
-                <span>{ocrLoading ? 'Processant IA...' : 'Alta OCR'}</span>
-              </button>
-            )}
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            className="hidden"
+            accept="image/*,.pdf,application/pdf"
+            onChange={handleOcrUpload}
+          />
+          {hasCopilotIa && (
             <button
-              onClick={() => {
-                setNovaRaoSocial("");
-                setNouNif("");
-                setNouTelefon("");
-                setNouEmail("");
-                setNouIban("");
-                setModalAltaObert(true);
-              }}
-              className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-mono font-bold flex items-center gap-1.5 shadow transition-colors"
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={ocrLoading}
+              className="px-3.5 py-2 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90 text-xs font-semibold flex items-center gap-1.5 shadow-sm transition-opacity disabled:opacity-50"
+              title="Pujar o arrossegar una targeta fiscal o factura per extreure dades amb OCR"
             >
-              <PlusCircle className="w-4 h-4" />
-              <span>Alta Nou Proveïdor</span>
+              <Sparkles className={`w-3.5 h-3.5 ${ocrLoading ? "animate-spin" : ""}`} />
+              <span>{ocrLoading ? "Llegint OCR..." : "Alta amb OCR"}</span>
             </button>
-          </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              setFormMode("create");
+              setFormProv(null);
+              setFormInitial(null);
+              setFormOpen(true);
+            }}
+            className="px-4 py-2 rounded-lg bg-primary text-primary-foreground hover:opacity-90 text-xs font-semibold flex items-center gap-1.5 shadow-sm transition-opacity"
+          >
+            <PlusCircle className="w-4 h-4" />
+            <span>Nou proveïdor</span>
+          </button>
         </div>
       </div>
 
-      {/* BANNERS D'ALERTA CRÍTICA: FRAU BEC & CADUCITAT CAE */}
+      {/* BANNERS D'ALERTA REALS */}
       {proveidorsAmbBloqueigBec.length > 0 && (
-        <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/70 border-2 border-rose-400 dark:border-rose-800 flex items-center justify-between gap-4 text-rose-950 dark:text-rose-200 text-xs font-mono shadow-md animate-pulse">
+        <div className="p-4 rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-300 dark:border-rose-800 flex flex-wrap items-center justify-between gap-4 text-rose-950 dark:text-rose-200 text-xs shadow-sm">
           <div className="flex items-center gap-3">
-            <ShieldAlert className="w-6 h-6 text-rose-600 dark:text-rose-400 shrink-0" />
+            <ShieldAlert className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0" />
             <div>
               <p className="font-bold text-sm">
-                ALERTA CRÍTICA DE SEGURETAT: Intent de Frau BEC Detectat ({proveidorsAmbBloqueigBec.length} proveïdors afectats)
+                Alerta antifrau BEC: canvi d&apos;IBAN pendent d&apos;autorització ({proveidorsAmbBloqueigBec.length} proveïdor(s))
               </p>
-              <p className="text-[11px] text-rose-800 dark:text-rose-300 mt-0.5">
-                S'ha detectat un canvi sobtat d'IBAN en una factura de compra. S'han bloquejat de forma atòmica totes les transferències i pagaments.
+              <p className="text-rose-800 dark:text-rose-300 mt-0.5">
+                Pagaments bloquejats de forma atòmica fins contrast telefònic i signatura SIF per Direcció.
               </p>
             </div>
           </div>
-          {rolActiu === "ENGINYER" ? (
-            <span className="px-3 py-1 rounded-lg bg-slate-200 dark:bg-slate-800 text-slate-500 text-[10px] font-bold">
-              Veto d'Enginyer: Resolució exclusiva per a Boss
-            </span>
-          ) : (
+          {rolActiu === "BOSS" ? (
             <button
+              type="button"
               onClick={() => {
                 setProvSeleccionatBec(proveidorsAmbBloqueigBec[0]);
                 setTrucadaFeta(false);
                 setModalBecObert(true);
               }}
-              className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs shrink-0 shadow"
+              className="px-3.5 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-semibold shadow-sm"
             >
-              Auditar & Desbloquejar (Boss)
+              Auditar i desbloquejar
             </button>
+          ) : (
+            <span className="px-3 py-1 rounded-lg bg-rose-100 dark:bg-rose-900/50 text-rose-800 dark:text-rose-200 font-semibold">
+              Resolució exclusiva Direcció (Boss)
+            </span>
           )}
         </div>
       )}
 
-      {subcontractesCaducades.length > 0 && (
-        <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/70 border border-amber-300 dark:border-amber-800 flex items-center justify-between gap-3 text-amber-900 dark:text-amber-200 text-xs font-mono shadow-sm">
-          <div className="flex items-center gap-2.5">
-            <AlertTriangle className="w-5 h-5 text-amber-500 shrink-0" />
+      {proveidorsPendentsRevisio.length > 0 && (
+        <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 flex flex-wrap items-center justify-between gap-4 text-amber-950 dark:text-amber-100 text-xs shadow-sm">
+          <div className="flex items-center gap-3">
+            <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0" />
             <div>
-              <strong>Alerta Legal CAE (RD 171/2004):</strong> {subcontractesCaducades.length} subcontractes tenen la Pòlissa de Responsabilitat Civil o certificats laborals caducats. L'assignació d'obra està <strong>bloquejada taxativament</strong>.
+              <p className="font-bold">
+                {proveidorsPendentsRevisio.length} proveïdor(s) creats des d&apos;OCR Magatzem pendents de revisar
+              </p>
+              <p className="text-amber-800 dark:text-amber-300 mt-0.5">
+                Completa les dades fiscals, de contacte i condicions de pagament o fusiona&apos;ls amb un proveïdor ja existent.
+              </p>
             </div>
           </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                setFiltreEstat((prev) => (prev === "PENDENT_REVISIO" ? "TOTS" : "PENDENT_REVISIO"))
+              }
+              className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 font-semibold hover:bg-amber-100/60"
+            >
+              {filtreEstat === "PENDENT_REVISIO" ? "Mostrar tots" : `Filtrar pendents (${proveidorsPendentsRevisio.length})`}
+            </button>
+            <button
+              type="button"
+              onClick={() => obrirRevisio(proveidorsPendentsRevisio[0])}
+              className="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold shadow-sm"
+            >
+              Revisar primer pendent
+            </button>
+          </div>
+        </div>
+      )}
+
+      {subcontractesCaducades.length > 0 && (
+        <div className="p-3.5 rounded-xl bg-rose-50/70 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 flex flex-wrap items-center justify-between gap-3 text-rose-900 dark:text-rose-200 text-xs">
+          <div className="flex items-center gap-2.5">
+            <HardHat className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>
+              <strong>Alerta legal CAE (RD 171/2004):</strong> {subcontractesCaducades.length} subcontracta(es) tenen la pòlissa RC o certificats caducats (assignació d&apos;obra bloquejada).
+            </span>
+          </div>
           <button
-            onClick={() => {
-              setProvSeleccionatCae(subcontractesCaducades[0]);
-              handleCercarAlternatives();
-              setModalCaeObert(true);
-            }}
-            className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-bold shrink-0"
+            type="button"
+            onClick={() => obrirFitxa360(subcontractesCaducades[0], "cae")}
+            className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-semibold"
           >
-            Veure Alternatives
+            Veure expedient i alternatives
           </button>
         </div>
       )}
 
-      {/* BARRA DE FILTRES I CERCA */}
+      {/* INDICADORS EXECUTIUS (NOMÉS QUAN HI HA PROVEÏDORS) */}
+      {proveidors.length > 0 && (
+        <div className={`grid grid-cols-2 ${isEnginyer ? "md:grid-cols-2" : "lg:grid-cols-4"} gap-3`}>
+          <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm">
+            <p className="text-xs text-slate-500 dark:text-slate-400">Directori de proveïdors</p>
+            <div className="flex items-baseline justify-between mt-1">
+              <span className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+                {proveidors.length}
+              </span>
+              {proveidorsPendentsRevisio.length > 0 ? (
+                <span className="text-xs font-semibold text-amber-600 dark:text-amber-400">
+                  {proveidorsPendentsRevisio.length} per revisar
+                </span>
+              ) : (
+                <span className="text-xs text-emerald-600 dark:text-emerald-400 font-medium">
+                  Tots validats
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm">
+            <p className="text-xs text-slate-500 dark:text-slate-400">Compliment documental CAE</p>
+            <div className="flex items-baseline justify-between mt-1">
+              <span className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+                {caeEnVigorCount}
+              </span>
+              <span
+                className={`text-xs font-semibold ${
+                  caeAlertaCount > 0 ? "text-rose-600 dark:text-rose-400" : "text-slate-500"
+                }`}
+              >
+                {caeAlertaCount > 0 ? `${caeAlertaCount} alerta / caducat` : "Sense caducitats"}
+              </span>
+            </div>
+          </div>
+
+          {!isEnginyer && (
+            <>
+              <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm">
+                <p className="text-xs text-slate-500 dark:text-slate-400">Despesa mes actual / anual</p>
+                <p className="text-xl font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-1">
+                  {fmtEur(gastoMesGlobal)}
+                </p>
+                <p className="text-[11px] font-mono text-slate-500 mt-0.5">
+                  Any en curs: {fmtEur(gastoAnyGlobal)}
+                </p>
+              </div>
+
+              <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm">
+                <p className="text-xs text-slate-500 dark:text-slate-400">Volum total i pendent pagament</p>
+                <p className="text-xl font-bold font-mono tabular-nums text-primary mt-1">
+                  {fmtEur(gastoTotalGlobal)}
+                </p>
+                <p className="text-[11px] font-mono text-slate-500 mt-0.5">
+                  Pendent pagament: {fmtEur(pendentPagamentGlobal)}
+                </p>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* BARRA DE CERCA I FILTRES */}
       <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm">
-        <div className="flex items-center gap-2 flex-1 max-w-md">
-          <Search className="w-4 h-4 text-slate-400" />
+        <div className="flex items-center gap-2 flex-1 min-w-[220px] max-w-md">
+          <Search className="w-4 h-4 text-slate-400 shrink-0" />
           <input
             type="text"
             disabled={proveidors.length === 0}
-            placeholder={proveidors.length === 0 ? "Cercador deshabilitat (Dia 0)" : "Filtrar per codi PRV, raó social, NIF o especialitat..."}
+            placeholder={
+              proveidors.length === 0
+                ? "Cercador deshabilitat (sense registres)"
+                : "Cercar per codi, raó social, nom comercial, NIF, població o contacte..."
+            }
             value={cerca}
             onChange={(e) => setCerca(e.target.value)}
-            className="w-full text-xs bg-transparent border-none focus:outline-none text-slate-900 dark:text-slate-100 placeholder:text-slate-400 font-mono disabled:opacity-50"
+            className="w-full text-xs bg-transparent border-none focus:outline-none text-slate-900 dark:text-slate-100 placeholder:text-slate-400 disabled:opacity-50"
           />
         </div>
 
-        <div className="flex items-center gap-2">
-          {/* Filtre especialitat */}
+        <div className="flex flex-wrap items-center gap-2">
           <select
             value={filtreEspecialitat}
             onChange={(e) => setFiltreEspecialitat(e.target.value)}
-            className="text-xs bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1.5 font-mono text-slate-700 dark:text-slate-300 focus:outline-none"
+            className="text-xs bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-700 dark:text-slate-300 focus:outline-none"
           >
             <option value="TOTS">Totes les especialitats</option>
-            <option value="MATERIALS">Materials de Reg & Fontaneria</option>
-            <option value="MAQUINARIA">Maquinària & Lloguer</option>
-            <option value="SUBCONTRACTA">Subcontractes d'Obra (CAE)</option>
+            <option value="MATERIALS">Materials</option>
+            <option value="MAQUINARIA">Maquinària i lloguer</option>
+            <option value="SUBCONTRACTA">Subcontractes (CAE)</option>
+            <option value="SERVEIS">Serveis generals</option>
           </select>
 
-          {/* Filtre estat de risc */}
           <select
             value={filtreEstat}
             onChange={(e) => setFiltreEstat(e.target.value)}
-            className="text-xs bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1.5 font-mono text-slate-700 dark:text-slate-300 focus:outline-none"
+            className="text-xs bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-700 dark:text-slate-300 focus:outline-none"
           >
             <option value="TOTS">Tots els estats</option>
-            <option value="BLOQUEIG_BEC">Bloqueig Antifrau BEC</option>
-            <option value="CADUCAT_CAE">CAE Caducat</option>
+            <option value="PENDENT_REVISIO">Pendents de revisar (OCR)</option>
+            <option value="BLOQUEIG_BEC">Bloqueig antifrau BEC</option>
+            <option value="CADUCAT_CAE">CAE caducat o imminent</option>
+            <option value="INACTIUS">Inactius</option>
           </select>
         </div>
       </div>
 
-      {/* TAULA GENERAL DE PROVEÏDORS O ESTAT BUIT CANÒNIC */}
-      {proveidors.length === 0 ? (
+      {/* TAULA GENERAL O ESTAT BUIT CANÒNIC */}
+      {proveidors.length === 0 && !carregant ? (
         <div className="p-12 rounded-2xl border-2 border-dashed border-slate-300 dark:border-slate-800 text-center space-y-4 bg-white dark:bg-slate-900/60 shadow-sm">
-          <div className="w-14 h-14 rounded-full bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mx-auto border border-emerald-200 dark:border-emerald-800">
+          <div className="w-14 h-14 rounded-full bg-primary/10 text-primary flex items-center justify-center mx-auto border border-primary/20">
             <Factory className="w-7 h-7" />
           </div>
           <div className="space-y-1">
-            <h3 className="text-base font-bold text-slate-800 dark:text-slate-100 font-mono">
+            <h3 className="text-base font-bold text-slate-800 dark:text-slate-100">
               No hi ha proveïdors registrats al directori
             </h3>
-            <p className="text-xs text-slate-500 font-mono max-w-md mx-auto">
-              Estat canònic de Dia 0. Registra distribuïdors de materials, lloguer de maquinària o subcontractes d'obra per iniciar la gestió de compres i CAE.
+            <p className="text-xs text-slate-500 max-w-md mx-auto">
+              Registra distribuïdors de materials, empreses de lloguer o subcontractes d&apos;obra manualment o mitjançant OCR per gestionar compres, albarans, devolucions i documentació CAE.
             </p>
           </div>
           <button
-            onClick={() => setModalAltaObert(true)}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-mono font-bold shadow transition-colors"
+            type="button"
+            onClick={() => {
+              setFormMode("create");
+              setFormProv(null);
+              setFormInitial(null);
+              setFormOpen(true);
+            }}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-primary text-primary-foreground text-xs font-semibold shadow-sm hover:opacity-90"
           >
             <PlusCircle className="w-4 h-4" />
             <span>Alta manual de proveïdor</span>
@@ -544,195 +583,301 @@ export default function GestioProveidorsPage() {
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs border-collapse">
               <thead>
-                <tr className="bg-slate-100 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-800 font-mono text-[10px] uppercase text-slate-500 dark:text-slate-400">
-                  <th className="p-3.5">Codi & Proveïdor</th>
-                  <th className="p-3.5">NIF & Règim Fiscal</th>
-                  <th className="p-3.5">Especialitat</th>
-                  <th className="p-3.5 text-center">Estat CAE & Pòlissa RC</th>
-                  <th className="p-3.5">Compte Bancari & Seguretat BEC</th>
-                  <th className="p-3.5 text-right">Volum Compres & Retenció</th>
+                <tr className="bg-slate-50 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-800 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                  <th className="p-3.5">Proveïdor i contacte</th>
+                  <th className="p-3.5">NIF i fiscal</th>
+                  <th className="p-3.5 text-center">Especialitat i CAE</th>
+                  <th className="p-3.5">Últim albarà i activitat</th>
+                  <th className="p-3.5 text-right">Comptabilitat i IBAN</th>
                   <th className="p-3.5 text-right">Accions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-200 dark:divide-slate-800 font-mono text-[11px]">
-                {proveidorsFiltrats.map((p) => (
-                  <tr key={p.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors">
-                    {/* Codi i Raó Social */}
-                    <td className="p-3.5">
-                      <div className="space-y-0.5">
-                        <span className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700">
-                            {p.codi}
-                          </span>
-                          <span>{p.rao_social}</span>
-                        </span>
-                        <p className="text-[10px] text-slate-500">{p.telefon} • {p.email}</p>
-                      </div>
-                    </td>
-
-                    {/* NIF & Règim */}
-                    <td className="p-3.5">
-                      <div className="space-y-0.5">
-                        <span className="font-bold text-slate-700 dark:text-slate-300">{p.nif}</span>
-                        <div className="flex items-center gap-1 text-[9px]">
-                          {p.es_recc && (
-                            <span className="px-1 rounded bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300 border border-blue-200 dark:border-blue-800">
-                              RECC
-                            </span>
-                          )}
-                          {p.aplica_isp_defecte && (
-                            <span className="px-1 rounded bg-purple-100 text-purple-800 dark:bg-purple-950 dark:text-purple-300 border border-purple-200 dark:border-purple-800">
-                              ISP
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    </td>
-
-                    {/* Especialitat */}
-                    <td className="p-3.5">
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-300 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700">
-                        {p.especialitat}
-                      </span>
-                    </td>
-
-                    {/* Estat CAE & RC (RD 171/2004) */}
-                    <td className="p-3.5 text-center">
-                      <div className="space-y-0.5 inline-block text-center">
-                        <span
-                          className={`text-[9px] font-bold px-2 py-0.5 rounded-full border ${
-                            p.estat_cae === "EN_VIGOR"
-                              ? "bg-emerald-100 text-emerald-800 border-emerald-300 dark:bg-emerald-950 dark:text-emerald-400 dark:border-emerald-800"
-                              : p.estat_cae === "PREVENTIU"
-                              ? "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-900/40 dark:text-emerald-300"
-                              : p.estat_cae === "AVIS" || p.estat_cae === "URGENT"
-                              ? "bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950 dark:text-amber-400 dark:border-amber-800"
-                              : "bg-rose-100 text-rose-800 border-rose-300 dark:bg-rose-950 dark:text-rose-400 dark:border-rose-800 font-black"
-                          }`}
-                        >
-                          {p.estat_cae === "CADUCAT" ? "BLOQUEIG CAE (CADUCAT)" : p.estat_cae}
-                        </span>
-                        {p.dies_restants_cae !== null && (
-                          <p className="text-[9px] text-slate-500">
-                            {p.dies_restants_cae < 0 ? `${Math.abs(p.dies_restants_cae)}d caducada` : `${p.dies_restants_cae}d vigència`}
-                          </p>
-                        )}
-                      </div>
-                    </td>
-
-                    {/* Dades Bancàries & Frau BEC */}
-                    <td className="p-3.5">
-                      <div className="space-y-1">
-                        <div className="flex items-center gap-1.5">
-                          <CreditCard className="w-3.5 h-3.5 text-slate-400" />
-                          <span className={`text-[11px] font-bold ${rolActiu === "ENGINYER" ? "text-slate-400 italic" : "text-slate-800 dark:text-slate-200"}`}>
-                            {p.iban_visible}
-                          </span>
-                        </div>
-                        {p.bloqueig_bec && (
-                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-black bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300 border border-rose-300 dark:border-rose-700">
-                            <ShieldAlert className="w-3 h-3 text-rose-500" />
-                            BLOQUEIG ANTIFRAU (BEC)
-                          </span>
-                        )}
-                      </div>
-                    </td>
-
-                    {/* Volum de Compres & Retenció de Salvaguarda */}
-                    <td className="p-3.5 text-right">
-                      {rolActiu === "ENGINYER" ? (
-                        <span className="text-[10px] text-slate-400 italic">Veto d'Enginyer</span>
-                      ) : (
-                        <div className="space-y-0.5">
-                          <p className="font-bold text-slate-900 dark:text-white">
-                            {p.volum_compres_eur?.toLocaleString()} €
-                          </p>
-                          {p.especialitat === "SUBCONTRACTA" && (
-                            <p className="text-[10px] text-amber-500 font-bold">
-                              Retenció 60% (Salvaguarda)
-                            </p>
-                          )}
-                        </div>
-                      )}
-                    </td>
-
-                    {/* Accions */}
-                    <td className="p-3.5 text-right">
-                      <div className="flex items-center justify-end gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setProvEdicio({ ...p });
-                            setModalFitxaObert(true);
-                          }}
-                          className="px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-[10px] font-mono border border-slate-300 dark:border-slate-700"
-                        >
-                          Editar
-                        </button>
-                        {p.bloqueig_bec && rolActiu === "BOSS" && (
-                          <button
-                            onClick={() => {
-                              setProvSeleccionatBec(p);
-                              setTrucadaFeta(false);
-                              setModalBecObert(true);
-                            }}
-                            className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold flex items-center gap-1 shadow"
-                          >
-                            <ShieldCheck className="w-3 h-3" />
-                            <span>Desbloquejar</span>
-                          </button>
-                        )}
-                        {!p.bloqueig_bec && rolActiu !== "ENGINYER" && (
-                          <button
-                            onClick={() => {
-                              setProvSolicitudBec(p);
-                              setNouIbanInput("");
-                              setModalSolicitudBecObert(true);
-                            }}
-                            className="px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-[10px] font-mono border border-slate-300 dark:border-slate-700"
-                            title="Sol·licitar canvi d'IBAN subjecte a doble verificació BEC"
-                          >
-                            Canvi IBAN
-                          </button>
-                        )}
-                        <button
-                          onClick={() => {
-                            setProvSeleccionatCae(p);
-                            setFitxerCae(null);
-                            setDataCaducitatCae(new Date(Date.now() + 180 * 86400000).toISOString().split("T")[0]);
-                            setModalCaeObert(true);
-                          }}
-                          className="px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-[10px] font-mono border border-slate-300 dark:border-slate-700"
-                        >
-                          Docs CAE
-                        </button>
-                      </div>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                {proveidorsFiltrats.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="p-8 text-center text-slate-500 text-xs">
+                      Cap proveïdor coincideix amb els filtres actuals.
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  proveidorsFiltrats.map((p) => (
+                    <tr
+                      key={p.id}
+                      onClick={() => obrirFitxa360(p, "resum")}
+                      className={`cursor-pointer transition-colors ${
+                        p.pendent_revisio
+                          ? "bg-amber-50/40 dark:bg-amber-950/15 hover:bg-amber-50/80 dark:hover:bg-amber-950/30"
+                          : "hover:bg-slate-50 dark:hover:bg-slate-800/40"
+                      }`}
+                    >
+                      {/* Proveïdor */}
+                      <td className="p-3.5">
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-semibold text-slate-700 dark:text-slate-300">
+                              {p.codi}
+                            </span>
+                            <span className="font-bold text-slate-900 dark:text-white">
+                              {p.rao_social}
+                            </span>
+                            {p.pendent_revisio && (
+                              <span
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 border border-amber-300 dark:border-amber-800"
+                                title={
+                                  p.camps_incomplets.length > 0
+                                    ? `Falta: ${p.camps_incomplets.join(", ")}`
+                                    : "Pendent de revisió OCR"
+                                }
+                              >
+                                <AlertTriangle className="w-3 h-3" />
+                                Per revisar ({p.camps_incomplets.length})
+                              </span>
+                            )}
+                            {!p.actiu && (
+                              <span className="px-1.5 py-0.5 rounded text-[10px] bg-slate-200 dark:bg-slate-800 text-slate-500 font-semibold">
+                                Inactiu
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-slate-500">
+                            {[p.persona_contacte, p.telefon, p.email, p.poblacio]
+                              .filter(Boolean)
+                              .join(" · ") || "Sense dades de contacte"}
+                          </p>
+                        </div>
+                      </td>
+
+                      {/* NIF & Fiscal */}
+                      <td className="p-3.5">
+                        <div className="space-y-1">
+                          <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                            {p.nif}
+                          </span>
+                          <div className="flex items-center gap-1 text-[10px]">
+                            {p.es_recc && (
+                              <span className="px-1.5 py-0.2 rounded bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300 font-semibold">
+                                RECC
+                              </span>
+                            )}
+                            {p.aplica_isp_defecte && (
+                              <span className="px-1.5 py-0.2 rounded bg-purple-100 text-purple-800 dark:bg-purple-950 dark:text-purple-300 font-semibold">
+                                ISP
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </td>
+
+                      {/* Especialitat & CAE */}
+                      <td className="p-3.5 text-center">
+                        <div className="inline-flex flex-col items-center gap-1">
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                            {p.especialitat}
+                          </span>
+                          <span
+                            className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                              p.estat_cae === "EN_VIGOR"
+                                ? "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-400 dark:border-emerald-800"
+                                : p.estat_cae === "CADUCAT" || p.estat_cae === "CRITIC"
+                                ? "bg-rose-50 text-rose-700 border-rose-300 dark:bg-rose-950/60 dark:text-rose-400 dark:border-rose-800"
+                                : p.estat_cae === "URGENT" || p.estat_cae === "AVIS"
+                                ? "bg-amber-50 text-amber-700 border-amber-300 dark:bg-amber-950/60 dark:text-amber-400 dark:border-amber-800"
+                                : "bg-slate-100 text-slate-500 border-slate-200 dark:bg-slate-800 dark:text-slate-400 dark:border-slate-700"
+                            }`}
+                          >
+                            {p.estat_cae === "SENSE_DOCUMENTS" ? "Sense CAE" : p.estat_cae}
+                            {p.dies_restants_cae !== null
+                              ? ` (${p.dies_restants_cae < 0 ? `${Math.abs(p.dies_restants_cae)}d` : `${p.dies_restants_cae}d`})`
+                              : ""}
+                          </span>
+                        </div>
+                      </td>
+
+                      {/* Últim albarà i activitat */}
+                      <td className="p-3.5">
+                        <div className="space-y-1">
+                          {p.ultim_albara_num ? (
+                            <p className="font-mono text-[11px] font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1">
+                              <FileText className="w-3 h-3 text-slate-400" />
+                              #{p.ultim_albara_num}
+                              <span className="font-normal text-slate-500">
+                                ({fmtDate(p.ultim_albara_data)})
+                              </span>
+                            </p>
+                          ) : (
+                            <p className="text-[11px] text-slate-400">Sense albarans</p>
+                          )}
+                          <div className="flex items-center gap-2.5 text-[11px] text-slate-500">
+                            <span>{p.num_albarans} alb.</span>
+                            {p.num_devolucions > 0 && (
+                              <span className="inline-flex items-center gap-0.5 text-amber-600 dark:text-amber-400 font-medium">
+                                <RotateCcw className="w-3 h-3" />
+                                {p.num_devolucions} dev.
+                              </span>
+                            )}
+                            {p.num_notes > 0 && (
+                              <span className="inline-flex items-center gap-0.5">
+                                <MessageSquare className="w-3 h-3" />
+                                {p.num_notes}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </td>
+
+                      {/* Comptabilitat i IBAN */}
+                      <td className="p-3.5 text-right">
+                        {isEnginyer ? (
+                          <span className="text-[11px] text-slate-400 italic">
+                            Veto econòmic (Enginyer)
+                          </span>
+                        ) : (
+                          <div className="space-y-1">
+                            <p className="font-mono tabular-nums font-bold text-slate-900 dark:text-white">
+                              {fmtEur(p.gasto_total_eur)}
+                            </p>
+                            <p className="text-[10px] font-mono tabular-nums text-slate-500">
+                              Mes: {fmtEur(p.gasto_mensual_eur)} · Any: {fmtEur(p.gasto_anual_eur)}
+                            </p>
+                            <div className="flex items-center justify-end gap-1.5 text-[10px]">
+                              <CreditCard className="w-3 h-3 text-slate-400" />
+                              <span className="font-mono text-slate-600 dark:text-slate-300">
+                                {p.iban_visible}
+                              </span>
+                              {p.bloqueig_bec && (
+                                <span className="px-1.5 py-0.2 rounded bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300 font-bold">
+                                  BEC
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </td>
+
+                      {/* Accions */}
+                      <td
+                        className="p-3.5 text-right"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="flex flex-wrap items-center justify-end gap-1.5">
+                          {p.pendent_revisio && (
+                            <button
+                              type="button"
+                              onClick={() => obrirRevisio(p)}
+                              className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-semibold flex items-center gap-1 shadow-sm"
+                            >
+                              <CheckCircle2 className="w-3 h-3" />
+                              Revisar
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => obrirFitxa360(p, "resum")}
+                            className="px-2.5 py-1 rounded-lg bg-primary/10 hover:bg-primary/20 text-primary text-[11px] font-semibold flex items-center gap-1"
+                          >
+                            <Eye className="w-3 h-3" />
+                            Fitxa 360°
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => obrirEdicio(p)}
+                            className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-[11px] font-semibold border border-slate-200 dark:border-slate-700 flex items-center gap-1"
+                          >
+                            <Edit3 className="w-3 h-3" />
+                            Editar
+                          </button>
+                          {p.bloqueig_bec && rolActiu === "BOSS" && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setProvSeleccionatBec(p);
+                                setTrucadaFeta(false);
+                                setModalBecObert(true);
+                              }}
+                              className="px-2 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold flex items-center gap-1"
+                            >
+                              <ShieldCheck className="w-3 h-3" />
+                              Desbloquejar
+                            </button>
+                          )}
+                          {!p.bloqueig_bec && !isEnginyer && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setProvSolicitudBec(p);
+                                setNouIbanInput("");
+                                setModalSolicitudBecObert(true);
+                              }}
+                              className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-[11px] font-medium border border-slate-200 dark:border-slate-700"
+                              title="Sol·licitar canvi d'IBAN subjecte a doble verificació BEC"
+                            >
+                              Canvi IBAN
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => obrirFitxa360(p, "cae")}
+                            className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-[11px] font-medium border border-slate-200 dark:border-slate-700"
+                          >
+                            Docs CAE
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>
         </div>
       )}
 
-      {/* MODAL 1: AUDITORIA I DESBLOQUEIG DE FRAU BEC (Spec 003 RF-09 / EDGE-01) */}
+      {/* DRAWER FITXA 360° */}
+      <ProveidorFitxa360Drawer
+        proveidorId={fitxa360Id}
+        rolActiu={rolActiu}
+        initialTab={fitxa360Tab}
+        onClose={() => setFitxa360Id(null)}
+        onChanged={fetchProveidors}
+        onEditClick={(p) => obrirEdicio(p)}
+        onReviewClick={(p) => obrirRevisio(p)}
+        onBecClick={(p) => {
+          setProvSeleccionatBec(p);
+          setTrucadaFeta(false);
+          setModalBecObert(true);
+        }}
+      />
+
+      {/* MODAL UNIFICAT: ALTA / EDICIÓ COMPLETA / REVISIÓ & FUSIÓ OCR */}
+      <ProveidorFormModal
+        open={formOpen}
+        mode={formMode}
+        rolActiu={rolActiu}
+        proveidor={formProv}
+        initialData={formInitial}
+        altresProveidors={proveidors}
+        onClose={() => setFormOpen(false)}
+        onSaved={fetchProveidors}
+      />
+
+      {/* MODAL AUDITORIA I DESBLOQUEIG BEC (BOSS) */}
       {modalBecObert && provSeleccionatBec && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-slate-900 border-2 border-rose-500 p-6 space-y-4 shadow-2xl text-slate-900 dark:text-slate-100">
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-[2px] flex items-center justify-center p-4">
+          <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-slate-900 border-2 border-rose-500 p-6 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between pb-3 border-b border-rose-200 dark:border-rose-900">
               <div className="flex items-center gap-2">
-                <ShieldAlert className="w-6 h-6 text-rose-600 dark:text-rose-400" />
+                <ShieldAlert className="w-5 h-5 text-rose-600 dark:text-rose-400" />
                 <div>
-                  <h3 className="font-bold text-sm font-mono text-rose-600 dark:text-rose-400">
-                    Protocol Antifrau BEC: Canvi d'IBAN Detectat
+                  <h3 className="font-bold text-sm text-rose-600 dark:text-rose-400">
+                    Protocol antifrau BEC: autorització de canvi d&apos;IBAN
                   </h3>
-                  <p className="text-[10px] text-slate-500 font-mono">
-                    Proveïdor: {provSeleccionatBec.codi} ({provSeleccionatBec.rao_social})
+                  <p className="text-xs text-slate-500 font-mono">
+                    {provSeleccionatBec.codi} · {provSeleccionatBec.rao_social}
                   </p>
                 </div>
               </div>
               <button
+                type="button"
                 onClick={() => setModalBecObert(false)}
                 className="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400"
               >
@@ -740,503 +885,97 @@ export default function GestioProveidorsPage() {
               </button>
             </div>
 
-            <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 space-y-2 text-xs font-mono">
+            <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 space-y-2 text-xs font-mono">
               <div className="flex items-center justify-between text-slate-600 dark:text-slate-400">
-                <span>IBAN Anterior (Acreditat):</span>
+                <span>IBAN anterior acreditat:</span>
                 <span className="font-bold text-slate-900 dark:text-white">
                   {provSeleccionatBec.detall_antifrau?.iban_vell || provSeleccionatBec.iban_visible}
                 </span>
               </div>
               <div className="flex items-center justify-between text-rose-600 dark:text-rose-400">
-                <span className="font-bold">Nou IBAN Detectat (OCR Factura):</span>
+                <span className="font-bold">Nou IBAN sol·licitat:</span>
                 <span className="font-bold bg-rose-100 dark:bg-rose-900/60 px-2 py-0.5 rounded border border-rose-300 dark:border-rose-700">
                   {provSeleccionatBec.detall_antifrau?.iban_nou || "No informat"}
                 </span>
               </div>
             </div>
 
-            <form onSubmit={handleAutoritzarCanviIban} className="space-y-4 text-xs font-mono">
-              <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 space-y-2 text-amber-900 dark:text-amber-200">
+            <form onSubmit={handleAutoritzarCanviIban} className="space-y-4 text-xs">
+              <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 space-y-2 text-amber-900 dark:text-amber-200">
                 <p className="font-bold flex items-center gap-1.5">
-                  <PhoneCall className="w-4 h-4 text-amber-600 dark:text-amber-400" />
-                  <span>Protocol de Trucada de Contrast Telefònic Mandatòria:</span>
+                  <PhoneCall className="w-4 h-4 text-amber-600" />
+                  <span>Contrast telefònic obligatori</span>
                 </p>
-                <p className="text-[11px] leading-tight">
-                  Per evitar estafes de suplantació d'identitat (BEC), és obligatori trucar al telèfon oficial de l'empresa ({provSeleccionatBec.telefon}) i verificar amb el responsable financer que el canvi de compte és legítim.
+                <p className="leading-relaxed">
+                  Truca al telèfon oficial acreditat ({provSeleccionatBec.telefon || "no informat"}) per verificar amb administració que el canvi de compte bancari és legítim.
                 </p>
-                <label className="flex items-center gap-2 pt-1 font-bold cursor-pointer">
+                <label className="flex items-center gap-2 pt-1 font-semibold cursor-pointer">
                   <input
                     type="checkbox"
                     required
                     checked={trucadaFeta}
                     onChange={(e) => setTrucadaFeta(e.target.checked)}
-                    className="w-4 h-4 text-emerald-600 rounded"
+                    className="w-4 h-4 rounded"
                   />
-                  <span>Certifico haver realitzat la trucada de verificació telefònica protocol·lària</span>
+                  <span>Certifico haver realitzat la verificació telefònica</span>
                 </label>
               </div>
 
-              <div className="space-y-1">
-                <label className="font-bold text-slate-700 dark:text-slate-300">
-                  Persona contactada al departament d'administració del proveïdor:
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Persona contactada al proveïdor *
                 </label>
                 <input
                   type="text"
                   required
-                  placeholder="Ex: Maria Rovira (Directora Financera)"
+                  placeholder="Ex: Maria Rovira (Administració)"
                   value={personaContactada}
                   onChange={(e) => setPersonaContactada(e.target.value)}
-                  className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 font-mono text-xs focus:outline-none"
+                  className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700"
                 />
               </div>
 
-              <div className="space-y-1">
-                <label className="font-bold text-slate-700 dark:text-slate-300">
-                  Observacions de l'auditoria SIF:
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Observacions d&apos;auditoria SIF
                 </label>
                 <textarea
                   rows={2}
-                  placeholder="Detall de la comprovació..."
                   value={observacionsBec}
                   onChange={(e) => setObservacionsBec(e.target.value)}
-                  className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 font-mono text-xs focus:outline-none"
+                  placeholder="Detalls de la comprovació..."
+                  className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700"
                 />
-              </div>
-
-              <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-slate-800">
-                <span className="text-[10px] text-slate-400">
-                  Enregistrament inalterable al SIF amb hash SHA-256
-                </span>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setModalBecObert(false)}
-                    className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold"
-                  >
-                    Cancel·lar
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={!trucadaFeta}
-                    className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold shadow"
-                  >
-                    Autoritzar & Desbloquejar Pagaments
-                  </button>
-                </div>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* MODAL 2: GESTIÓ DOCUMENTAL CAE I ALTERNATIVES (RD 171/2004 — Spec 003 RF-12 a RF-14) */}
-      {modalCaeObert && provSeleccionatCae && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4 shadow-xl text-slate-900 dark:text-slate-100">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-800">
-              <div className="flex items-center gap-2">
-                <HardHat className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
-                <h3 className="font-bold text-sm font-mono">
-                  Expedient CAE & Pòlissa RC: {provSeleccionatCae.rao_social}
-                </h3>
-              </div>
-              <button
-                onClick={() => setModalCaeObert(false)}
-                className="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="space-y-3 text-xs font-mono">
-              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-1">
-                <div className="flex items-center justify-between">
-                  <span className="font-bold">Estat Actual CAE:</span>
-                  <span className={`font-bold ${provSeleccionatCae.estat_cae === "CADUCAT" ? "text-rose-500" : "text-emerald-500"}`}>
-                    {provSeleccionatCae.estat_cae}
-                  </span>
-                </div>
-                <p className="text-[10px] text-slate-500">
-                  Custòdia sobirana en disc Hetzner: /docs/[empresa_id]/proveidors/{provSeleccionatCae.codi}/cae/
-                </p>
-              </div>
-
-              {/* Si està caducat, mostrar alternatives (RF-14) */}
-              {provSeleccionatCae.estat_cae === "CADUCAT" && (
-                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 space-y-2">
-                  <p className="font-bold text-rose-600 dark:text-rose-400 flex items-center gap-1.5">
-                    <ShieldAlert className="w-4 h-4" />
-                    <span>Assignació en Obra Bloquejada per RD 171/2004</span>
-                  </p>
-                  <p className="text-[11px] text-slate-600 dark:text-slate-400">
-                    No és possible assignar aquesta subcontracta a cap ordre de treball mentre la pòlissa RC estigui vençuda.
-                  </p>
-
-                  <div className="pt-2 border-t border-rose-200 dark:border-rose-800/80">
-                    <div className="flex items-center justify-between mb-2">
-                      <span className="font-bold text-[11px]">Subcontractes alternatives homologades:</span>
-                      <button
-                        onClick={handleCercarAlternatives}
-                        className="text-[10px] text-emerald-600 dark:text-emerald-400 font-bold hover:underline"
-                      >
-                        Actualitzar cerca
-                      </button>
-                    </div>
-
-                    {alternativesSubcontractes.length > 0 ? (
-                      <div className="space-y-1.5">
-                        {alternativesSubcontractes.map((alt) => (
-                          <div
-                            key={alt.id}
-                            className="p-2 rounded-lg bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-800 flex items-center justify-between"
-                          >
-                            <div>
-                              <p className="font-bold text-slate-800 dark:text-slate-100">{alt.rao_social}</p>
-                              <p className="text-[10px] text-slate-500">{alt.telefon} • {alt.email}</p>
-                            </div>
-                            <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800">
-                              CAE EN VIGOR
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    ) : (
-                      <p className="text-[10px] text-slate-500 italic">
-                        Cercant alternatives homologades amb documentació en regla...
-                      </p>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {/* Formulari real de càrrega documental CAE al disc sobirà */}
-              {rolActiu !== "ENGINYER" && (
-                <form onSubmit={handlePujarCae} className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-3">
-                  <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <label className="block text-[10px] font-bold text-slate-600 dark:text-slate-400 mb-1">Tipus Document</label>
-                      <select
-                        value={tipusDocCae}
-                        onChange={(e) => setTipusDocCae(e.target.value)}
-                        className="w-full p-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
-                      >
-                        <option value="POLISSA_RC">Pòlissa RC</option>
-                        <option value="CORRENT_SS">Corrent Seguretat Social</option>
-                        <option value="CORRENT_AEAT">Corrent Hisenda (AEAT)</option>
-                        <option value="PRL_ACREDITACIO">Acreditació PRL</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-[10px] font-bold text-slate-600 dark:text-slate-400 mb-1">Data Caducitat *</label>
-                      <input
-                        type="date"
-                        required
-                        value={dataCaducitatCae}
-                        onChange={(e) => setDataCaducitatCae(e.target.value)}
-                        className="w-full p-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
-                      />
-                    </div>
-                  </div>
-                  <div>
-                    <label className="block text-[10px] font-bold text-slate-600 dark:text-slate-400 mb-1">Fitxer PDF o Imatge *</label>
-                    <input
-                      type="file"
-                      accept=".pdf,image/png,image/jpeg,image/webp"
-                      required
-                      onChange={(e) => setFitxerCae(e.target.files?.[0] || null)}
-                      className="w-full text-xs"
-                    />
-                  </div>
-                  <div className="flex justify-end">
-                    <button
-                      type="submit"
-                      disabled={pujantCae || !fitxerCae}
-                      className="px-3 py-1.5 rounded-lg bg-primary text-white text-xs font-bold disabled:opacity-50"
-                    >
-                      {pujantCae ? "Pujant..." : "Pujar Document CAE"}
-                    </button>
-                  </div>
-                </form>
-              )}
-
-              {/* Botó de tancament */}
-              <div className="flex items-center justify-end pt-2 border-t border-slate-200 dark:border-slate-800">
-                <button
-                  type="button"
-                  onClick={() => setModalCaeObert(false)}
-                  className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold"
-                >
-                  Tancar Expedient
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* MODAL 3: ALTA MANUAL DE PROVEÏDOR (Spec 003 RF-04 / RF-05) */}
-      {modalAltaObert && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4 shadow-xl text-slate-900 dark:text-slate-100">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-800">
-              <div className="flex items-center gap-2">
-                <Factory className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
-                <h3 className="font-bold text-sm font-mono">Alta Manual de Proveïdor</h3>
-              </div>
-              <button
-                onClick={() => setModalAltaObert(false)}
-                className="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleCrearProveidor} className="space-y-4 text-xs font-mono">
-              <div className="px-3 py-2 rounded-xl border border-dashed border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
-                <Lock className="w-3.5 h-3.5 shrink-0" />
-                <span>Codi Proveïdor: <strong>Automàtic (PRV-XXXX)</strong> assignat en desar</span>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <label className="font-bold text-slate-700 dark:text-slate-300">Raó Social:</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="Ex: Tuberia & Válvules SL"
-                    value={novaRaoSocial}
-                    onChange={(e) => setNovaRaoSocial(e.target.value)}
-                    className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 font-mono text-xs focus:outline-none"
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <label className="font-bold text-slate-700 dark:text-slate-300">NIF / CIF:</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="Ex: B-65982104"
-                    value={nouNif}
-                    onChange={(e) => setNouNif(e.target.value)}
-                    className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 font-mono text-xs uppercase focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <label className="font-bold text-slate-700 dark:text-slate-300">Telèfon de Comandes:</label>
-                  <input
-                    type="text"
-                    placeholder="Ex: +34 938 12 34 56"
-                    value={nouTelefon}
-                    onChange={(e) => setNouTelefon(e.target.value)}
-                    className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 font-mono text-xs focus:outline-none"
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <label className="font-bold text-slate-700 dark:text-slate-300">Email Corporatiu:</label>
-                  <input
-                    type="email"
-                    placeholder="comandes@proveidor.cat"
-                    value={nouEmail}
-                    onChange={(e) => setNouEmail(e.target.value)}
-                    className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 font-mono text-xs focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <label className="font-bold text-slate-700 dark:text-slate-300">Especialitat:</label>
-                  <select
-                    value={novaEspecialitat}
-                    onChange={(e) => setNovaEspecialitat(e.target.value)}
-                    className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 font-mono text-xs focus:outline-none"
-                  >
-                    <option value="MATERIALS">Materials de Reg & Obra</option>
-                    <option value="MAQUINARIA">Lloguer de Maquinària</option>
-                    <option value="SUBCONTRACTA">Subcontracta d'Obra (CAE)</option>
-                  </select>
-                </div>
-
-                {rolActiu !== "ENGINYER" && (
-                  <div className="space-y-1">
-                    <label className="font-bold text-slate-700 dark:text-slate-300">IBAN de Transferència (Opcional):</label>
-                    <input
-                      type="text"
-                      placeholder="ES00 0000 0000 0000 0000 0000"
-                      value={nouIban}
-                      onChange={(e) => setNouIban(e.target.value)}
-                      className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 font-mono text-xs focus:outline-none"
-                    />
-                  </div>
-                )}
-              </div>
-
-              <div className="flex items-center gap-4 pt-1">
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={nouEsRecc}
-                    onChange={(e) => setNouEsRecc(e.target.checked)}
-                    className="w-4 h-4 text-emerald-600 rounded"
-                  />
-                  <span>Règim Especial Criteri de Caixa (RECC)</span>
-                </label>
-
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={nouAplicaIsp}
-                    onChange={(e) => setNouAplicaIsp(e.target.checked)}
-                    className="w-4 h-4 text-emerald-600 rounded"
-                  />
-                  <span>Inversió Subjecte Passiu (ISP)</span>
-                </label>
               </div>
 
               <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
                 <button
                   type="button"
-                  onClick={() => setModalAltaObert(false)}
-                  className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold"
+                  onClick={() => setModalBecObert(false)}
+                  className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-semibold"
                 >
                   Cancel·lar
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold shadow"
+                  disabled={!trucadaFeta}
+                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold shadow-sm"
                 >
-                  Crear Proveïdor
+                  Autoritzar i desbloquejar
                 </button>
               </div>
             </form>
           </div>
         </div>
       )}
-      {/* Modal Edició (Fitxa de Proveïdor) */}
-      {modalFitxaObert && provEdicio && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-2xl bg-white dark:bg-slate-900 rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col max-h-[90vh]">
-            <div className="p-5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50 dark:bg-slate-800/50">
-              <h3 className="font-bold text-sm text-slate-800 dark:text-slate-100 flex items-center gap-2">
-                <Building2 className="w-4 h-4 text-emerald-600" />
-                Fitxa de Proveïdor: {provEdicio.rao_social}
-              </h3>
-              <button
-                onClick={() => setModalFitxaObert(false)}
-                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 bg-white dark:bg-slate-800 shadow-sm"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            
-            <div className="flex-1 overflow-y-auto p-5">
-              <form id="form-editar-prov" onSubmit={desarFitxa} className="space-y-4">
-                <div className="p-4 bg-slate-50 dark:bg-slate-800/50 rounded-2xl border border-slate-100 dark:border-slate-800 space-y-4">
-                  <h4 className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Informació General</h4>
-                  <div className="grid grid-cols-2 gap-4">
-                    <div>
-                      <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 mb-1">Codi Proveïdor (Automàtic)</label>
-                      <input
-                        type="text"
-                        readOnly
-                        value={provEdicio.codi}
-                        title="Numeració automàtica assignada pel sistema"
-                        className="w-full p-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-800/60 text-slate-500 dark:text-slate-400 text-xs font-mono cursor-not-allowed"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 mb-1">Raó Social</label>
-                      <input
-                        type="text"
-                        value={provEdicio.rao_social}
-                        onChange={(e) => setProvEdicio({ ...provEdicio, rao_social: e.target.value })}
-                        className="w-full p-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
-                        required
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 mb-1">NIF/CIF</label>
-                      <input
-                        type="text"
-                        value={provEdicio.nif}
-                        onChange={(e) => setProvEdicio({ ...provEdicio, nif: e.target.value.toUpperCase() })}
-                        className="w-full p-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono"
-                        required
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 mb-1">Especialitat</label>
-                      <select
-                        value={provEdicio.especialitat}
-                        onChange={(e) => setProvEdicio({ ...provEdicio, especialitat: e.target.value })}
-                        className="w-full p-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
-                      >
-                        <option value="MATERIALS">Distribuïdor Materials</option>
-                        <option value="MAQUINARIA">Lloguer Maquinària</option>
-                        <option value="SUBCONTRACTA">Subcontracta d'Obra</option>
-                        <option value="SERVEIS">Serveis Generals</option>
-                      </select>
-                    </div>
-                  </div>
-                </div>
 
-                <div className="p-4 bg-blue-50/50 dark:bg-blue-900/10 rounded-2xl border border-blue-100 dark:border-blue-900/30 space-y-4">
-                  <h4 className="text-xs font-bold text-blue-600 dark:text-blue-500 uppercase tracking-wider mb-2">Dades de Contacte</h4>
-                  <div className="grid grid-cols-2 gap-4">
-                    <div>
-                      <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 mb-1">Telèfon</label>
-                      <input
-                        type="tel"
-                        value={provEdicio.telefon || ""}
-                        onChange={(e) => setProvEdicio({ ...provEdicio, telefon: e.target.value })}
-                        className="w-full p-2 rounded-xl border border-blue-200 dark:border-blue-800 bg-white dark:bg-slate-900 text-xs font-mono"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 mb-1">Correu Electrònic</label>
-                      <input
-                        type="email"
-                        value={provEdicio.email || ""}
-                        onChange={(e) => setProvEdicio({ ...provEdicio, email: e.target.value })}
-                        className="w-full p-2 rounded-xl border border-blue-200 dark:border-blue-800 bg-white dark:bg-slate-900 text-xs"
-                      />
-                    </div>
-                  </div>
-                </div>
-              </form>
-            </div>
-            
-            <div className="p-5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 flex justify-end gap-3">
-              <button
-                type="button"
-                onClick={() => setModalFitxaObert(false)}
-                className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-              >
-                Cancel·lar
-              </button>
-              <button
-                type="submit"
-                form="form-editar-prov"
-                className="px-6 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-md shadow-emerald-500/20 flex items-center gap-2 transition-all"
-              >
-                <CheckCircle2 className="w-4 h-4" />
-                <span>Desar Canvis</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Modal Sol·licitud real de Canvi d'IBAN subjecte a BEC */}
+      {/* MODAL SOL·LICITUD DE CANVI D'IBAN (BEC) */}
       {modalSolicitudBecObert && provSolicitudBec && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-[2px] flex items-center justify-center p-4">
           <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-800">
               <h3 className="font-bold text-sm text-slate-900 dark:text-white">
-                Registrar Canvi d&apos;IBAN (Doble Verificació BEC)
+                Registrar canvi d&apos;IBAN (verificació BEC)
               </h3>
               <button
                 type="button"
@@ -1251,39 +990,52 @@ export default function GestioProveidorsPage() {
             </div>
             <form onSubmit={handleReportarCanviIban} className="space-y-4 text-xs">
               <p className="text-slate-500">
-                Proveïdor: <strong>{provSolicitudBec.rao_social}</strong>. El nou compte quedarà bloquejat fins verificació telefònica de Direcció (BOSS).
+                Proveïdor: <strong className="text-slate-800 dark:text-slate-200">{provSolicitudBec.rao_social}</strong>. El nou compte quedarà bloquejat fins verificació telefònica de Direcció (Boss).
               </p>
               <div>
-                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Nou IBAN *</label>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Nou IBAN *
+                </label>
                 <input
                   type="text"
                   required
                   placeholder="ES00 0000 0000 0000 0000 0000"
                   value={nouIbanInput}
-                  onChange={(e) => setNouIbanInput(e.target.value)}
-                  className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 font-mono text-xs"
+                  onChange={(e) => setNouIbanInput(e.target.value.toUpperCase())}
+                  className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 font-mono"
                 />
               </div>
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
                   onClick={() => setModalSolicitudBecObert(false)}
-                  className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 font-bold"
+                  className="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 font-semibold"
                 >
                   Cancel·lar
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 rounded-xl bg-primary text-white font-bold"
+                  className="px-4 py-2 rounded-xl bg-primary text-primary-foreground font-semibold"
                 >
-                  Registrar i Bloquejar per Revisió
+                  Registrar i bloquejar
                 </button>
               </div>
             </form>
           </div>
         </div>
       )}
-
     </div>
+  );
+}
+
+export default function GestioProveidorsPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex-1 p-6 text-xs text-slate-500">Carregant directori de proveïdors...</div>
+      }
+    >
+      <GestioProveidorsContent />
+    </Suspense>
   );
 }

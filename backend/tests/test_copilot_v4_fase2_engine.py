@@ -353,8 +353,8 @@ async def test_fase2_double_rbac_barrier_blocks_operari_from_finance_skills_and_
 
 
 def test_fase2_all_38_tools_parity_zero_sql_and_zero_subagents_imports() -> None:
-    """Test 2.5: Tots 38 contractes d'eines compleixen paritat, zero SQL als handlers i zero imports a subagents/."""
-    assert len(TOOL_REGISTRY) == 38
+    """Test 2.5: Tots els contractes d'eines (40) compleixen paritat, zero SQL als handlers i zero imports a subagents/."""
+    assert len(TOOL_REGISTRY) == 40
     for name, spec in TOOL_REGISTRY.items():
         assert handler_registry.get_handler_for_tool(name) is not None, f"Falta handler per a {name}"
         schema = inline_strict_schema(spec.args_model)
