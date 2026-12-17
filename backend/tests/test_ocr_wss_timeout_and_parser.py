@@ -360,3 +360,245 @@ def test_preparar_imatge_ocr_b64_crops_blank_bottom_whitespace():
         assert max(rect.width, rect.height) <= 1008.5
     finally:
         out_doc.close()
+
+
+@pytest.mark.asyncio
+async def test_processar_albara_ocr_rescata_tuples_dte_tipus_invertits_i_classificacio_real(monkeypatch):
+    """Cas real Frigorífics del Segre: si qwen2.5-vl inverteix ["M", 10] i confon Aïllament/Filtre/Aveixocadora,
+    preserva tots els descomptes (10%, 5%, 15%, 12%) i classifica exactament 6 MATERIAL i 3 EINA."""
+    emp_id = uuid.uuid4()
+
+    async def fake_cridar_ia_vision(
+        prompt_sistema: str,
+        text_contingut: str = "",
+        imatge_b64=None,
+        max_tokens: int = 1400,
+        node_ia_url=None,
+        vault_token=None,
+        empresa_id=None,
+    ):
+        # Resposta real literal del log de LM Studio (qwen2.5-vl-7b-instruct)
+        return {
+            "p_nom": "Frigorífics del Segre, S.L.",
+            "p_nif": "B00000001",
+            "p_adr": None,
+            "p_tel": "900 000 001",
+            "p_email": None,
+            "p_iban": None,
+            "r_nom": "Sevalormante",
+            "r_nif": "B00000000",
+            "r_adr": "Manteniment de fred i calor, Polígon Industrial de Prova, nau 7, 25000 Lleida",
+            "tipus": "ALBARA",
+            "num": "ALB-2026/04871",
+            "data": "2026-12-02",
+            "vinc": [],
+            "linies": [
+                ["RF-CU14", 'Tub de coure frigorífic 1/4" (rotlle 25 m)', 2, 48.9, "M", 10],
+                ["RF-CU38", 'Tub de coure frigorífic 3/8" (rotlle 25 m)', 2, 76.4, "M", 10],
+                ["RF-AIS10", "Aïllament elastòmèric 10 mm (barra 2 m)", 40, 1.85, "E", 0],
+                ["GAS-R32", "Gas refrigerant R32, ampolla 9 kg", 1, 189, "M", 0],
+                ["GAS-R410", "Gas refrigerant R410A, ampolla 10 kg", 1, 245, "M", 0],
+                ["FD-163", 'Filtre deshidratador 3/8"', 6, 8.75, "E", 5],
+                ["EIN-MAN4", "Manòmetre digital 4 vies amb sondes", 1, 312, "E", 15],
+                ["EIN-BV70", "Bomba de buit doble etapa 70 l/min", 1, 268.5, "E", 12],
+                ["EIN-AV45", 'Aveixocadora excèntrica 1/4"-3/4"', 1, 134, "M", 0],
+            ],
+        }
+
+    monkeypatch.setattr(ocr_service, "_extreure_ocr_pymupdf_local", lambda fb: ("", []))
+    monkeypatch.setattr(ocr_service, "_cridar_ia_vision", fake_cridar_ia_vision)
+
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 800, 1100), False)
+    pix.clear_with(255)
+    scanned_jpg = pix.tobytes("jpeg")
+
+    res = await ocr_service.processar_albara_ocr(
+        scanned_jpg,
+        node_ia_url=f"wss-tunnel://{emp_id}",
+        empresa_context={
+            "nom": "Sevalormante",
+            "nif": "B00000000",
+            "adreca": "Polígon Industrial de Prova, nau 7, 25000 Lleida",
+        },
+    )
+    assert res["status"] == "EXTRET_AUTOMATIC"
+    assert res["proveidor_nif"] == "B00000001"
+    assert res["numero_albara"] == "ALB-2026/04871"
+    by_ref = {ln["referencia"]: ln for ln in res["linies"]}
+    assert len(by_ref) == 9
+    # Tots els descomptes rescatats malgrat l'ordre invertit ["M", 10]
+    assert by_ref["RF-CU14"]["descompte_percent"] == 10.0
+    assert by_ref["RF-CU38"]["descompte_percent"] == 10.0
+    assert by_ref["FD-163"]["descompte_percent"] == 5.0
+    assert by_ref["EIN-MAN4"]["descompte_percent"] == 15.0
+    assert by_ref["EIN-BV70"]["descompte_percent"] == 12.0
+    # Classificació determinista exacta: consumibles -> MATERIAL, eines -> EINA
+    assert by_ref["RF-AIS10"]["tipus"] == "MATERIAL"
+    assert by_ref["FD-163"]["tipus"] == "MATERIAL"
+    assert by_ref["EIN-MAN4"]["tipus"] == "EINA"
+    assert by_ref["EIN-BV70"]["tipus"] == "EINA"
+    assert by_ref["EIN-AV45"]["tipus"] == "EINA"
+
+
+@pytest.mark.asyncio
+async def test_processar_albara_ocr_scanned_via_pymupdf_local_ocr_skips_slow_llm(monkeypatch):
+    """Quan PyMuPDF+Tesseract local extreu text i paraules d'un escaneig, l'extracció acaba sense cridar el VLM lent."""
+    emp_id = uuid.uuid4()
+    llm_called = False
+
+    async def fail_if_llm_called(*args, **kwargs):
+        nonlocal llm_called
+        llm_called = True
+        return None
+
+    # Construir un PDF sintètic per obtenir caixes de paraules reals i injectar-les com a sortida de Tesseract local
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    header_items = [
+        (40, 50, "Frigorífics del Segre, S.L."),
+        (40, 68, "NIF: B00000001   Tel: 900 000 001"),
+        (360, 50, "ALBARÀ D'ENTREGA"),
+        (360, 68, "Núm: ALB-2026/04871"),
+        (360, 84, "Data: 02/12/2026"),
+        (40, 115, "CLIENT: Sevalormante"),
+        (40, 130, "NIF: B00000000"),
+        (40, 145, "Polígon Industrial de Prova, nau 7, 25000 Lleida"),
+        (40, 185, "REF."), (110, 185, "DESCRIPCIÓ"), (350, 185, "QTAT"), (400, 185, "PREU"), (465, 185, "DTE"), (515, 185, "IMPORT"),
+    ]
+    rows = [
+        ("RF-CU14", 'Tub de coure frigorífic 1/4" (rotlle 25 m)', "2", "48,90 €", "10%", "88,02 €"),
+        ("RF-AIS10", "Aïllament elastòmèric 10 mm (barra 2 m)", "40", "1,85 €", "0%", "74,00 €"),
+        ("FD-163", 'Filtre deshidratador 3/8"', "6", "8,75 €", "5%", "49,88 €"),
+        ("EIN-MAN4", "Manòmetre digital 4 vies amb sondes", "1", "312,00 €", "15%", "265,20 €"),
+        ("EIN-AV45", 'Aveixocadora excèntrica 1/4"-3/4"', "1", "134,00 €", "0%", "134,00 €"),
+    ]
+    for x, y, txt in header_items:
+        page.insert_text((x, y), txt, fontsize=10)
+    y_pos = 210
+    for ref, desc, q, p, d, tot in rows:
+        page.insert_text((40, y_pos), ref, fontsize=9)
+        page.insert_text((110, y_pos), desc, fontsize=9)
+        page.insert_text((350, y_pos), q, fontsize=9)
+        page.insert_text((400, y_pos), p, fontsize=9)
+        page.insert_text((465, y_pos), d, fontsize=9)
+        page.insert_text((515, y_pos), tot, fontsize=9)
+        y_pos += 22
+    page.insert_text((360, y_pos + 20), "TOTAL: 611,10 €", fontsize=11)
+    ocr_text = page.get_text("text")
+    ocr_words = [(float(page.rect.height), list(page.get_text("words")))]
+    doc.close()
+
+    monkeypatch.setattr(ocr_service, "_extreure_ocr_pymupdf_local", lambda fb: (ocr_text, ocr_words))
+    monkeypatch.setattr(ocr_service, "_cridar_ia_vision", fail_if_llm_called)
+
+    # Enviar una imatge JPEG pura (zero text embegut)
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 800, 1100), False)
+    pix.clear_with(255)
+    scanned_jpg = pix.tobytes("jpeg")
+
+    res = await ocr_service.processar_albara_ocr(
+        scanned_jpg,
+        node_ia_url=f"wss-tunnel://{emp_id}",
+        empresa_context={
+            "nom": "Sevalormante",
+            "nif": "B00000000",
+            "adreca": "Polígon Industrial de Prova, nau 7, 25000 Lleida",
+        },
+    )
+    assert llm_called is False
+    assert res["status"] == "EXTRET_AUTOMATIC"
+    assert res["proveidor_nif"] == "B00000001"
+    assert res["numero_albara"] == "ALB-2026/04871"
+    by_ref = {ln["referencia"]: ln for ln in res["linies"]}
+    assert len(by_ref) == 5
+    assert by_ref["RF-CU14"]["preu"] == 48.9
+    assert by_ref["RF-CU14"]["descompte_percent"] == 10.0
+    assert by_ref["RF-CU14"]["tipus"] == "MATERIAL"
+    assert by_ref["FD-163"]["descompte_percent"] == 5.0
+    assert by_ref["FD-163"]["tipus"] == "MATERIAL"
+    assert by_ref["EIN-MAN4"]["descompte_percent"] == 15.0
+    assert by_ref["EIN-MAN4"]["tipus"] == "EINA"
+    assert by_ref["EIN-AV45"]["tipus"] == "EINA"
+    assert res["ocr_meta"]["source"] == "TESSERACT_RAM"
+    assert res["ocr_meta"]["llm_usat"] is False
+
+
+@pytest.mark.asyncio
+async def test_ocr_pipeline_unificat_exif_garbage_still_uses_vision_and_escalates_noisy_tesseract(monkeypatch):
+    """Verifica dos casos estructurals clau del pipeline unificat:
+    1) Una imatge JPEG amb metadades EXIF curtes NO enganya l'extractor com si fos text seleccionable: envia imatge Vision.
+    2) Si Tesseract retorna text sorollós on text-only LLM no troba línies, escala automàticament a LLM_VISION.
+    """
+    emp_id = uuid.uuid4()
+    vision_calls: List[Dict[str, Any]] = []
+
+    async def fake_cridar_ia_vision(
+        prompt_sistema: str,
+        text_contingut: str = "",
+        imatge_b64=None,
+        max_tokens: int = 1400,
+        node_ia_url=None,
+        vault_token=None,
+        empresa_id=None,
+    ):
+        vision_calls.append({"has_image": bool(imatge_b64), "text_len": len(text_contingut or "")})
+        if imatge_b64 is None:
+            # Simular que text-only sobre OCR sorollós no troba línies
+            return {"p_nom": "Soroll"}
+        return {
+            "p_nom": "Subministres Pirineu S.L.",
+            "p_nif": "B11223344",
+            "tipus": "ALBARA",
+            "num": "ALB-900",
+            "data": "2026-12-10",
+            "linies": [["TUB-10", "Tub coure 10mm", 5, 12.5, 10]],
+        }
+
+    # Cas 1: JPEG amb cadena EXIF ("vendor: canon") sense Tesseract -> ha d'enviar imatge Vision directament
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 400, 400), False)
+    pix.clear_with(245)
+    jpg_with_exif = pix.tobytes("jpeg") + b" vendor: Canon EOS 90D "
+    monkeypatch.setattr(ocr_service, "_extreure_ocr_pymupdf_local", lambda fb: ("", []))
+    monkeypatch.setattr(ocr_service, "_cridar_ia_vision", fake_cridar_ia_vision)
+
+    res1 = await ocr_service.processar_albara_ocr(jpg_with_exif, node_ia_url=f"wss-tunnel://{emp_id}")
+    assert len(vision_calls) == 1
+    assert vision_calls[0]["has_image"] is True
+    assert res1["ocr_meta"]["motor"] == "LLM_VISION"
+    assert res1["linies"][0]["descompte_percent"] == 10.0
+
+    # Cas 2: Tesseract retorna text sorollós (>=40 chars alfanumèrics) -> prova LLM_TEXT i escala a LLM_VISION
+    vision_calls.clear()
+    noisy_ocr = "ALBARA 2026 text molt borros sense nif ni columnes llegibles 1234567890 abcdefghij"
+    monkeypatch.setattr(ocr_service, "_extreure_ocr_pymupdf_local", lambda fb: (noisy_ocr, []))
+
+    res2 = await ocr_service.processar_albara_ocr(jpg_with_exif, node_ia_url=f"wss-tunnel://{emp_id}")
+    assert len(vision_calls) == 2
+    assert vision_calls[0]["has_image"] is False  # 1r intent: TEXT-ONLY ràpid
+    assert vision_calls[1]["has_image"] is True   # 2n intent: escalat automàtic a VISION
+    assert res2["ocr_meta"]["motor"] == "LLM_VISION"
+    assert res2["proveidor_nif"] == "B11223344"
+
+
+@pytest.mark.asyncio
+async def test_ocr_albara_text_pla_intent_c_sense_pipes_ni_pdf():
+    """Intent C: Un document de text pla / DOCX amb taula sense pipes extreu totes les línies deterministament."""
+    txt_albara = (
+        "Frigorífics del Segre, S.L.\n"
+        "NIF: B00000001\n"
+        "ALBARÀ Núm: ALB-2026/04871\n"
+        "Data: 02/12/2026\n"
+        "REF DESCRIPCIÓ QTAT PREU DTE IMPORT\n"
+        "RF-CU14 Tub coure 1/4 2 48,90 € 10% 88,02 €\n"
+        "EIN-AV45 Aveixocadora excèntrica 1 134,00 € 0% 134,00 €\n"
+        "TOTAL: 222,02 €\n"
+    ).encode("utf-8")
+
+    res = await ocr_service.processar_albara_ocr(txt_albara, node_ia_url=None)
+    assert res["status"] == "EXTRET_AUTOMATIC"
+    assert res["ocr_meta"]["source"] == "NATIVE_TEXT"
+    assert res["ocr_meta"]["llm_usat"] is False
+    assert len(res["linies"]) == 2
+    assert res["linies"][0]["descompte_percent"] == 10.0
+    assert res["linies"][0]["tipus"] == "MATERIAL"
+    assert res["linies"][1]["tipus"] == "EINA"

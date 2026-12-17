@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Paquets del sistema necessaris per a asyncpg, geopandas/postgis, reportlab i weasyprint (Veri*factu HTML->PDF)
+# Paquets del sistema necessaris per a asyncpg, geopandas/postgis, reportlab, weasyprint i OCR natiu PyMuPDF+Tesseract (RAM-only)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc \
     libpq-dev \
@@ -19,6 +19,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     shared-mime-info \
     fonts-dejavu-core \
     fonts-liberation \
+    tesseract-ocr \
+    tesseract-ocr-cat \
+    tesseract-ocr-spa \
+    tesseract-ocr-eng \
     && rm -rf /var/lib/apt/lists/*
 
 # Instal·lació de dependències de Python

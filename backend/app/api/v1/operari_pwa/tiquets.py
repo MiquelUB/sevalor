@@ -208,9 +208,14 @@ async def pujar_tiquet_ocr(
         content_type=file.content_type or "image/jpeg",
     )
 
-    from app.services.ocr_service import processar_tiquet_ocr
+    from app.services.ocr_service import obtenir_context_ia_empresa, processar_tiquet_ocr
 
-    ocr_result = await processar_tiquet_ocr(file_bytes)
+    node_ia_url, vault_token, _ = await obtenir_context_ia_empresa(db, str(empresa_id))
+    ocr_result = await processar_tiquet_ocr(
+        file_bytes,
+        node_ia_url=node_ia_url,
+        vault_token=vault_token,
+    )
 
     nou_tiquet = TiquetCarburant(
         empresa_id=uuid.UUID(empresa_id),

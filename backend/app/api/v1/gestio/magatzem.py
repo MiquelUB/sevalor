@@ -1273,24 +1273,10 @@ async def processar_document_ocr(
     file_bytes = await fitxer.read()
 
     # Carregar dades de l'empresa per conciliar el destinatari i passar node IA sobirà
-    from app.models.models import Empresa
     from app.services.barema_service import obtenir_barema_empresa
-    from app.services.ocr_service import processar_albara_ocr
+    from app.services.ocr_service import obtenir_context_ia_empresa, processar_albara_ocr
 
-    emp = (await db.execute(select(Empresa).where(Empresa.id == emp_uuid))).scalars().first()
-    empresa_context: Optional[dict] = None
-    node_ia_url: Optional[str] = None
-    vault_token: Optional[str] = None
-    if emp:
-        empresa_context = {
-            "nom": emp.nom,
-            "rao_social_fiscal": emp.rao_social_fiscal,
-            "nif": emp.nif,
-            "adreca": emp.adreca,
-            "email_facturacio": emp.email_facturacio,
-        }
-        node_ia_url = emp.node_ia_url if emp.node_ia_actiu else None
-        vault_token = emp.vault_token
+    node_ia_url, vault_token, empresa_context = await obtenir_context_ia_empresa(db, emp_uuid)
 
     ocr_result = await processar_albara_ocr(
         file_bytes,
@@ -1354,6 +1340,7 @@ async def processar_document_ocr(
         "tipus_document": tipus_doc,
         "data_document": data_doc_str,
         "linies": ocr_result.get("linies") or [],
+        "ocr_meta": ocr_result.get("ocr_meta"),
     }
 
 
@@ -2573,15 +2560,25 @@ async def modificar_eina(
 
 
 @router.post("/ocr-albara")
-async def ocr_albara(request: Request, fitxer: UploadFile = File(...)):
+async def ocr_albara(
+    request: Request,
+    fitxer: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+):
     empresa_id = request.state.empresa_id
     if not empresa_id or empresa_id == "undefined":
         raise HTTPException(status_code=401, detail="No identificat")
 
-    from app.services.ocr_service import processar_albara_ocr
+    from app.services.ocr_service import obtenir_context_ia_empresa, processar_albara_ocr
 
     file_bytes = await fitxer.read()
-    result = await processar_albara_ocr(file_bytes)
+    node_ia_url, vault_token, empresa_context = await obtenir_context_ia_empresa(db, str(empresa_id))
+    result = await processar_albara_ocr(
+        file_bytes,
+        node_ia_url=node_ia_url,
+        vault_token=vault_token,
+        empresa_context=empresa_context,
+    )
     return result
 
 

@@ -26,7 +26,7 @@ import {
   ExternalLink,
   ClipboardCheck,
 } from "lucide-react";
-import { apiFetch, getAuthToken, getApiBaseUrl, extractTenantId } from "@/lib/api";
+import { apiFetch } from "@/lib/api";
 import { useGestio } from "@/lib/gestio-context";
 import { BarcodeScanner } from "@/components/operari/BarcodeScanner";
 
@@ -290,6 +290,7 @@ function MagatzemContent() {
   const [selectedOperari, setSelectedOperari] = useState("");
   const [fitxerOcr, setFitxerOcr] = useState<File | null>(null);
   const [processantOcr, setProcessantOcr] = useState(false);
+  const [ocrElapsedSec, setOcrElapsedSec] = useState(0);
   const [resultatOcr, setResultatOcr] = useState<any>(null);
   const [hasCopilotIa, setHasCopilotIa] = useState<boolean>(true);
   const [creantNovaFamiliaNou, setCreantNovaFamiliaNou] = useState<boolean>(false);
@@ -548,6 +549,18 @@ function MagatzemContent() {
   }, [mermaArticleId]);
 
   
+  useEffect(() => {
+    if (!processantOcr) {
+      setOcrElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      setOcrElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [processantOcr]);
+
   const handlePujarOcr = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!fitxerOcr) return;
@@ -557,25 +570,11 @@ function MagatzemContent() {
     try {
       const formData = new FormData();
       formData.append("fitxer", fitxerOcr);
-      
-      const token = getAuthToken();
-      const urlBase = getApiBaseUrl();
-      const tenantId = extractTenantId();
-      
-      const headers: any = { "Authorization": `Bearer ${token}` };
-      if (tenantId) headers["X-Empresa-ID"] = tenantId;
-      
-      const res = await fetch(`${urlBase}/gestio/magatzem/albara/ocr`, {
+
+      const data = await apiFetch<any>("/gestio/magatzem/albara/ocr", {
         method: "POST",
-        headers,
-        body: formData
+        body: formData,
       });
-      
-      if (!res.ok) {
-        const errBody = await res.json().catch(() => null);
-        throw new Error(errBody?.detail || `Error processant l'albarà (HTTP ${res.status})`);
-      }
-      const data = await res.json();
       const ocrNormalitzat = {
         proveidor: {
           nif: data.proveidor?.nif || data.ocr_data?.proveidor_nif || "",
@@ -2362,13 +2361,22 @@ function MagatzemContent() {
                       </p>
                     )}
                   </div>
-                  <div className="flex justify-end">
+                  <div className="flex items-center justify-between gap-3">
+                    {processantOcr ? (
+                      <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                        {ocrElapsedSec < 5
+                          ? `Llegint document (${ocrElapsedSec}s)...`
+                          : `Analitzant document amb OCR / Copilot local (${ocrElapsedSec}s)...`}
+                      </p>
+                    ) : (
+                      <span />
+                    )}
                     <button
                       type="submit"
                       disabled={!fitxerOcr || processantOcr}
                       className="px-4 py-2 rounded-xl bg-primary hover:opacity-90 text-white text-xs font-bold shadow disabled:opacity-50"
                     >
-                      {processantOcr ? "Processant amb IA..." : "Processar Document"}
+                      {processantOcr ? `Processant (${ocrElapsedSec}s)...` : "Processar Document"}
                     </button>
                   </div>
                 </form>

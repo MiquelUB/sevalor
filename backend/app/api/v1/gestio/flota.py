@@ -25,7 +25,6 @@ from app.core.db import get_db_with_tenant_context
 from app.core.security import require_roles
 from app.models.models import (
     DocumentFlota,
-    Empresa,
     Magatzem,
     MantenimentVehicle,
     OrdreTreball,
@@ -1370,22 +1369,22 @@ async def ocr_vehicle_draft(
             detail="Cal adjuntar com a mínim un document de vehicle (Targeta ITV, Permís de Circulació o Pòlissa d'Assegurança)",
         )
 
-    # Obtenir el CIF del tenant si és possible
-    tenant_cif = ""
-    try:
-        empresa_uuid = uuid.UUID(str(empresa_id))
-        empresa_obj = await db.get(Empresa, empresa_uuid)
-        if empresa_obj and empresa_obj.nif:
-            tenant_cif = empresa_obj.nif
-    except Exception:
-        pass
+    # Obtenir el CIF i el node IA sobirà del tenant
+    from app.services.ocr_service import obtenir_context_ia_empresa
+
+    node_ia_url, vault_token, empresa_ctx = await obtenir_context_ia_empresa(db, str(empresa_id))
+    tenant_cif = str((empresa_ctx or {}).get("nif") or "")
 
     docs_extrets: List[Dict[str, Any]] = []
     for upload in all_files:
         file_bytes = await upload.read()
         if not file_bytes:
             continue
-        res = await processar_ocr_document_vehicle(file_bytes)
+        res = await processar_ocr_document_vehicle(
+            file_bytes,
+            node_ia_url=node_ia_url,
+            vault_token=vault_token,
+        )
         res["nom_fitxer"] = upload.filename
         docs_extrets.append(res)
 
@@ -1567,7 +1566,11 @@ async def llistar_manteniments(
 
 
 @router.post("/ocr-document")
-async def ocr_document_vehicle(request: Request, file: UploadFile = File(...)) -> Dict[str, Any]:
+async def ocr_document_vehicle(
+    request: Request,
+    file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+) -> Dict[str, Any]:
     empresa_id = request.state.empresa_id
     if not empresa_id or empresa_id == "undefined":
         raise HTTPException(status_code=401, detail="No identificat")
@@ -1595,5 +1598,12 @@ async def ocr_document_vehicle(request: Request, file: UploadFile = File(...)) -
             detail="Tipus de fitxer invàlid. Cal una imatge, document PDF o fitxer de text/markdown (.md).",
         )
 
-    resultat = await processar_ocr_document_vehicle(file_bytes)
+    from app.services.ocr_service import obtenir_context_ia_empresa
+
+    node_ia_url, vault_token, _ = await obtenir_context_ia_empresa(db, str(empresa_id))
+    resultat = await processar_ocr_document_vehicle(
+        file_bytes,
+        node_ia_url=node_ia_url,
+        vault_token=vault_token,
+    )
     return resultat

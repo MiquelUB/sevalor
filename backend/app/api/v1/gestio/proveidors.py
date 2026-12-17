@@ -728,9 +728,13 @@ async def editar_proveidor(
 
 
 @router.post("/ocr-draft")
-async def ocr_proveidor_draft(request: Request, file: UploadFile = File(...)) -> Dict[str, Any]:
+async def ocr_proveidor_draft(
+    request: Request,
+    file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+) -> Dict[str, Any]:
     """
-    (RF-00 Alta Màgica OCR) Simula el processament d'una targeta CIF o factura proforma
+    (RF-00 Alta Màgica OCR) Processa una targeta CIF o factura proforma
     per extreure estructuradament les dades del Proveïdor i fer un "Zero Data Entry".
     """
     empresa_id = request.state.empresa_id
@@ -739,8 +743,13 @@ async def ocr_proveidor_draft(request: Request, file: UploadFile = File(...)) ->
 
     file_bytes = await file.read()
 
-    from app.services.ocr_service import processar_ocr_proveidor
+    from app.services.ocr_service import obtenir_context_ia_empresa, processar_ocr_proveidor
 
-    resultat = await processar_ocr_proveidor(file_bytes)
+    node_ia_url, vault_token, _ = await obtenir_context_ia_empresa(db, str(empresa_id))
+    resultat = await processar_ocr_proveidor(
+        file_bytes,
+        node_ia_url=node_ia_url,
+        vault_token=vault_token,
+    )
 
     return resultat

@@ -4,18 +4,21 @@ Suporta processament multimodal mitjançant el node d'IA local (LM Studio Qwen2.
 i extracció documental amb PyMuPDF. Compliment estricte de la Constitució §2.II i Zero Mock Data.
 """
 
+import asyncio
 import base64
 import hashlib
 import io
 import json
 import logging
+import os
 import re
+import time
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.core.config import settings
 from app.core.network_utils import extract_wss_tunnel_target
@@ -180,14 +183,27 @@ def _es_model_visio(model_id: str) -> bool:
     return any(h in low for h in _VISION_MODEL_HINTS)
 
 
+_EINA_REF_PREFIXES = (
+    "EIN-",
+    "EINA-",
+    "HER-",
+    "HERR-",
+    "TOOL-",
+    "TLL-",
+)
+
 _EINA_KEYWORDS = (
     "eina",
     "eines",
+    "herramienta",
     "pinça",
     "pinca",
     "clau",
+    "llave",
     "tornavís",
     "tornavis",
+    "destornill",
+    "atornill",
     "càmera",
     "camera",
     "mesurador",
@@ -205,6 +221,11 @@ _EINA_KEYWORDS = (
     "bascula",
     "tallatub",
     "doblegadora",
+    "aveixocad",
+    "abocardad",
+    "avellanad",
+    "crimpador",
+    "premsatub",
     "soldadura",
     "oxigas",
     "amperimètric",
@@ -213,14 +234,21 @@ _EINA_KEYWORDS = (
     "termografic",
     "multímetre",
     "multimetre",
+    "vacuòmet",
+    "vacuomet",
+    "termòmet",
+    "termomet",
+    "anemòm",
+    "anemom",
     "nivell",
     "serra",
     "premsa",
-    "alicates",
+    "alicate",
     "martell",
     "xerrac",
     "llima",
     "calibre",
+    "calibrador",
     "flexòmetre",
     "esmeriladora",
     "pistola",
@@ -228,9 +256,42 @@ _EINA_KEYWORDS = (
     "recuperador",
     "analitzador",
     "comprovador",
+    "extractor",
+    "sonda",
     "escàner",
     "làser",
     "laser",
+)
+
+_MATERIAL_CONSUMIBLE_KEYWORDS = (
+    "aïllament",
+    "aillament",
+    "aislamiento",
+    "filtre",
+    "filtro",
+    "gas ",
+    "refrigerant",
+    "tub de ",
+    "tubo de ",
+    "cable",
+    "cinta ",
+    "cargol",
+    "tornillo",
+    "racor",
+    "colze",
+    "codo ",
+    "manguit",
+    "vàlvula",
+    "valvula",
+    "junta ",
+    "silicona",
+    "cola ",
+    "ampolla",
+    "botella",
+    "rotlle",
+    "rollo",
+    "barra ",
+    "bobina",
 )
 
 
@@ -240,11 +301,17 @@ def _classificar_tipus_article(
     raw_tipus: Optional[str] = None,
 ) -> str:
     """Classifica deterministament si una línia d'albarà és `EINA` o `MATERIAL`."""
-    t_up = str(raw_tipus or "").strip().upper()
-    if t_up in ("E", "EINA", "EINES", "TOOL", "HERRAMIENTA"):
+    ref_up = str(ref or "").strip().upper()
+    if any(ref_up.startswith(pref) for pref in _EINA_REF_PREFIXES):
         return "EINA"
     haystack = f"{nom} {ref}".lower()
     if any(k in haystack for k in _EINA_KEYWORDS):
+        return "EINA"
+    # Evitar que una classificació errònia de l'LLM ("E") marqui consumibles evidents com a EINA
+    if any(k in haystack for k in _MATERIAL_CONSUMIBLE_KEYWORDS):
+        return "MATERIAL"
+    t_up = str(raw_tipus or "").strip().upper()
+    if t_up in ("E", "EINA", "EINES", "TOOL", "HERRAMIENTA"):
         return "EINA"
     return "MATERIAL"
 
@@ -458,6 +525,298 @@ def _preparar_imatge_ocr_b64(
     return None
 
 
+def _detectar_filetype_pymupdf(file_bytes: bytes) -> Optional[str]:
+    if not file_bytes:
+        return None
+    if file_bytes.startswith(b"%PDF"):
+        return "pdf"
+    if file_bytes.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if file_bytes.startswith(b"\x89PNG"):
+        return "png"
+    if file_bytes.startswith(b"RIFF") and file_bytes[8:12] == b"WEBP":
+        return "webp"
+    if file_bytes.startswith((b"BM", b"II*\x00", b"MM\x00*")):
+        return "bmp" if file_bytes.startswith(b"BM") else "tiff"
+    return None
+
+
+def _extreure_ocr_pymupdf_local(
+    file_bytes: bytes,
+    *,
+    max_pages: int = 3,
+    dpi: int = 220,
+) -> Tuple[str, List[Tuple[float, List[Any]]]]:
+    """Executa OCR natiu PyMuPDF+Tesseract 100% en RAM (sense disc Hetzner) per PDFs escanejats i fotos.
+
+    Retorna `(text_complet, [(alcada_pagina, words), ...])`. Si Tesseract no està instal·lat,
+    retorna `("", [])` en <1ms per degradar netament cap a la IA local Vision.
+    """
+    filetype = _detectar_filetype_pymupdf(file_bytes)
+    if not filetype:
+        return "", []
+    try:
+        import pymupdf
+
+        tessdata_dir = pymupdf.get_tessdata()
+        if not tessdata_dir or not os.path.isdir(tessdata_dir):
+            return "", []
+        available = [
+            lang
+            for lang in ("cat", "spa", "eng")
+            if os.path.isfile(os.path.join(tessdata_dir, f"{lang}.traineddata"))
+        ]
+        lang_str = "+".join(available) if available else "eng"
+    except Exception:
+        return "", []
+
+    doc = None
+    try:
+        import pymupdf
+
+        doc = pymupdf.open(stream=file_bytes, filetype=filetype)
+        texts: List[str] = []
+        pages_words: List[Tuple[float, List[Any]]] = []
+        for idx in range(min(len(doc), max_pages)):
+            page = doc[idx]
+            tp = page.get_textpage_ocr(
+                flags=0,
+                language=lang_str,
+                dpi=dpi,
+                full=True,
+                tessdata=tessdata_dir,
+            )
+            page_txt = page.get_text("text", textpage=tp) or ""
+            if page_txt.strip():
+                texts.append(page_txt.strip())
+            words = page.get_text("words", textpage=tp) or []
+            pages_words.append((float(page.rect.height), list(words)))
+        return "\n".join(texts).strip(), pages_words
+    except Exception as exc:
+        logger.debug("OCR local PyMuPDF+Tesseract no aplicable (%s): %s", filetype, exc)
+        return "", []
+    finally:
+        if doc is not None:
+            try:
+                doc.close()
+            except Exception:
+                pass
+
+
+def _normalitzar_token_header_taula(word: str) -> str:
+    clean = re.sub(r"[^a-zA-ZÀ-ÿ]", "", str(word or "")).upper()
+    return (
+        clean.replace("À", "A")
+        .replace("È", "E")
+        .replace("É", "E")
+        .replace("Í", "I")
+        .replace("Ò", "O")
+        .replace("Ó", "O")
+        .replace("Ú", "U")
+        .replace("Ï", "I")
+        .replace("Ü", "U")
+    )
+
+
+def _extreure_linies_columnars_des_de_paraules(
+    pages_words: List[Tuple[float, List[Any]]],
+) -> List[Dict[str, Any]]:
+    """Extreu línies d'albarà/factura des de caixes de paraules `(x0, y0, x1, y1, word)` de PyMuPDF o Tesseract."""
+    linies: List[Dict[str, Any]] = []
+    num_re = r"\d+(?:\.\d{3})*(?:[.,]\d+)?"
+    unit_re = (
+        r"(?:uds?\.?|un\.?|uts?\.?|unitats?|unidades?|kit|kits|par|parells?|bob\.?|bobines?|"
+        r"rotlles?|rollos?|barres?|barras?|ampolles?|botellas?|m\.?|mts?\.?|ml|cm|mm|kg|g|"
+        r"l\.?|litres?|litros?|joc|jocs|u\.?|bid\.?|pcs|capsa|capses|caixes?|cajas?|pack|packs)"
+    )
+    curr_re = r"(?:€|eur\.?|¤|·|\?)(?:/[a-z]{1,4})?"
+
+    # 4 columnes numèriques al final: qtat [unit] preu [€] [-]dte[%] total [€]
+    pat_4col = re.compile(
+        rf"(?P<qtat>{num_re})\s*(?:{unit_re})?\s+"
+        rf"(?P<preu>{num_re})\s*(?:{curr_re})?\s+"
+        rf"-?\s*(?P<dte>{num_re})\s*%?\s+"
+        rf"(?P<total>{num_re})\s*(?:{curr_re})?\s*$",
+        re.IGNORECASE,
+    )
+    # 3 columnes numèriques amb '%' explícit al final: qtat [unit] preu [€] [-]dte%
+    pat_3col_dte = re.compile(
+        rf"(?P<qtat>{num_re})\s*(?:{unit_re})?\s+"
+        rf"(?P<preu>{num_re})\s*(?:{curr_re})?\s+"
+        rf"-?\s*(?P<dte>{num_re})\s*%\s*$",
+        re.IGNORECASE,
+    )
+    # 3 columnes numèriques sense '%': qtat [unit] preu [€] col3 [€] (total o dte)
+    pat_3col = re.compile(
+        rf"(?P<qtat>{num_re})\s*(?:{unit_re})?\s+"
+        rf"(?P<preu>{num_re})\s*(?:{curr_re})?\s+"
+        rf"(?P<col3>{num_re})\s*(?:{curr_re})?\s*$",
+        re.IGNORECASE,
+    )
+    # 2 columnes numèriques: qtat [unit] preu [€]
+    pat_2col = re.compile(
+        rf"(?P<qtat>{num_re})\s*(?:{unit_re})?\s+"
+        rf"(?P<preu>{num_re})\s*(?:{curr_re})?\s*$",
+        re.IGNORECASE,
+    )
+    # Albarà sense valoració: codi + descripció + quantitat + unitat EXACTAMENT al final de línia
+    unpriced_pat = re.compile(
+        rf"^(?P<code>[A-Z0-9]{{2,8}}(?:[-/][A-Z0-9]{{2,8}})+)\s+(?P<nom>.+?)\s+"
+        rf"(?P<qtat>{num_re})\s*(?:{unit_re})\s*$",
+        re.IGNORECASE,
+    )
+
+    skip_non_item_re = re.compile(
+        r"^(?:IBAN|COMPTE|CUENTA|PAGAMENT|PAGO|CIF|NIF|DNI|TEL|TELF|EMAIL|CORREU|"
+        r"ADRE[ÇC]A|DIRECCI[ÓO]N|BASE\s+IMPOSABLE|SUBTOTAL|IMPORT\s+TOTAL|TOTAL\b|"
+        r"IVA\b|DATA\b|FECHA\b|PROVE[ÏI]DOR|CLIENT\b|FACTURA\b|ALBAR[ÀA]\b|OBSERVACIONS\b)",
+        re.IGNORECASE,
+    )
+    footer_line_re = re.compile(
+        r"^(?:OBSERVACIONS\b|SUBTOTAL\b|BASE\s+IMPOSABLE\b|IMPORT\s+TOTAL\b|TOTAL\b|IBAN\b|FORMA\s+DE\s+PAG)",
+        re.IGNORECASE,
+    )
+    header_tokens = {
+        "CODI", "CODIGO", "REF", "REFERENCIA", "ARTICLE", "ARTICULO",
+        "DESCRIPCIO", "DESCRIPCION", "CONCEPTE", "CONCEPTO", "PRODUCTE",
+    }
+
+    for page_h, words in pages_words:
+        if not words:
+            continue
+        header_y = next(
+            (w[1] for w in words if _normalitzar_token_header_taula(w[4]) in header_tokens),
+            120.0,
+        )
+        all_words = sorted([w for w in words if w[1] > header_y + 8], key=lambda w: (w[1], w[0]))
+
+        lines_grouped: List[Tuple[float, str]] = []
+        curr_line: List[Any] = []
+        curr_y: Optional[float] = None
+        for w in all_words:
+            if curr_y is None or abs(w[1] - curr_y) < 7:
+                curr_line.append(w)
+                curr_y = w[1] if curr_y is None else (curr_y + w[1]) / 2
+            else:
+                curr_line.sort(key=lambda x: x[0])
+                lines_grouped.append((curr_y, " ".join([str(x[4]) for x in curr_line])))
+                curr_line = [w]
+                curr_y = w[1]
+        if curr_line and curr_y is not None:
+            curr_line.sort(key=lambda x: x[0])
+            lines_grouped.append((curr_y, " ".join([str(x[4]) for x in curr_line])))
+
+        unconsumed_desc = ""
+        for y, lstr in lines_grouped:
+            stripped = lstr.strip()
+            if not stripped:
+                continue
+            if y > header_y + 30 and footer_line_re.match(stripped):
+                break
+            if y > max(page_h - 10.0, 700.0):
+                break
+            if skip_non_item_re.match(stripped):
+                unconsumed_desc = ""
+                continue
+
+            qtat: Optional[float] = None
+            preu: Optional[float] = None
+            dte = 0.0
+            match_start: Optional[int] = None
+
+            m4 = pat_4col.search(stripped)
+            if m4:
+                qtat = _parse_float_segur(m4.group("qtat"), 1.0)
+                preu = _parse_float_segur(m4.group("preu"), 0.0)
+                dte_cand = _parse_float_segur(m4.group("dte"), 0.0)
+                dte = dte_cand if 0.0 <= dte_cand <= 100.0 else 0.0
+                match_start = m4.start()
+            else:
+                m3d = pat_3col_dte.search(stripped)
+                if m3d:
+                    qtat = _parse_float_segur(m3d.group("qtat"), 1.0)
+                    preu = _parse_float_segur(m3d.group("preu"), 0.0)
+                    dte_cand = _parse_float_segur(m3d.group("dte"), 0.0)
+                    dte = dte_cand if 0.0 <= dte_cand <= 100.0 else 0.0
+                    match_start = m3d.start()
+                else:
+                    m3 = pat_3col.search(stripped)
+                    if m3:
+                        qtat = _parse_float_segur(m3.group("qtat"), 1.0)
+                        preu = _parse_float_segur(m3.group("preu"), 0.0)
+                        col3 = _parse_float_segur(m3.group("col3"), 0.0)
+                        expected_tot = qtat * preu
+                        # Si col3 coincideix amb qtat*preu és el subtotal de línia (no un descompte)
+                        if expected_tot > 0 and abs(expected_tot - col3) <= max(0.10, 0.02 * expected_tot):
+                            dte = 0.0
+                        elif 0.0 < col3 <= 100.0 and not re.search(rf"{re.escape(m3.group('col3'))}\s*(?:€|eur)", stripped, re.IGNORECASE):
+                            dte = col3
+                        match_start = m3.start()
+                    else:
+                        m2 = pat_2col.search(stripped)
+                        if m2:
+                            qtat = _parse_float_segur(m2.group("qtat"), 1.0)
+                            preu = _parse_float_segur(m2.group("preu"), 0.0)
+                            dte = 0.0
+                            match_start = m2.start()
+
+            if match_start is not None and qtat is not None and preu is not None:
+                pre_text = stripped[:match_start].strip()
+                if unconsumed_desc:
+                    pre_text = f"{unconsumed_desc} {pre_text}".strip()
+                    unconsumed_desc = ""
+
+                code_m = re.search(r"\b([A-Z0-9]{2,8}(?:-[A-Z0-9]{2,8})+)\b", pre_text)
+                if code_m:
+                    code = code_m.group(1)
+                    nom = re.sub(rf"\b{re.escape(code)}\b", "", pre_text).strip()
+                    nom = re.sub(r"\s+", " ", nom)
+                else:
+                    tokens = pre_text.split()
+                    if len(tokens) >= 2 and tokens[0].endswith("-"):
+                        code = tokens[0] + tokens[1]
+                        nom = " ".join(tokens[2:])
+                    elif tokens:
+                        code = tokens[0]
+                        nom = " ".join(tokens[1:])
+                    else:
+                        code = f"ART-{len(linies)+1:03d}"
+                        nom = "Article de Material"
+
+                if not nom:
+                    nom = f"Material {code}"
+                linies.append(
+                    {
+                        "referencia": code,
+                        "nom": nom,
+                        "quantitat": qtat if qtat > 0 else 1.0,
+                        "preu": preu,
+                        "descompte_percent": dte,
+                        "tipus": _classificar_tipus_article(nom, code),
+                    }
+                )
+            else:
+                unpriced_m = unpriced_pat.match(stripped)
+                if unpriced_m and "€" not in stripped and "eur" not in stripped.lower():
+                    code_u = unpriced_m.group("code").strip()
+                    nom_u = unpriced_m.group("nom").strip()
+                    q_u = _parse_float_segur(unpriced_m.group("qtat"), 1.0)
+                    linies.append(
+                        {
+                            "referencia": code_u,
+                            "nom": nom_u,
+                            "quantitat": q_u if q_u > 0 else 1.0,
+                            "preu": 0.0,
+                            "descompte_percent": 0.0,
+                            "tipus": _classificar_tipus_article(nom_u, code_u),
+                        }
+                    )
+                    unconsumed_desc = ""
+                else:
+                    unconsumed_desc = stripped
+    return linies
+
+
 async def _resoldre_model_ocr_actiu(
     target_key: str,
     *,
@@ -655,6 +1014,235 @@ async def _cridar_ia_vision(
     return None
 
 
+@dataclass
+class OcrInputBundle:
+    """Resultat unificat de la Capa 1 d'ingesta OCR (text natiu, Tesseract en RAM o imatge pura)."""
+
+    text: str = ""
+    pages_words: List[Tuple[float, List[Any]]] = field(default_factory=list)
+    source: str = "EMPTY"  # NATIVE_TEXT | TESSERACT_RAM | IMAGE_ONLY | EMPTY
+    is_visual_file: bool = False
+    ocr_ms: int = 0
+
+    @property
+    def has_usable_text(self) -> bool:
+        return self.source in ("NATIVE_TEXT", "TESSERACT_RAM") and bool(self.text.strip())
+
+
+def _te_text_ocr_usable(text: str, *, min_chars: int = 40) -> bool:
+    """Valida que el text OCR té densitat alfanumèrica real i no és soroll/metadades EXIF."""
+    clean = (text or "").strip()
+    if len(clean) < min_chars:
+        return False
+    non_ws = [c for c in clean if not c.isspace()]
+    if not non_ws:
+        return False
+    alnum = sum(1 for c in non_ws if c.isalnum())
+    return (alnum / len(non_ws)) >= 0.35
+
+
+async def _preparar_contingut_ocr(
+    file_bytes: bytes,
+    filename: Optional[str] = None,
+) -> OcrInputBundle:
+    """Capa 1 unificada per a TOTS els extractors OCR (albarans, operaris, vehicles, proveïdors, tiquets).
+
+    1. Text natiu embegut (PDF digital amb caixes de paraules, DOCX, DOC, TXT/MD/CSV).
+    2. Si és PDF escanejat o imatge (JPG/PNG/WEBP/TIFF/BMP) sense text seleccionable (<80 chars),
+       executa PyMuPDF+Tesseract natiu 100% en RAM dins `asyncio.to_thread` (~1-2s).
+    3. Si no hi ha text usable (foto manuscrita/borrosa o Tesseract absent), marca `IMAGE_ONLY`
+       per escalar directament a Vision local (sense confondre 15 bytes d'EXIF amb text seleccionable).
+    """
+    t0 = time.perf_counter()
+    if not file_bytes:
+        return OcrInputBundle()
+
+    filetype = _detectar_filetype_pymupdf(file_bytes)
+    is_visual = filetype is not None
+    native_text = _extreure_text_de_fitxer(file_bytes, filename=filename)
+
+    # Per a PDFs digitals, capturar també les caixes de paraules en una sola passada
+    native_pages_words: List[Tuple[float, List[Any]]] = []
+    if filetype == "pdf" and len(native_text.strip()) >= 40:
+        try:
+            import pymupdf
+
+            doc_pdf = pymupdf.open(stream=file_bytes, filetype="pdf")
+            try:
+                for page_idx in range(len(doc_pdf)):
+                    page = doc_pdf[page_idx]
+                    native_pages_words.append((float(page.rect.height), list(page.get_text("words") or [])))
+            finally:
+                doc_pdf.close()
+        except Exception as exc:
+            logger.debug("No s'han pogut llegir word boxes del PDF digital: %s", exc)
+
+    # Fitxer no visual (TXT, MD, DOCX, DOC, CSV): qualsevol text natiu és la font real
+    if not is_visual:
+        source = "NATIVE_TEXT" if native_text.strip() else "EMPTY"
+        return OcrInputBundle(
+            text=native_text,
+            pages_words=[],
+            source=source,
+            is_visual_file=False,
+            ocr_ms=int((time.perf_counter() - t0) * 1000),
+        )
+
+    # Fitxer visual (PDF digital amb text seleccionable real >= 80 caràcters)
+    if filetype == "pdf" and len(native_text.strip()) >= 80:
+        return OcrInputBundle(
+            text=native_text,
+            pages_words=native_pages_words,
+            source="NATIVE_TEXT",
+            is_visual_file=True,
+            ocr_ms=int((time.perf_counter() - t0) * 1000),
+        )
+
+    # PDF escanejat o imatge (JPG/PNG/WEBP/TIFF/BMP): intentar Tesseract en RAM via PyMuPDF
+    ocr_text, ocr_pages_words = await asyncio.to_thread(_extreure_ocr_pymupdf_local, file_bytes)
+    if _te_text_ocr_usable(ocr_text, min_chars=40):
+        return OcrInputBundle(
+            text=ocr_text,
+            pages_words=ocr_pages_words,
+            source="TESSERACT_RAM",
+            is_visual_file=True,
+            ocr_ms=int((time.perf_counter() - t0) * 1000),
+        )
+
+    # Si era un PDF curt (40-79 chars) o imatge amb metadades incrustades útils però sense Tesseract
+    if filetype == "pdf" and native_text.strip():
+        return OcrInputBundle(
+            text=native_text,
+            pages_words=native_pages_words,
+            source="NATIVE_TEXT",
+            is_visual_file=True,
+            ocr_ms=int((time.perf_counter() - t0) * 1000),
+        )
+
+    return OcrInputBundle(
+        text=native_text,
+        pages_words=[],
+        source="IMAGE_ONLY",
+        is_visual_file=True,
+        ocr_ms=int((time.perf_counter() - t0) * 1000),
+    )
+
+
+def _extreure_linies_text_pla(text: str) -> List[Dict[str, Any]]:
+    """Intent C: Parser determinista línia per línia sobre text pla (DOCX/TXT/OCR sense coordenades)."""
+    if not text or not text.strip():
+        return []
+    pseudo_words: List[Any] = []
+    y_cursor = 140.0
+    for raw_line in text.splitlines():
+        line_clean = raw_line.strip()
+        if not line_clean:
+            continue
+        x_cursor = 40.0
+        for tok in line_clean.split():
+            pseudo_words.append((x_cursor, y_cursor, x_cursor + len(tok) * 5.0, y_cursor + 10.0, tok))
+            x_cursor += max(30.0, len(tok) * 6.0 + 10.0)
+        y_cursor += 16.0
+    if not pseudo_words:
+        return []
+    return _extreure_linies_columnars_des_de_paraules([(y_cursor + 40.0, pseudo_words)])
+
+
+async def _invocar_llm_ocr_estrategic(
+    *,
+    prompt_sistema: str,
+    bundle: OcrInputBundle,
+    file_bytes: bytes,
+    max_tokens: int = 1200,
+    node_ia_url: Optional[str] = None,
+    vault_token: Optional[str] = None,
+    empresa_id: Optional[str | uuid.UUID] = None,
+    validator: Optional[Callable[[Dict[str, Any]], bool]] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Capa 3 unificada d'invocació al Copilot local via WSS (Text-first -> Vision fallback).
+
+    - Si `bundle.has_usable_text` (PDF digital o Tesseract net): crida primer en mode TEXT-ONLY
+      (evita >900 tokens de visió i usa el model de xat ràpid).
+    - Si venia de `TESSERACT_RAM` i el text OCR no ha estat suficient (`validator` fals o None),
+      escala automàticament a Vision amb imatge retallada (`max_side=896`).
+    - Si `bundle.source == "IMAGE_ONLY"`: invoca directament Vision amb imatge retallada.
+    """
+    if not node_ia_url and empresa_id is None:
+        return None, None
+
+    if bundle.has_usable_text:
+        ai_txt = await _cridar_ia_vision(
+            prompt_sistema,
+            bundle.text,
+            None,
+            max_tokens=max_tokens,
+            node_ia_url=node_ia_url,
+            vault_token=vault_token,
+            empresa_id=empresa_id,
+        )
+        if ai_txt is not None and (validator is None or validator(ai_txt)):
+            return ai_txt, "LLM_TEXT"
+        # Si el text venia d'un escaneig Tesseract sorollós i text-only no ha pogut resoldre, escalar a Vision
+        if bundle.source == "TESSERACT_RAM" and bundle.is_visual_file and file_bytes:
+            b64_esc = _preparar_imatge_ocr_b64(file_bytes, max_side=896, jpg_quality=75)
+            if b64_esc:
+                ai_vis = await _cridar_ia_vision(
+                    prompt_sistema,
+                    "",
+                    b64_esc,
+                    max_tokens=max_tokens,
+                    node_ia_url=node_ia_url,
+                    vault_token=vault_token,
+                    empresa_id=empresa_id,
+                )
+                if ai_vis is not None:
+                    return ai_vis, "LLM_VISION"
+        return ai_txt, ("LLM_TEXT" if ai_txt is not None else None)
+
+    if bundle.is_visual_file and file_bytes:
+        b64 = _preparar_imatge_ocr_b64(file_bytes, max_side=896, jpg_quality=75)
+        if b64:
+            ai_vis = await _cridar_ia_vision(
+                prompt_sistema,
+                "",
+                b64,
+                max_tokens=max_tokens,
+                node_ia_url=node_ia_url,
+                vault_token=vault_token,
+                empresa_id=empresa_id,
+            )
+            return ai_vis, ("LLM_VISION" if ai_vis is not None else None)
+
+    return None, None
+
+
+async def obtenir_context_ia_empresa(
+    db: Any,
+    empresa_id: str | uuid.UUID,
+) -> Tuple[Optional[str], Optional[str], Optional[Dict[str, Any]]]:
+    """Resol de forma uniforme `(node_ia_url, vault_token, empresa_context)` per a qualsevol endpoint OCR."""
+    try:
+        from sqlalchemy import select
+
+        from app.models.models import Empresa
+
+        emp_uuid = empresa_id if isinstance(empresa_id, uuid.UUID) else uuid.UUID(str(empresa_id))
+        emp = (await db.execute(select(Empresa).where(Empresa.id == emp_uuid))).scalars().first()
+        if not emp:
+            return None, None, None
+        empresa_context = {
+            "nom": emp.nom,
+            "rao_social_fiscal": emp.rao_social_fiscal,
+            "nif": emp.nif,
+            "adreca": emp.adreca,
+            "email_facturacio": emp.email_facturacio,
+        }
+        node_ia_url = emp.node_ia_url if emp.node_ia_actiu else None
+        return node_ia_url, emp.vault_token, empresa_context
+    except Exception as exc:
+        logger.debug("No s'ha pogut carregar context IA d'empresa %s: %s", empresa_id, exc)
+        return None, None, None
+
 
 ORDRE_JERARQUIA_CARNETS_OCR = {"AM": 1, "B": 2, "B+E": 3, "C": 4, "C+E": 5}
 
@@ -680,8 +1268,10 @@ async def processar_ocr_document_operari(
         except Exception as e:
             logger.warning(f"No s'ha pogut llegir el fitxer d'operari a {file_input}: {e}")
 
+    t0 = time.perf_counter()
     hash_sha256 = hashlib.sha256(file_bytes).hexdigest() if file_bytes else ""
-    text = _extreure_text_de_fitxer(file_bytes, filename=filename)
+    bundle = await _preparar_contingut_ocr(file_bytes, filename=filename)
+    text = bundle.text
     fname_lower = (filename or "").lower()
     text_lower = text.lower()
 
@@ -937,21 +1527,25 @@ async def processar_ocr_document_operari(
             elif tipus_document == "DNI_NIE":
                 res["dni_caducitat"] = gen_cad_iso
 
-    # 2. Suport d'IA Multimodal (LM Studio Qwen2.5-VL) per a imatges (.jpg, .png) o PDFs escanejats
+    # 2. Suport d'IA via pipeline unificat (Text-first -> Vision fallback) si falten dades clau
+    llm_mode: Optional[str] = None
     if (not res["nif"] and not res["nom"]) and node_ia_url:
         prompt = (
-            "Ets un extractor OCR de RRHH de Sevalor Suite (DNI/NIE, Carnet de Conduir, Certificat PRL, CAP).\n"
-            "Retorna únicament un JSON amb les claus: tipus_document (DNI_NIE, CARNET_CONDUIR, CERTIFICAT_PRL, CERTIFICAT_CAP, CONTRACTE_RRHH), "
-            "nif, nom, cognoms, data_naixement (YYYY-MM-DD), dni_caducitat (YYYY-MM-DD), telefon, email, "
-            "carnet_conduir (AM, B, B+E, C, C+E), carnet_caducitat (YYYY-MM-DD), te_cap_vigent (bool), "
-            "prl_certificat_vigencia (YYYY-MM-DD), certificats_prl (llista de codis)."
+            "Extractor OCR RRHH (DNI/NIE, Carnet Conduir, PRL, CAP). "
+            "Retorna NOMÉS JSON minificat en 1 línia sense ``` ni claus null.\n"
+            'Claus: tipus_document("DNI_NIE|CARNET_CONDUIR|CERTIFICAT_PRL|CERTIFICAT_CAP|CONTRACTE_RRHH"), '
+            "nif, nom, cognoms, data_naixement(YYYY-MM-DD), dni_caducitat(YYYY-MM-DD), telefon, email, "
+            "carnet_conduir(AM|B|B+E|C|C+E), carnet_caducitat(YYYY-MM-DD), te_cap_vigent(bool), "
+            "prl_certificat_vigencia(YYYY-MM-DD), certificats_prl(llista)."
         )
-        b64 = None
-        if file_bytes.startswith(b"%PDF") or (len(file_bytes) > 0 and not text):
-            b64 = _preparar_imatge_ocr_b64(file_bytes)
-
-        ai_res = await _cridar_ia_vision(
-            prompt, text, b64, node_ia_url=node_ia_url, vault_token=vault_token
+        ai_res, llm_mode = await _invocar_llm_ocr_estrategic(
+            prompt_sistema=prompt,
+            bundle=bundle,
+            file_bytes=file_bytes,
+            max_tokens=600,
+            node_ia_url=node_ia_url,
+            vault_token=vault_token,
+            validator=lambda d: bool(d.get("nif") or d.get("nom") or d.get("carnet_conduir")),
         )
         if ai_res and isinstance(ai_res, dict):
             for k in (
@@ -982,6 +1576,21 @@ async def processar_ocr_document_operari(
     )
     res["status"] = ESTAT_EXTRET_AUTOMATIC if trobat else ESTAT_REVISIO_MANUAL
     res["confidence"] = 0.96 if trobat else 0.0
+    total_ms = int((time.perf_counter() - t0) * 1000)
+    res["ocr_meta"] = {
+        "source": bundle.source,
+        "motor": llm_mode or bundle.source,
+        "llm_usat": bool(llm_mode),
+        "ocr_ms": bundle.ocr_ms,
+        "durada_ms": total_ms,
+    }
+    logger.info(
+        "[OCR] domini=OPERARI source=%s motor=%s llm=%s durada_ms=%d",
+        bundle.source,
+        llm_mode or bundle.source,
+        bool(llm_mode),
+        total_ms,
+    )
     return res
 
 
@@ -1356,7 +1965,10 @@ async def processar_albara_ocr(
     empresa_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Extracció OCR d'Albarà/Factura de proveïdor amb conciliació d'empresa destinatària, IBAN i contacte."""
-    text = _extreure_text_de_fitxer(file_bytes)
+    t0 = time.perf_counter()
+    bundle = await _preparar_contingut_ocr(file_bytes)
+    text = bundle.text
+    ocr_pages_words = bundle.pages_words
     emp_nif_norm = _normalitzar_nif_cmp((empresa_context or {}).get("nif"))
     emp_email_norm = str((empresa_context or {}).get("email_facturacio") or "").strip().lower()
 
@@ -1641,146 +2253,62 @@ async def processar_albara_ocr(
                             "tipus": tipus,
                         })
 
-        # Intent B: Format columnar / tabular de documents PDF (PyMuPDF word clustering)
-        if not linies and len(file_bytes) > 0 and file_bytes.startswith(b"%PDF"):
+        # Intent B: Format columnar / tabular de PDF digital o OCR local PyMuPDF+Tesseract
+        if not linies and ocr_pages_words:
             try:
-                import pymupdf
-
-                doc_pdf = pymupdf.open(stream=file_bytes, filetype="pdf")
-                num_re = r"\d+(?:\.\d{3})*(?:[.,]\d+)?"
-                num_pattern = re.compile(
-                    rf"(?P<qtat>{num_re})\s*(?:un\.?|kit|par|bob\.?|m|kg|l|joc|uds\.?|u\.?|bid\.?|pcs|capsa)?\s+(?P<preu>{num_re})\s*(?:€|eur)?\s*(?:-?\s*(?P<dte>{num_re})\s*%?\s+)?(?P<total>{num_re})?\s*(?:€|eur)?\s*$",
-                    re.IGNORECASE,
-                )
-                skip_non_item_re = re.compile(
-                    r"^(?:IBAN|COMPTE|CUENTA|PAGAMENT|PAGO|CIF|NIF|DNI|TEL|TELF|EMAIL|CORREU|ADRE[ÇC]A|DIRECCI[ÓO]N|BASE\s+IMPOSABLE|SUBTOTAL|TOTAL|IVA\b|DATA\b|FECHA\b|PROVE[ÏI]DOR|CLIENT\b|FACTURA\b|ALBAR[ÀA]\b)",
-                    re.IGNORECASE,
-                )
-
-                for page_idx in range(len(doc_pdf)):
-                    page = doc_pdf[page_idx]
-                    words = page.get_text("words")
-                    header_y = next((w[1] for w in words if w[4].upper() in ("CODI", "REF", "REFERENCIA", "ARTICLE", "DESCRIPCIO", "DESCRIPCIÓ")), 150)
-                    footer_y = next((w[1] for w in words if w[1] > header_y + 40 and w[4].upper() in ("OBSERVACIONS", "SUBTOTAL", "BASE", "TOTAL", "IBAN")), 700)
-                    table_words = [w for w in words if header_y + 10 < w[1] < footer_y - 5]
-                    table_words.sort(key=lambda w: (w[1], w[0]))
-
-                    lines_grouped = []
-                    curr_line = []
-                    curr_y = None
-                    for w in table_words:
-                        if curr_y is None or abs(w[1] - curr_y) < 7:
-                            curr_line.append(w)
-                            curr_y = w[1] if curr_y is None else (curr_y + w[1]) / 2
-                        else:
-                            curr_line.sort(key=lambda x: x[0])
-                            lines_grouped.append((curr_y, " ".join([x[4] for x in curr_line])))
-                            curr_line = [w]
-                            curr_y = w[1]
-                    if curr_line:
-                        curr_line.sort(key=lambda x: x[0])
-                        lines_grouped.append((curr_y, " ".join([x[4] for x in curr_line])))
-
-                    unconsumed_desc = ""
-                    for y, lstr in lines_grouped:
-                        if skip_non_item_re.match(lstr.strip()):
-                            continue
-                        m = num_pattern.search(lstr)
-                        if m:
-                            qtat_str = m.group("qtat").replace(".", "").replace(",", ".") if "," in m.group("qtat") else m.group("qtat")
-                            qtat = float(qtat_str) if qtat_str else 1.0
-                            preu_raw = m.group("preu")
-                            preu_str = preu_raw.replace(".", "").replace(",", ".") if "," in preu_raw else preu_raw
-                            preu = float(preu_str) if preu_str else 0.0
-                            dte = 0.0
-                            if m.group("dte"):
-                                dte_val = float(m.group("dte").replace(",", "."))
-                                if 0.0 <= dte_val <= 100.0:
-                                    dte = dte_val
-
-                            pre_text = lstr[:m.start()].strip()
-                            if unconsumed_desc:
-                                pre_text = f"{unconsumed_desc} {pre_text}".strip()
-                                unconsumed_desc = ""
-
-                            code_m = re.search(r"\b([A-Z0-9]{2,8}(?:-[A-Z0-9]{2,8})+)\b", pre_text)
-                            if code_m:
-                                code = code_m.group(1)
-                                nom = re.sub(rf"\b{re.escape(code)}\b", "", pre_text).strip()
-                                nom = re.sub(r"\s+", " ", nom)
-                            else:
-                                tokens = pre_text.split()
-                                if len(tokens) >= 2 and tokens[0].endswith("-"):
-                                    code = tokens[0] + tokens[1]
-                                    nom = " ".join(tokens[2:])
-                                elif tokens:
-                                    code = tokens[0]
-                                    nom = " ".join(tokens[1:])
-                                else:
-                                    code = f"ART-{len(linies)+1:03d}"
-                                    nom = "Article de Material"
-
-                            tipus = "EINA" if any(w in nom.lower() or w in code.lower() for w in ["eina", "pinça", "pinca", "clau", "tornavís", "tornavis", "càmera", "camera", "mesurador", "pelacables", "arnès", "arnes", "trepant", "radial", "bomba"]) else "MATERIAL"
-                            linies.append({
-                                "referencia": code,
-                                "nom": nom or f"Material {code}",
-                                "quantitat": qtat,
-                                "preu": preu,
-                                "descompte_percent": dte,
-                                "tipus": tipus,
-                            })
-                        else:
-                            # Fallback per a albarans sense valoració (només codi + descripció + quantitat + unitat, sense preu)
-                            unpriced_m = re.match(
-                                rf"^(?P<code>[A-Z0-9]{{2,8}}(?:[-/][A-Z0-9]{{2,8}})+)\s+(?P<nom>.+?)\s+(?P<qtat>{num_re})\s*(?:ud\.?|uds\.?|un\.?|kit|par|bob\.?|m|kg|l|joc|u\.?|bid\.?|pcs|capsa)\b",
-                                lstr,
-                                re.IGNORECASE,
-                            )
-                            if unpriced_m:
-                                code_u = unpriced_m.group("code").strip()
-                                nom_u = unpriced_m.group("nom").strip()
-                                q_raw = unpriced_m.group("qtat")
-                                q_u = float(q_raw.replace(".", "").replace(",", ".") if "," in q_raw else q_raw)
-                                tipus_u = "EINA" if any(w in nom_u.lower() or w in code_u.lower() for w in ["eina", "pinça", "pinca", "clau", "tornavís", "tornavis", "càmera", "camera", "mesurador", "pelacables", "arnès", "arnes", "trepant", "radial", "bomba", "manòmet", "manomet"]) else "MATERIAL"
-                                linies.append({
-                                    "referencia": code_u,
-                                    "nom": nom_u,
-                                    "quantitat": q_u,
-                                    "preu": 0.0,
-                                    "descompte_percent": 0.0,
-                                    "tipus": tipus_u,
-                                })
-                                unconsumed_desc = ""
-                            else:
-                                unconsumed_desc = lstr
+                linies = _extreure_linies_columnars_des_de_paraules(ocr_pages_words)
             except Exception as e:
-                logger.info(f"Avís en extracció columnar de PDF: {e}")
+                logger.info(f"Avís en extracció columnar de PDF/OCR: {e}")
+
+        # Intent C: Format textual línia per línia (DOCX / TXT / OCR pla sense coordenades)
+        if not linies and text:
+            try:
+                linies = _extreure_linies_text_pla(text)
+            except Exception as e:
+                logger.info(f"Avís en extracció textual d'albarà: {e}")
 
         if linies:
             resultat["linies"] = linies
 
-    # 2. Només cridar el node d'IA local si realment falta el NIF del proveïdor o no s'han pogut extreure línies
-    # (No forçar LLM per falta d'IBAN, ja que els albarans d'entrega normalment no porten IBAN)
-    falta_camp_clau = not resultat["proveidor_nif"] or not resultat["linies"]
+    # 2. Control de qualitat determinista: si el document mostra imports explícits (€ + TOTAL)
+    # però totes les línies extretes tenen preu 0, permetre que el Copilot les refini.
+    te_imports_monetaris = bool(
+        text
+        and re.search(r"\b(?:TOTAL|SUBTOTAL|BASE\s+IMPOSABLE)\b", text, re.IGNORECASE)
+        and len(re.findall(r"\d+[.,]\d{2}\s*(?:€|eur\b|¤|·)", text, re.IGNORECASE)) >= 2
+    )
+    linies_sense_preu_en_doc_valorat = bool(
+        resultat["linies"]
+        and te_imports_monetaris
+        and all(float(ln.get("preu") or 0.0) == 0.0 for ln in resultat["linies"])
+    )
+
+    # Només cridar el node d'IA local si falta NIF, falten línies o s'han perdut els preus d'un doc valorat
+    falta_camp_clau = (
+        not resultat["proveidor_nif"]
+        or not resultat["linies"]
+        or linies_sense_preu_en_doc_valorat
+    )
+    llm_mode: Optional[str] = None
     if falta_camp_clau and node_ia_url:
         prompt = (
-            "Extractor OCR d'albarans/factures. Retorna NOMÉS JSON minificat en 1 sola línia, sense ``` ni text extra.\n"
-            'Esquema: {"p_nom":"proveïdor emissor","p_nif":"NIF/CIF","p_adr":"adreça postal o null","p_tel":"tel o null","p_email":"email o null","p_iban":"IBAN o null",'
-            '"r_nom":"client receptor","r_nif":"NIF client o null","r_adr":"adreça client o null",'
-            '"tipus":"ALBARA|FACTURA","num":"núm document","data":"YYYY-MM-DD","vinc":[],'
-            '"linies":[["ref","nom article",qtat,preu_unit,dte_pct,"M|E"]]}\n'
-            "Regles: M=material consumible; E=eina/equip/instrument (detector, bàscula, tallatubs, doblegadora, soldadura, pinça, càmera, manoreductor, trepant, multímetre). "
-            "Extreu TOTES les línies de la taula (preu 0 si no valorat). Si falta IBAN/email posa null, mai inventis dades. En ALBARA posa vinc:[]. Nombres amb punt decimal."
+            "Extractor OCR d'albarans/factures. Retorna NOMÉS JSON minificat en 1 línia, sense ``` ni text extra.\n"
+            'Esquema: {"p_nom":"proveïdor","p_nif":"NIF","p_adr":"adreça","p_tel":"tel","p_email":"email","p_iban":"IBAN",'
+            '"r_nom":"client","r_nif":"NIF client","r_adr":"adreça client",'
+            '"tipus":"ALBARA|FACTURA","num":"núm doc","data":"YYYY-MM-DD","vinc":[],'
+            '"linies":[["ref","nom article",qtat,preu_unit,dte_pct]]}\n'
+            "Regles: Omet les claus que no apareguin al document (i omet vinc en ALBARA). "
+            "Extreu TOTES les línies de la taula (preu 0 si no valorat, dte_pct 0 si no té descompte). "
+            "Mai inventis dades. Nombres amb punt decimal."
         )
-        b64 = None
-        # Només enviar imatge (Vision) si el PDF/fitxer NO té text seleccionable (escanejat o foto).
-        # Si ja tenim text PDF net (>=80 caràcters), l'extracció text-only és ~10x més ràpida (evita >4000 tokens de visió).
-        te_text_seleccionable = len((text or "").strip()) >= 80
-        if not te_text_seleccionable and len(file_bytes) > 0:
-            b64 = _preparar_imatge_ocr_b64(file_bytes, max_side=1008, jpg_quality=76)
-
-        ai_res = await _cridar_ia_vision(
-            prompt, text, b64, max_tokens=1600, node_ia_url=node_ia_url, vault_token=vault_token
+        ai_res, llm_mode = await _invocar_llm_ocr_estrategic(
+            prompt_sistema=prompt,
+            bundle=bundle,
+            file_bytes=file_bytes,
+            max_tokens=1400,
+            node_ia_url=node_ia_url,
+            vault_token=vault_token,
+            validator=lambda d: bool(d.get("linies") or d.get("p_nif") or d.get("proveidor_nif")),
         )
         if ai_res:
             # Suportar tant l'esquema compacte (`p_nom`, `r_nom`, `num`, ...) com l'esquema complet legacy
@@ -1828,17 +2356,26 @@ async def processar_albara_ocr(
                 ]
 
             raw_linies = ai_res.get("linies")
-            if isinstance(raw_linies, list) and not resultat["linies"]:
+            if isinstance(raw_linies, list) and (not resultat["linies"] or linies_sense_preu_en_doc_valorat):
                 linies_netes: List[Dict[str, Any]] = []
+                tipus_tokens = {"M", "E", "MATERIAL", "EINA", "EINES", "TOOL", "HERRAMIENTA"}
                 for ln in raw_linies:
                     if isinstance(ln, list) and len(ln) >= 2:
                         ref_s = _netejar_valor_str(ln[0]) or f"ART-{len(linies_netes) + 1:03d}"
                         nom_s = _netejar_valor_str(ln[1]) or ref_s
                         qtat_f = _parse_float_segur(ln[2] if len(ln) > 2 else 1.0, 1.0)
                         preu_f = _parse_float_segur(ln[3] if len(ln) > 3 else 0.0, 0.0)
-                        dte_f = _parse_float_segur(ln[4] if len(ln) > 4 else 0.0, 0.0)
-                        tipus_raw = ln[5] if len(ln) > 5 else None
-                        tipus_norm = _classificar_tipus_article(nom_s, ref_s, str(tipus_raw or ""))
+                        # Parseig tolerant al tipus: suporta [ref,nom,qtat,preu,dte], [...,dte,"M|E"] i [....,"M|E",dte]
+                        dte_f = 0.0
+                        tipus_raw: Optional[str] = None
+                        for extra_val in ln[4:6]:
+                            if isinstance(extra_val, str) and extra_val.strip().upper() in tipus_tokens:
+                                tipus_raw = extra_val.strip().upper()
+                            elif extra_val is not None and not isinstance(extra_val, bool):
+                                parsed_extra = _parse_float_segur(extra_val, -1.0)
+                                if 0.0 <= parsed_extra <= 100.0:
+                                    dte_f = parsed_extra
+                        tipus_norm = _classificar_tipus_article(nom_s, ref_s, tipus_raw)
                         linies_netes.append(
                             {
                                 "referencia": ref_s,
@@ -1869,7 +2406,8 @@ async def processar_albara_ocr(
                                 "tipus": tipus_norm,
                             }
                         )
-                resultat["linies"] = linies_netes
+                if linies_netes:
+                    resultat["linies"] = linies_netes
 
     # 3. Conciliació obligatòria del destinatari contra les dades de l'empresa propietària
     if empresa_context is not None:
@@ -1884,6 +2422,23 @@ async def processar_albara_ocr(
     trobat = bool(resultat.get("proveidor_nif") or resultat.get("numero_albara") or resultat.get("linies"))
     resultat["status"] = ESTAT_EXTRET_AUTOMATIC if trobat else ESTAT_REVISIO_MANUAL
     resultat["confidence"] = 0.95 if trobat else 0.0
+    total_ms = int((time.perf_counter() - t0) * 1000)
+    resultat["ocr_meta"] = {
+        "source": bundle.source,
+        "motor": llm_mode or bundle.source,
+        "llm_usat": bool(llm_mode),
+        "ocr_ms": bundle.ocr_ms,
+        "durada_ms": total_ms,
+        "linies_extretes": len(resultat.get("linies") or []),
+    }
+    logger.info(
+        "[OCR] domini=ALBARA source=%s motor=%s llm=%s linies=%d durada_ms=%d",
+        bundle.source,
+        llm_mode or bundle.source,
+        bool(llm_mode),
+        len(resultat.get("linies") or []),
+        total_ms,
+    )
     return resultat
 
 
@@ -1938,7 +2493,9 @@ async def processar_ocr_document_vehicle(
     else:
         logger.warning(f"Tipus d'entrada no suportat per a OCR de vehicle: {type(file_input)}")
 
-    text = _extreure_text_de_fitxer(file_bytes)
+    t0 = time.perf_counter()
+    bundle = await _preparar_contingut_ocr(file_bytes)
+    text = bundle.text
     resultat: Dict[str, Any] = {
         "status": ESTAT_REVISIO_MANUAL,
         "confidence": 0.0,
@@ -2462,48 +3019,31 @@ async def processar_ocr_document_vehicle(
         else:
             resultat["tipus_document"] = "GENERAL"
 
-    # Suport d'IA si manca bastidor o matrícula
+    # Suport d'IA via pipeline unificat (Text-first -> Vision fallback) si manca bastidor o matrícula
+    llm_mode: Optional[str] = None
     if (not resultat["matricula"] or not resultat["bastidor"]) and node_ia_url:
         prompt = (
-            "Ets un extractor OCR especialitzat en documentació de vehicles a Espanya (Fitxa Tècnica eITV, Permís de Circulació DGT, Pòlissa d'Assegurança, Contracte de Rènting i Targeta de Transport REAT/MITMA). "
-            "Extreu les dades en un JSON estricte cercant explícitament els codis harmonitzats UE i camps següents (posa null si no es troba): "
-            "- matricula: Codi (A) (4 dígits i 3 lletres, ex: '9104-MBB' o '4321-KMN') "
-            "- data_matriculacio: Codi (B) 1a matriculació (YYYY-MM-DD) "
-            "- titular: Codi (C.1.1) Raó social o cognoms del titular registral "
-            "- titular_nif: Codi (C.1.2) NIF/CIF del titular "
-            "- arrendatari_nif: NIF/CIF de l'arrendatari en cas de rènting/lloguer "
-            "- marca: Codi (D.1) Marca del vehicle (ex: 'IVECO', 'RENAULT', 'FORD') "
-            "- model: Codi (D.3) Denominació comercial (ex: 'EUROCARGO ML180E28') "
-            "- bastidor: Codi (E) Número VIN de 17 caràcters alfanumèrics (ISO 3779, sense lletres I, O, Q) "
-            "- mma_kg: Codi (F.2) Masa màxima autoritzada en kg (enter) "
-            "- tara_kg: Codi (G) Masa en servei / tara en kg (enter) "
-            "- carrega_util_kg: Capacitat màxima de càrrega útil en kg (enter) "
-            "- mmr_amb_fre_kg: Codi (O.1.2) Masa màxima remolcable amb fre en kg (enter) "
-            "- categoria_ue: Codi (J) Categoria del vehicle ('M1', 'N1', 'N2', 'N3') "
-            "- servei_dgt: Servei al qual es destina ('A12' per a rènting/lloguer, 'B00' o 'B09' per a particular/obres i serveis propis) "
-            "- tipus: Propulsió ('DIESEL', 'GASOLINA', 'EV', 'PHEV', 'MAQUINARIA', 'REMOLC') "
-            "- distintiu_ambiental: Etiqueta DGT ('ZERO', 'ECO', 'C', 'B', 'SENSE') "
-            "- odometre_acumulat: Quilòmetres actuals segons ITV o lectura (enter) "
-            "- estat_itv: Resultat ITV ('FAVORABLE', 'FAVORABLE_LEUS', 'DESFAVORABLE', 'NEGATIVA') "
-            "- data_proxima_itv: Data límit vigència ITV (YYYY-MM-DD) "
-            "- data_inspeccio_itv: Data en què es va fer la inspecció (YYYY-MM-DD) "
-            "- companyia_asseguradora: Entitat asseguradora "
-            "- polissa_asseguranca: Número de pòlissa d'assegurança "
-            "- data_caducitat_asseguranca: Data de venciment de l'assegurança (YYYY-MM-DD) "
-            "- regim_adquisicio: ('PROPIETAT', 'RENTING', 'LEASING', 'LLOGUER', 'SUBSTITUCIO') "
-            "- empresa_renting: Nom de l'empresa propietària o arrendadora en rènting "
-            "- num_contracte_renting: Referència o número de contracte de rènting "
-            "- data_venciment_renting: Data de finalització del rènting (YYYY-MM-DD) "
-            "- renting_limit_km: Límit contractual de km anuals o totals (enter) "
-            "- equipament_homologat: Array de textos amb equipament homologat o reformes (ex: ['GRUA', 'PLATAFORMA ELEVADORA', 'ENGANXALL', 'TACOGRAF']) "
-            "- dades_pesants: Objecte amb camps de pesants: {'targeta_transport_num': str, 'data_visat_transport': YYYY-MM-DD, 'data_calibratge_tacograf': YYYY-MM-DD, 'tacograf_model': str} o null."
+            "Extractor OCR documentació vehicle Espanya (eITV, Permís DGT, Assegurança, Rènting). "
+            "Retorna NOMÉS JSON minificat en 1 línia sense ``` ometent claus null.\n"
+            "Claus: matricula(A), data_matriculacio(B,YYYY-MM-DD), titular(C.1.1), titular_nif(C.1.2), "
+            "arrendatari_nif, marca(D.1), model(D.3), bastidor(E,VIN 17 chars), mma_kg(F.2,int), "
+            "tara_kg(G,int), carrega_util_kg(int), mmr_amb_fre_kg(O.1.2,int), categoria_ue(J), "
+            "servei_dgt(A12/B00), tipus(DIESEL|GASOLINA|EV|PHEV|MAQUINARIA|REMOLC), "
+            "distintiu_ambiental(ZERO|ECO|C|B|SENSE), odometre_acumulat(int), "
+            "estat_itv(FAVORABLE|FAVORABLE_LEUS|DESFAVORABLE|NEGATIVA), data_proxima_itv(YYYY-MM-DD), "
+            "data_inspeccio_itv(YYYY-MM-DD), companyia_asseguradora, polissa_asseguranca, "
+            "data_caducitat_asseguranca(YYYY-MM-DD), regim_adquisicio(PROPIETAT|RENTING|LEASING|LLOGUER), "
+            "empresa_renting, num_contracte_renting, data_venciment_renting(YYYY-MM-DD), "
+            "renting_limit_km(int), equipament_homologat(llista)."
         )
-        b64 = None
-        if not text and len(file_bytes) > 0:
-            b64 = _preparar_imatge_ocr_b64(file_bytes)
-
-        ai_res = await _cridar_ia_vision(
-            prompt, text, b64, node_ia_url=node_ia_url, vault_token=vault_token
+        ai_res, llm_mode = await _invocar_llm_ocr_estrategic(
+            prompt_sistema=prompt,
+            bundle=bundle,
+            file_bytes=file_bytes,
+            max_tokens=800,
+            node_ia_url=node_ia_url,
+            vault_token=vault_token,
+            validator=lambda d: bool(d.get("matricula") or d.get("bastidor") or d.get("polissa_asseguranca")),
         )
         if ai_res:
             for k in resultat:
@@ -2598,6 +3138,21 @@ async def processar_ocr_document_vehicle(
     )
     resultat["status"] = ESTAT_EXTRET_AUTOMATIC if trobat else ESTAT_REVISIO_MANUAL
     resultat["confidence"] = 0.95 if trobat else 0.0
+    total_ms = int((time.perf_counter() - t0) * 1000)
+    resultat["ocr_meta"] = {
+        "source": bundle.source,
+        "motor": llm_mode or bundle.source,
+        "llm_usat": bool(llm_mode),
+        "ocr_ms": bundle.ocr_ms,
+        "durada_ms": total_ms,
+    }
+    logger.info(
+        "[OCR] domini=VEHICLE source=%s motor=%s llm=%s durada_ms=%d",
+        bundle.source,
+        llm_mode or bundle.source,
+        bool(llm_mode),
+        total_ms,
+    )
     return resultat
 
 
@@ -2607,7 +3162,9 @@ async def processar_ocr_proveidor(
     vault_token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Extracció OCR per a alta ràpida de proveïdors a 1-clic."""
-    text = _extreure_text_de_fitxer(file_bytes)
+    t0 = time.perf_counter()
+    bundle = await _preparar_contingut_ocr(file_bytes)
+    text = bundle.text
     resultat: Dict[str, Any] = {
         "status": ESTAT_REVISIO_MANUAL,
         "confidence": 0.0,
@@ -2645,16 +3202,20 @@ async def processar_ocr_proveidor(
         if adreca_m:
             resultat["adreca"] = adreca_m.group(1).strip()
 
+    llm_mode: Optional[str] = None
     if (not resultat["nif"] or not resultat["rao_social"]) and node_ia_url:
         prompt = (
-            "Extreu dades fiscals d'empresa o proveïdor en JSON: "
+            "Extractor OCR fiscal de proveïdor. Retorna NOMÉS JSON minificat en 1 línia sense ``` ometent claus null: "
             "nif, rao_social, adreca, telefon, email."
         )
-        b64 = None
-        if not text and len(file_bytes) > 0:
-            b64 = _preparar_imatge_ocr_b64(file_bytes)
-        ai_res = await _cridar_ia_vision(
-            prompt, text, b64, node_ia_url=node_ia_url, vault_token=vault_token
+        ai_res, llm_mode = await _invocar_llm_ocr_estrategic(
+            prompt_sistema=prompt,
+            bundle=bundle,
+            file_bytes=file_bytes,
+            max_tokens=300,
+            node_ia_url=node_ia_url,
+            vault_token=vault_token,
+            validator=lambda d: bool(d.get("nif") or d.get("rao_social")),
         )
         if ai_res:
             for k in ("nif", "rao_social", "adreca", "telefon", "email"):
@@ -2664,6 +3225,21 @@ async def processar_ocr_proveidor(
     trobat = bool(resultat.get("nif") or resultat.get("rao_social"))
     resultat["status"] = ESTAT_EXTRET_AUTOMATIC if trobat else ESTAT_REVISIO_MANUAL
     resultat["confidence"] = 0.95 if trobat else 0.0
+    total_ms = int((time.perf_counter() - t0) * 1000)
+    resultat["ocr_meta"] = {
+        "source": bundle.source,
+        "motor": llm_mode or bundle.source,
+        "llm_usat": bool(llm_mode),
+        "ocr_ms": bundle.ocr_ms,
+        "durada_ms": total_ms,
+    }
+    logger.info(
+        "[OCR] domini=PROVEIDOR source=%s motor=%s llm=%s durada_ms=%d",
+        bundle.source,
+        llm_mode or bundle.source,
+        bool(llm_mode),
+        total_ms,
+    )
     return resultat
 
 
@@ -2673,7 +3249,9 @@ async def processar_tiquet_ocr(
     vault_token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Extracció OCR de tiquets de carburant i despeses de camp."""
-    text = _extreure_text_de_fitxer(file_bytes)
+    t0 = time.perf_counter()
+    bundle = await _preparar_contingut_ocr(file_bytes)
+    text = bundle.text
     resultat: Dict[str, Any] = {
         "status": ESTAT_REVISIO_MANUAL,
         "import_euros": None,
@@ -2703,17 +3281,21 @@ async def processar_tiquet_ocr(
         if data_m:
             resultat["data_tiquet"] = f"{data_m.group(3)}-{data_m.group(2)}-{data_m.group(1)}"
 
-    # Si cal suport visual d'IA (foto del tiquet des del mòbil de l'operari)
+    # Si cal suport d'IA via pipeline unificat (Text-first -> Vision fallback)
+    llm_mode: Optional[str] = None
     if resultat["import_euros"] is None and node_ia_url:
         prompt = (
-            "Ets un extractor OCR de tiquets de benzina i despeses. "
-            "Retorna únicament un JSON amb: import_euros (float), litres (float o null), data_tiquet (YYYY-MM-DD), nif_emissor (str)."
+            "Extractor OCR tiquets benzina/despeses. Retorna NOMÉS JSON minificat en 1 línia sense ``` ometent claus null: "
+            "import_euros(float), litres(float), data_tiquet(YYYY-MM-DD), nif_emissor(str)."
         )
-        b64 = None
-        if not text and len(file_bytes) > 0:
-            b64 = _preparar_imatge_ocr_b64(file_bytes)
-        ai_res = await _cridar_ia_vision(
-            prompt, text, b64, node_ia_url=node_ia_url, vault_token=vault_token
+        ai_res, llm_mode = await _invocar_llm_ocr_estrategic(
+            prompt_sistema=prompt,
+            bundle=bundle,
+            file_bytes=file_bytes,
+            max_tokens=250,
+            node_ia_url=node_ia_url,
+            vault_token=vault_token,
+            validator=lambda d: d.get("import_euros") is not None,
         )
         if ai_res:
             if ai_res.get("import_euros") is not None:
@@ -2734,6 +3316,21 @@ async def processar_tiquet_ocr(
     trobat = bool(resultat.get("import_euros") is not None or resultat.get("nif_emissor"))
     resultat["status"] = ESTAT_EXTRET_AUTOMATIC if trobat else ESTAT_REVISIO_MANUAL
     resultat["confidence"] = 0.95 if trobat else 0.0
+    total_ms = int((time.perf_counter() - t0) * 1000)
+    resultat["ocr_meta"] = {
+        "source": bundle.source,
+        "motor": llm_mode or bundle.source,
+        "llm_usat": bool(llm_mode),
+        "ocr_ms": bundle.ocr_ms,
+        "durada_ms": total_ms,
+    }
+    logger.info(
+        "[OCR] domini=TIQUET source=%s motor=%s llm=%s durada_ms=%d",
+        bundle.source,
+        llm_mode or bundle.source,
+        bool(llm_mode),
+        total_ms,
+    )
     return resultat
 
 
@@ -2764,9 +3361,10 @@ async def extract_receipt_ocr_data(
 ) -> ReceiptOCRData:
     """
     Motor OCR de /gestio per a tiquets de camp (Spec 018 RF-08, RF-08.1, RF-13, RF-17, EDGE-08).
-    Extreu text incrustat/PDF i, si escau, invoca el node IA Vision sobirà.
+    Extreu text incrustat/PDF/Tesseract i, si escau, invoca el node IA sobirà via pipeline unificat.
     """
-    text = _extreure_text_de_fitxer(file_bytes, filename=filename)
+    bundle = await _preparar_contingut_ocr(file_bytes, filename=filename)
+    text = bundle.text
 
     confidence: Optional[float] = None
     total_eur: Optional[float] = None
@@ -2870,17 +3468,21 @@ async def extract_receipt_ocr_data(
             ):
                 vendor_name = first_line[:80]
 
-    # IA Vision fallback si no s'ha extret import o confiança i hi ha node_ia_url configurat
+    # IA fallback via pipeline unificat (Text-first -> Vision fallback) si manca import o confiança
     if (total_eur is None or confidence is None) and node_ia_url:
         prompt = (
-            "Ets un extractor OCR comptable de tiquets de camp. Retorna únicament JSON amb: "
-            "confidence (0..1), total_eur (float), tax_base_eur (float o null), quota_iva_eur (float o null), "
-            "vendor_name (str), vendor_nif (str o null), buyer_nif (str o null), date_str (YYYY-MM-DD), "
-            "has_mixed_fuel_and_adblue (bool)."
+            "Extractor OCR comptable tiquets camp. Retorna NOMÉS JSON minificat en 1 línia sense ``` ometent claus null: "
+            "confidence(0..1), total_eur(float), tax_base_eur(float), quota_iva_eur(float), "
+            "vendor_name, vendor_nif, buyer_nif, date_str(YYYY-MM-DD), has_mixed_fuel_and_adblue(bool)."
         )
-        b64 = _preparar_imatge_ocr_b64(file_bytes) if file_bytes else None
-        ai_res = await _cridar_ia_vision(
-            prompt, text, b64, node_ia_url=node_ia_url, vault_token=vault_token
+        ai_res, _llm_mode = await _invocar_llm_ocr_estrategic(
+            prompt_sistema=prompt,
+            bundle=bundle,
+            file_bytes=file_bytes,
+            max_tokens=350,
+            node_ia_url=node_ia_url,
+            vault_token=vault_token,
+            validator=lambda d: d.get("total_eur") is not None,
         )
         if ai_res:
             try:

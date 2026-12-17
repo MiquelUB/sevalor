@@ -34,12 +34,16 @@ function GestioLayoutContent({ children }: { children: React.ReactNode }) {
   }, [pathname]);
 
   // Evitar que arrossegar fitxers del sistema sobre /gestio/* provoqui navegació a file:/// (Error de seguretat Firefox)
-  // Sense interferir amb el drag-and-drop intern d'ordres de treball (on dataTransfer no conté "Files").
+  // Sense interferir amb el drag-and-drop intern d'ordres de treball (on dataTransfer no conté fitxers del SO).
   useEffect(() => {
     if (typeof window === "undefined") return;
     const isFileDrag = (e: DragEvent): boolean => {
-      const types = e.dataTransfer?.types;
-      return Boolean(types && Array.from(types).includes("Files"));
+      const types = e.dataTransfer?.types ? Array.from(e.dataTransfer.types) : [];
+      return (
+        types.includes("Files") ||
+        types.includes("application/x-moz-file") ||
+        types.includes("text/uri-list")
+      );
     };
     const handleGlobalFileDragOver = (e: DragEvent) => {
       if (isFileDrag(e)) {
@@ -51,11 +55,11 @@ function GestioLayoutContent({ children }: { children: React.ReactNode }) {
         e.preventDefault();
       }
     };
-    window.addEventListener("dragover", handleGlobalFileDragOver);
-    window.addEventListener("drop", handleGlobalFileDrop);
+    window.addEventListener("dragover", handleGlobalFileDragOver, true);
+    window.addEventListener("drop", handleGlobalFileDrop, true);
     return () => {
-      window.removeEventListener("dragover", handleGlobalFileDragOver);
-      window.removeEventListener("drop", handleGlobalFileDrop);
+      window.removeEventListener("dragover", handleGlobalFileDragOver, true);
+      window.removeEventListener("drop", handleGlobalFileDrop, true);
     };
   }, []);
 

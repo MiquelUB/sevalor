@@ -1173,16 +1173,10 @@ async def _executar_ocr_operari_i_desar_al_disc(
     """Processa 1 o més arxius (.md, .pdf, .jpg, .png, .txt, .doc, .docx) per a alta/edició d'operari,
     extreu i consolida les dades i guarda SEMPRE els fitxers i metadates al disc dur del client.
     """
+    from app.services.ocr_service import obtenir_context_ia_empresa
+
     emp_uuid = uuid.UUID(str(empresa_id))
-    node_ia_url: Optional[str] = None
-    vault_token: Optional[str] = None
-    try:
-        emp_obj = await db.get(Empresa, emp_uuid)
-        if emp_obj:
-            node_ia_url = getattr(emp_obj, "node_ia_url", None)
-            vault_token = getattr(emp_obj, "vault_token", None)
-    except Exception:
-        pass
+    node_ia_url, vault_token, _ = await obtenir_context_ia_empresa(db, emp_uuid)
 
     docs_extrets: List[Dict[str, Any]] = []
     for upload in all_files:
