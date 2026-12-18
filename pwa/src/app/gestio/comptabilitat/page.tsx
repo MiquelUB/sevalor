@@ -1,6 +1,7 @@
 "use client";
 
 import React, { Suspense, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import {
   Activity,
@@ -8,8 +9,11 @@ import {
   Banknote,
   Building2,
   CheckCircle2,
+  CreditCard,
   Download,
   Edit3,
+  Eye,
+  Factory,
   FileCheck2,
   FileText,
   Lock,
@@ -155,6 +159,48 @@ interface DashboardEconomic {
     ebitda_pct: number;
   }>;
   marges_per_vertical: Array<{ vertical: string; marge_eur: number }>;
+  compres_proveidors_facturades_eur?: number;
+  pagat_proveidors_eur?: number;
+  pendent_pagament_proveidors_eur?: number;
+  albarans_pendents_facturar_eur?: number;
+  num_factures_proveidors_pendents?: number;
+}
+
+interface FacturaProveidorLiniaItem {
+  referencia?: string | null;
+  nom: string;
+  tipus: string;
+  quantitat: number;
+  preu_unitari: number;
+  descompte_percent: number;
+  import_net: number;
+}
+
+interface FacturaProveidorItem {
+  id: string;
+  proveidor_id: string;
+  proveidor_codi?: string | null;
+  proveidor_nom: string;
+  proveidor_nif?: string | null;
+  numero_factura: string;
+  data_factura: string;
+  data_venciment?: string | null;
+  data_pagament_real?: string | null;
+  base_imposable: number;
+  quota_iva: number;
+  total: number;
+  import_pagat: number;
+  import_pendent: number;
+  pagada: boolean;
+  estat: string;
+  estat_pagament: string;
+  estat_conciliacio: string;
+  es_recc_passiu_4729: boolean;
+  albara_numero?: string | null;
+  albarans_vinculats: string[];
+  te_pdf: boolean;
+  vencuda: boolean;
+  linies: FacturaProveidorLiniaItem[];
 }
 
 interface WIPControl {
@@ -302,6 +348,7 @@ interface Norma43Moviment {
 
 type TabKey =
   | "DASHBOARD"
+  | "PROVEIDORS"
   | "DESPESES_FIXES"
   | "WIP_CONTROL"
   | "PREFACTURACIO"
@@ -336,6 +383,15 @@ function ComptabilitatContent() {
   const [margesOt, setMargesOt] = useState<OTCostMarge[]>([]);
   const [despesesAnalitiques, setDespesesAnalitiques] = useState<DespesaComptableItem[]>([]);
   const [despesesFixes, setDespesesFixes] = useState<DespesaFixaItem[]>([]);
+  const [facturesProveidors, setFacturesProveidors] = useState<FacturaProveidorItem[]>([]);
+  const [filtreProvPagament, setFiltreProvPagament] = useState<string>("TOTS");
+  const [cercaProvFact, setCercaProvFact] = useState<string>("");
+  const [facturaProvModal, setFacturaProvModal] = useState<FacturaProveidorItem | null>(null);
+  const [pagProvEstat, setPagProvEstat] = useState<"PAGADA" | "PARCIAL" | "PENDENT">("PAGADA");
+  const [pagProvImport, setPagProvImport] = useState<string>("");
+  const [pagProvData, setPagProvData] = useState<string>(new Date().toISOString().slice(0, 10));
+  const [pagProvNotes, setPagProvNotes] = useState<string>("");
+  const [savingPagProv, setSavingPagProv] = useState<boolean>(false);
   const [desgloseMap, setDesgloseMap] = useState<Record<string, { carb: string; adbl: string }>>({});
 
   // Modal Registre de Cobrament Manual
@@ -556,6 +612,7 @@ function ComptabilitatContent() {
         fixesRes,
         cliRes,
         artsRes,
+        factProvRes,
       ] = await Promise.all([
         apiFetch<DashboardEconomic>(
           `/gestio/comptabilitat/dashboard-economic?criteri_caixa=${criteriCaixa}&periode=${encodeURIComponent(periode)}`
@@ -574,6 +631,9 @@ function ComptabilitatContent() {
         apiFetch<DespesaFixaItem[]>("/gestio/comptabilitat/despeses-fixes").catch(() => []),
         apiFetch<ClientOption[]>("/gestio/clients?limit=200").catch(() => []),
         apiFetch<ArticleMagatzemOption[]>("/gestio/magatzem/articles?limit=200").catch(() => []),
+        apiFetch<FacturaProveidorItem[]>("/gestio/comptabilitat/factures-proveidors").catch(
+          () => []
+        ),
       ]);
 
       setDashboard(dashRes);
@@ -589,6 +649,7 @@ function ComptabilitatContent() {
       setDespesesFixes(Array.isArray(fixesRes) ? fixesRes : []);
       setClientsList(Array.isArray(cliRes) ? cliRes : []);
       setArticlesMagatzem(Array.isArray(artsRes) ? artsRes : []);
+      setFacturesProveidors(Array.isArray(factProvRes) ? factProvRes : []);
     } catch (err: unknown) {
       const message =
         err instanceof Error ? err.message : "Error carregant la suite econòmica";
@@ -604,6 +665,7 @@ function ComptabilitatContent() {
       tabParam &&
       [
         "DASHBOARD",
+        "PROVEIDORS",
         "DESPESES_FIXES",
         "WIP_CONTROL",
         "PREFACTURACIO",
@@ -1173,8 +1235,78 @@ function ComptabilitatContent() {
       .reduce((acc, d) => acc + Number(d.import_mensual_normalitzat || 0), 0)
   );
 
+  const obrirModalPagamentProveidor = (fp: FacturaProveidorItem) => {
+    setFacturaProvModal(fp);
+    setPagProvEstat(fp.pagada ? "PAGADA" : fp.estat_pagament === "PARCIAL" ? "PARCIAL" : "PAGADA");
+    setPagProvImport(Number(fp.pagada ? fp.import_pagat : fp.total).toFixed(2));
+    setPagProvData(fp.data_pagament_real || new Date().toISOString().slice(0, 10));
+    setPagProvNotes("");
+  };
+
+  const handleGuardarPagamentProveidor = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!facturaProvModal) return;
+    setSavingPagProv(true);
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      const payload: Record<string, unknown> = {
+        estat_pagament: pagProvEstat,
+        data_pagament_real: pagProvEstat === "PENDENT" ? null : pagProvData || null,
+        notes: pagProvNotes.trim() || null,
+      };
+      if (pagProvEstat === "PAGADA") {
+        payload.import_pagat = Number(facturaProvModal.total || 0);
+      } else if (pagProvEstat === "PARCIAL") {
+        payload.import_pagat = Number(pagProvImport || 0);
+      } else {
+        payload.import_pagat = 0;
+      }
+      await apiFetch(`/gestio/comptabilitat/factures-proveidors/${facturaProvModal.id}/pagament`, {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      });
+      setSuccessMsg(
+        `Pagament de la factura ${facturaProvModal.numero_factura} (${facturaProvModal.proveidor_nom}) actualitzat a ${pagProvEstat}.`
+      );
+      setFacturaProvModal(null);
+      await carregarDades();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Error registrant el pagament al proveïdor");
+    } finally {
+      setSavingPagProv(false);
+    }
+  };
+
+  const facturesProveidorsFiltrades = useMemo(() => {
+    const q = cercaProvFact.trim().toLowerCase();
+    return facturesProveidors.filter((fp) => {
+      if (filtreProvPagament === "VENCUDA" && !fp.vencuda) return false;
+      if (
+        filtreProvPagament !== "TOTS" &&
+        filtreProvPagament !== "VENCUDA" &&
+        fp.estat_pagament !== filtreProvPagament
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        fp.numero_factura.toLowerCase().includes(q) ||
+        fp.proveidor_nom.toLowerCase().includes(q) ||
+        (fp.proveidor_nif || "").toLowerCase().includes(q) ||
+        (fp.albara_numero || "").toLowerCase().includes(q)
+      );
+    });
+  }, [facturesProveidors, filtreProvPagament, cercaProvFact]);
+
   const tabs: Array<{ key: TabKey; label: string; icon: React.ReactNode; badge?: number }> = [
     { key: "DASHBOARD", label: "Suite Econòmica & KPIs", icon: <TrendingUp className="h-4 w-4" /> },
+    {
+      key: "PROVEIDORS",
+      label: "Factures Proveïdors",
+      icon: <Factory className="h-4 w-4" />,
+      badge: Number(dashboard?.num_factures_proveidors_pendents || 0),
+    },
     {
       key: "DESPESES_FIXES",
       label: "Despeses Fixes",
@@ -1411,6 +1543,70 @@ function ComptabilitatContent() {
             </div>
           </div>
 
+          {/* Resum de Compres i Pagaments a Proveïdors (sincronitzat amb /gestio/proveidors) */}
+          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                  <Factory className="h-4 w-4 text-primary" />
+                  Compres i Pagaments a Proveïdors
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Només es paguen les factures de proveïdor; els albarans sense factura es controlen com a pendents de facturar.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <Link
+                  href="/gestio/proveidors"
+                  className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Directori proveïdors
+                </Link>
+                <button
+                  type="button"
+                  onClick={() => setTabActiva("PROVEIDORS")}
+                  className="rounded-lg bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground hover:opacity-90"
+                >
+                  Gestionar factures proveïdors ({facturesProveidors.length})
+                </button>
+              </div>
+            </div>
+            <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
+              <div className="rounded-lg bg-slate-50 p-3 border border-slate-100">
+                <p className="text-[11px] font-medium text-slate-500">Total facturat proveïdors</p>
+                <p className="mt-1 text-lg font-bold tabular-nums text-slate-900">
+                  {Number(dashboard.compres_proveidors_facturades_eur || 0).toFixed(2)} €
+                </p>
+              </div>
+              <div className="rounded-lg bg-emerald-50/70 p-3 border border-emerald-100">
+                <p className="text-[11px] font-medium text-emerald-700">Pagat (factures)</p>
+                <p className="mt-1 text-lg font-bold tabular-nums text-emerald-700">
+                  {Number(dashboard.pagat_proveidors_eur || 0).toFixed(2)} €
+                </p>
+              </div>
+              <div className="rounded-lg bg-amber-50/70 p-3 border border-amber-200">
+                <p className="text-[11px] font-medium text-amber-800">
+                  Pendent pagament (només factures)
+                </p>
+                <p className="mt-1 text-lg font-bold tabular-nums text-amber-700">
+                  {Number(dashboard.pendent_pagament_proveidors_eur || 0).toFixed(2)} €
+                </p>
+                <p className="text-[10px] text-amber-700/80 mt-0.5">
+                  {Number(dashboard.num_factures_proveidors_pendents || 0)} factura(es) pendent(s)
+                </p>
+              </div>
+              <div className="rounded-lg bg-slate-50 p-3 border border-slate-200">
+                <p className="text-[11px] font-medium text-slate-500">Albarans pendents de facturar</p>
+                <p className="mt-1 text-lg font-bold tabular-nums text-slate-800">
+                  {Number(dashboard.albarans_pendents_facturar_eur || 0).toFixed(2)} €
+                </p>
+                <p className="text-[10px] text-slate-400 mt-0.5">
+                  No pagables fins vinculació a factura
+                </p>
+              </div>
+            </div>
+          </div>
+
           {/* Alertes Estratègiques (Pareto + Erosió Marge + Capital Immobilitzat) */}
           {(dashboard.alerta_concentracio_pareto_25pct ||
             dashboard.alertes_erosio_marge.length > 0 ||
@@ -1451,6 +1647,206 @@ function ComptabilitatContent() {
           </div>
 
           <MargesVerticalChart verticals={dashboard.marges_per_vertical || []} />
+        </div>
+      )}
+
+      {/* TAB: FACTURES DE PROVEÏDORS I PAGAMENTS */}
+      {tabActiva === "PROVEIDORS" && (
+        <div className="space-y-5">
+          <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h2 className="text-base font-bold text-slate-900">
+                  Factures de Proveïdors i Control de Pagaments
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Només les factures emeses/registrades per proveïdors són pagables. Els albarans pendents de facturar no generen deute exigible fins que s&apos;enllacen a una factura.
+                </p>
+              </div>
+              <Link
+                href="/gestio/proveidors"
+                className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 self-start sm:self-auto"
+              >
+                Anar a Proveïdors →
+              </Link>
+            </div>
+
+            {dashboard && (
+              <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+                  <p className="text-[11px] font-medium text-slate-500">Total facturat</p>
+                  <p className="mt-1 text-lg font-bold tabular-nums text-slate-900">
+                    {Number(dashboard.compres_proveidors_facturades_eur || 0).toFixed(2)} €
+                  </p>
+                </div>
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5">
+                  <p className="text-[11px] font-medium text-emerald-700">Pagat (factures)</p>
+                  <p className="mt-1 text-lg font-bold tabular-nums text-emerald-700">
+                    {Number(dashboard.pagat_proveidors_eur || 0).toFixed(2)} €
+                  </p>
+                </div>
+                <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3.5">
+                  <p className="text-[11px] font-medium text-amber-800">Pendent pagament (factures)</p>
+                  <p className="mt-1 text-lg font-bold tabular-nums text-amber-700">
+                    {Number(dashboard.pendent_pagament_proveidors_eur || 0).toFixed(2)} €
+                  </p>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+                  <p className="text-[11px] font-medium text-slate-500">Albarans pendents de facturar</p>
+                  <p className="mt-1 text-lg font-bold tabular-nums text-slate-800">
+                    {Number(dashboard.albarans_pendents_facturar_eur || 0).toFixed(2)} €
+                  </p>
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <div className="flex items-center gap-2 flex-1 min-w-[220px] max-w-md rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5">
+                <Search className="h-4 w-4 text-slate-400" />
+                <input
+                  type="text"
+                  value={cercaProvFact}
+                  onChange={(e) => setCercaProvFact(e.target.value)}
+                  placeholder="Cercar per proveïdor, NIF, nº factura o albarà..."
+                  className="w-full bg-transparent text-xs outline-none text-slate-800"
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                {[
+                  { k: "TOTS", l: "Totes" },
+                  { k: "PENDENT", l: "Pendents" },
+                  { k: "PARCIAL", l: "Parcials" },
+                  { k: "VENCUDA", l: "Vençudes" },
+                  { k: "PAGADA", l: "Pagades" },
+                ].map((opt) => (
+                  <button
+                    key={opt.k}
+                    type="button"
+                    onClick={() => setFiltreProvPagament(opt.k)}
+                    className={`rounded-lg px-2.5 py-1.5 font-semibold transition-colors ${
+                      filtreProvPagament === opt.k
+                        ? "bg-primary text-primary-foreground"
+                        : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                    }`}
+                  >
+                    {opt.l}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-white overflow-hidden shadow-sm">
+            {facturesProveidorsFiltrades.length === 0 ? (
+              <div className="p-10 text-center text-xs text-slate-500">
+                {facturesProveidors.length === 0
+                  ? "No hi ha factures de proveïdors registrades encara. Quan conciliïs factures des de Magatzem OCR apareixeran aquí per controlar-ne el pagament."
+                  : "Cap factura de proveïdor coincideix amb el filtre seleccionat."}
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
+                    <tr>
+                      <th className="p-3 font-semibold">Proveïdor</th>
+                      <th className="p-3 font-semibold">Nº Factura</th>
+                      <th className="p-3 font-semibold">Data / Venciment</th>
+                      <th className="p-3 font-semibold">Albarans</th>
+                      <th className="p-3 font-semibold text-right">Base</th>
+                      <th className="p-3 font-semibold text-right">Total</th>
+                      <th className="p-3 font-semibold text-right">Pagat / Pendent</th>
+                      <th className="p-3 font-semibold text-center">Estat</th>
+                      <th className="p-3 font-semibold text-right">Acció</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {facturesProveidorsFiltrades.map((fp) => (
+                      <tr
+                        key={fp.id}
+                        onClick={() => obrirModalPagamentProveidor(fp)}
+                        className="hover:bg-slate-50 cursor-pointer transition-colors"
+                      >
+                        <td className="p-3">
+                          <Link
+                            href={`/gestio/proveidors?id=${fp.proveidor_id}`}
+                            onClick={(e) => e.stopPropagation()}
+                            className="font-semibold text-slate-900 hover:text-primary hover:underline"
+                          >
+                            {fp.proveidor_nom}
+                          </Link>
+                          <div className="text-[11px] font-mono text-slate-400">
+                            {fp.proveidor_codi ? `${fp.proveidor_codi} · ` : ""}
+                            {fp.proveidor_nif || "—"}
+                          </div>
+                        </td>
+                        <td className="p-3 font-mono font-semibold text-primary">
+                          {fp.numero_factura}
+                        </td>
+                        <td className="p-3 font-mono text-slate-600">
+                          <div>{fp.data_factura}</div>
+                          {fp.data_venciment && (
+                            <div className={`text-[11px] ${fp.vencuda ? "text-rose-600 font-bold" : "text-slate-400"}`}>
+                              Venc: {fp.data_venciment}
+                            </div>
+                          )}
+                        </td>
+                        <td className="p-3 font-mono text-slate-500">
+                          {fp.albarans_vinculats.length > 0 ? fp.albarans_vinculats.join(", ") : "—"}
+                        </td>
+                        <td className="p-3 text-right font-mono tabular-nums text-slate-600">
+                          {Number(fp.base_imposable || 0).toFixed(2)} €
+                        </td>
+                        <td className="p-3 text-right font-mono tabular-nums font-bold text-slate-900">
+                          {Number(fp.total || 0).toFixed(2)} €
+                        </td>
+                        <td className="p-3 text-right font-mono tabular-nums">
+                          <div className="text-emerald-700 font-semibold">
+                            Pagat: {Number(fp.import_pagat || 0).toFixed(2)} €
+                          </div>
+                          {Number(fp.import_pendent || 0) > 0 && (
+                            <div className="text-[11px] text-amber-700">
+                              Pend: {Number(fp.import_pendent || 0).toFixed(2)} €
+                            </div>
+                          )}
+                        </td>
+                        <td className="p-3 text-center">
+                          <span
+                            className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                              fp.pagada
+                                ? "bg-emerald-100 text-emerald-800"
+                                : fp.vencuda
+                                ? "bg-rose-100 text-rose-800"
+                                : fp.estat_pagament === "PARCIAL"
+                                ? "bg-blue-100 text-blue-800"
+                                : "bg-amber-100 text-amber-800"
+                            }`}
+                          >
+                            {fp.pagada
+                              ? "Pagada"
+                              : fp.estat_pagament === "PARCIAL"
+                              ? "Parcial"
+                              : fp.vencuda
+                              ? "Vençuda"
+                              : "Pendent"}
+                          </span>
+                        </td>
+                        <td className="p-3 text-right" onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            onClick={() => obrirModalPagamentProveidor(fp)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-primary/10 px-2.5 py-1.5 text-[11px] font-semibold text-primary hover:bg-primary/20"
+                          >
+                            <CreditCard className="h-3.5 w-3.5" />
+                            {fp.pagada ? "Veure" : "Registrar pagament"}
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -3361,6 +3757,177 @@ function ComptabilitatContent() {
                   className="rounded-lg bg-primary px-4 py-2 font-semibold text-white hover:opacity-90 disabled:opacity-50"
                 >
                   {savingCobrament ? "Desant..." : "Confirmar Cobrament"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL DETALL I REGISTRE DE PAGAMENT FACTURA PROVEÏDOR */}
+      {facturaProvModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[2px]"
+          onClick={() => !savingPagProv && setFacturaProvModal(null)}
+        >
+          <div
+            className="w-full max-w-2xl max-h-[88vh] overflow-y-auto rounded-2xl bg-white p-6 shadow-2xl border border-slate-200 space-y-4 text-xs"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-slate-200 pb-3">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 font-mono">
+                  Factura Proveïdor #{facturaProvModal.numero_factura}
+                </h3>
+                <p className="text-slate-500 mt-0.5">
+                  Proveïdor: <strong className="text-slate-800">{facturaProvModal.proveidor_nom}</strong>
+                  {facturaProvModal.proveidor_nif ? ` (${facturaProvModal.proveidor_nif})` : ""}
+                  {" · "}Data: {facturaProvModal.data_factura}
+                  {facturaProvModal.data_venciment ? ` · Venciment: ${facturaProvModal.data_venciment}` : ""}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFacturaProvModal(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                <p className="text-slate-500">Base</p>
+                <p className="font-mono font-bold tabular-nums text-sm mt-0.5">
+                  {Number(facturaProvModal.base_imposable || 0).toFixed(2)} €
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                <p className="text-slate-500">IVA</p>
+                <p className="font-mono font-bold tabular-nums text-sm mt-0.5">
+                  {Number(facturaProvModal.quota_iva || 0).toFixed(2)} €
+                </p>
+              </div>
+              <div className="rounded-xl border border-primary/25 bg-primary/5 p-3">
+                <p className="text-slate-600">Total factura</p>
+                <p className="font-mono font-bold tabular-nums text-sm text-primary mt-0.5">
+                  {Number(facturaProvModal.total || 0).toFixed(2)} €
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                <p className="text-slate-500">Pendent pagament</p>
+                <p className={`font-mono font-bold tabular-nums text-sm mt-0.5 ${Number(facturaProvModal.import_pendent) > 0 ? "text-amber-700" : "text-emerald-700"}`}>
+                  {Number(facturaProvModal.import_pendent || 0).toFixed(2)} €
+                </p>
+              </div>
+            </div>
+
+            {facturaProvModal.linies.length > 0 && (
+              <div className="rounded-xl border border-slate-200 overflow-hidden">
+                <table className="w-full text-left">
+                  <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
+                    <tr>
+                      <th className="p-2.5 font-semibold">Ref.</th>
+                      <th className="p-2.5 font-semibold">Concepte</th>
+                      <th className="p-2.5 font-semibold text-right">Qt.</th>
+                      <th className="p-2.5 font-semibold text-right">Preu u.</th>
+                      <th className="p-2.5 font-semibold text-right">Import net</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {facturaProvModal.linies.map((l, idx) => (
+                      <tr key={idx}>
+                        <td className="p-2.5 font-mono text-slate-500">{l.referencia || "—"}</td>
+                        <td className="p-2.5 font-medium text-slate-900">{l.nom}</td>
+                        <td className="p-2.5 text-right font-mono tabular-nums">{l.quantitat}</td>
+                        <td className="p-2.5 text-right font-mono tabular-nums">
+                          {Number(l.preu_unitari || 0).toFixed(2)} €
+                        </td>
+                        <td className="p-2.5 text-right font-mono tabular-nums font-semibold">
+                          {Number(l.import_net || 0).toFixed(2)} €
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            <form onSubmit={handleGuardarPagamentProveidor} className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
+              <p className="font-bold text-slate-900 flex items-center gap-1.5">
+                <CreditCard className="h-4 w-4 text-primary" />
+                Registre de pagament a proveïdor
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Estat pagament</label>
+                  <select
+                    value={pagProvEstat}
+                    onChange={(e) => {
+                      const val = e.target.value as "PAGADA" | "PARCIAL" | "PENDENT";
+                      setPagProvEstat(val);
+                      if (val === "PAGADA") setPagProvImport(Number(facturaProvModal.total || 0).toFixed(2));
+                      if (val === "PENDENT") setPagProvImport("0.00");
+                    }}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2"
+                  >
+                    <option value="PAGADA">Pagada (100%)</option>
+                    <option value="PARCIAL">Pagament parcial</option>
+                    <option value="PENDENT">Pendent (0 €)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Import pagat (€)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    max={Number(facturaProvModal.total || 0)}
+                    disabled={pagProvEstat !== "PARCIAL"}
+                    required
+                    value={pagProvImport}
+                    onChange={(e) => setPagProvImport(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 tabular-nums disabled:bg-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Data pagament real</label>
+                  <input
+                    type="date"
+                    disabled={pagProvEstat === "PENDENT"}
+                    value={pagProvData}
+                    onChange={(e) => setPagProvData(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 disabled:bg-slate-100"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">
+                  Referència bancària / Notes (opcional)
+                </label>
+                <input
+                  type="text"
+                  maxLength={500}
+                  value={pagProvNotes}
+                  onChange={(e) => setPagProvNotes(e.target.value)}
+                  placeholder="Ex: Transferència SEPA 18/12"
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setFacturaProvModal(null)}
+                  className="rounded-lg border border-slate-200 bg-white px-4 py-2 font-medium text-slate-700"
+                >
+                  Cancel·lar
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingPagProv}
+                  className="rounded-lg bg-primary px-4 py-2 font-semibold text-primary-foreground hover:opacity-90 disabled:opacity-50"
+                >
+                  {savingPagProv ? "Desant..." : "Guardar pagament"}
                 </button>
               </div>
             </form>

@@ -37,6 +37,8 @@ from app.schemas.comptabilitat import (
     FacturaEmissioCreateDTO,
     FacturaLiniaCreateDTO,
     FacturaLiniaDetailDTO,
+    FacturaProveidorPagamentRequestDTO,
+    FacturaProveidorResponseDTO,
     Norma43ConciliarRequestDTO,
     Norma43MovimentDTO,
     OperariCostEfectiuDTO,
@@ -1615,4 +1617,46 @@ async def eliminar_despesa_fixa_estructura(
         usuari_id=usuari_id,
         despesa_id=despesa_id,
         hard_delete=hard_delete,
+    )
+
+
+# --- FACTURES DE PROVEÏDORS I REGISTRE DE PAGAMENTS ---
+
+
+@router.get("/factures-proveidors", response_model=List[FacturaProveidorResponseDTO])
+async def llistar_factures_proveidors_comptabilitat(
+    request: Request,
+    proveidor_id: Optional[uuid.UUID] = None,
+    estat_pagament: Optional[str] = None,
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+) -> List[FacturaProveidorResponseDTO]:
+    """Llista totes les factures de proveïdors del tenant amb estat de pagament i línies (veto ENGINYER)."""
+    empresa_id, _, _ = _get_tenant_and_user(request)
+    return await EconomicSuiteService.llistar_factures_proveidors(
+        db=db,
+        empresa_id=empresa_id,
+        proveidor_id=proveidor_id,
+        estat_pagament=estat_pagament,
+    )
+
+
+@router.patch(
+    "/factures-proveidors/{factura_id}/pagament",
+    response_model=FacturaProveidorResponseDTO,
+)
+async def registrar_pagament_factura_proveidor_comptabilitat(
+    factura_id: uuid.UUID,
+    payload: FacturaProveidorPagamentRequestDTO,
+    request: Request,
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+) -> FacturaProveidorResponseDTO:
+    """Marca una factura de proveïdor com a PAGADA, PARCIAL o PENDENT (mai els albarans)."""
+    empresa_id, usuari_id, rol = _get_tenant_and_user(request)
+    return await EconomicSuiteService.registrar_pagament_factura_proveidor(
+        db=db,
+        empresa_id=empresa_id,
+        usuari_id=usuari_id,
+        factura_id=factura_id,
+        payload=payload,
+        rol=rol,
     )

@@ -29,6 +29,8 @@ import {
   Clock,
   Lock,
   Upload,
+  Eye,
+  CreditCard,
 } from "lucide-react";
 import { apiFetch, getApiBaseUrl, getAuthToken, extractTenantId } from "@/lib/api";
 
@@ -79,6 +81,9 @@ export interface ProveidorSummary {
   gasto_mensual_eur: number | null;
   gasto_anual_eur: number | null;
   gasto_total_eur: number | null;
+  total_facturat_eur?: number | null;
+  total_pagat_eur?: number | null;
+  albarans_pendents_facturar_eur?: number | null;
   pendent_pagament_eur: number | null;
   total_devolucions_eur: number | null;
   retencio_salvaguarda_percent: number | null;
@@ -89,6 +94,7 @@ export interface ProveidorSummary {
   num_factures: number;
   num_devolucions: number;
   num_notes: number;
+  pot_eliminar?: boolean;
 }
 
 interface Fitxa360Data {
@@ -145,10 +151,12 @@ interface Fitxa360Data {
     numero_factura: string;
     data_factura: string | null;
     data_venciment: string | null;
+    data_pagament_real?: string | null;
     base_imposable: number;
     quota_iva: number;
     total: number;
     import_pagat: number;
+    import_pendent?: number;
     pagada: boolean;
     estat: string;
     estat_pagament: string;
@@ -203,6 +211,60 @@ interface Fitxa360Data {
   }>;
 }
 
+interface DocumentLiniaDetall {
+  referencia?: string | null;
+  nom: string;
+  tipus: string;
+  quantitat: number;
+  preu_unitari: number | null;
+  descompte_percent: number | null;
+  import_net: number | null;
+}
+
+interface AlbaraDetallData {
+  id: string;
+  proveidor_id: string;
+  proveidor_nom: string;
+  proveidor_nif: string;
+  numero_albara: string;
+  data_albara: string | null;
+  estat: string;
+  import_total: number | null;
+  notes: string | null;
+  facturat: boolean;
+  factura_id: string | null;
+  factura_numero: string | null;
+  es_pagable: boolean;
+  avis_comptable: string;
+  linies: DocumentLiniaDetall[];
+}
+
+interface FacturaDetallData {
+  id: string;
+  proveidor_id: string;
+  proveidor_nom: string;
+  proveidor_nif?: string | null;
+  numero_factura: string;
+  data_factura: string;
+  data_venciment?: string | null;
+  data_pagament_real?: string | null;
+  base_imposable: number;
+  quota_iva: number;
+  total: number;
+  import_pagat: number;
+  import_pendent: number;
+  pagada: boolean;
+  estat: string;
+  estat_pagament: string;
+  estat_conciliacio: string;
+  es_recc_passiu_4729: boolean;
+  albara_numero?: string | null;
+  albarans_vinculats: string[];
+  te_pdf: boolean;
+  vencuda: boolean;
+  linies: DocumentLiniaDetall[];
+}
+
 interface Props {
   proveidorId: string | null;
   rolActiu: string;
@@ -212,6 +274,7 @@ interface Props {
   onEditClick: (prov: ProveidorSummary) => void;
   onReviewClick: (prov: ProveidorSummary) => void;
   onBecClick: (prov: ProveidorSummary) => void;
+  onDeleteClick?: (prov: ProveidorSummary) => void;
 }
 
 const fmtEur = (val: number | null | undefined) => {
@@ -264,12 +327,23 @@ export default function ProveidorFitxa360Drawer({
   onEditClick,
   onReviewClick,
   onBecClick,
+  onDeleteClick,
 }: Props) {
   const isEnginyer = rolActiu === "ENGINYER";
   const [tab, setTab] = useState<"resum" | "documents" | "devolucions" | "notes" | "cae">(initialTab);
   const [data, setData] = useState<Fitxa360Data | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Modals de consulta de detall d'Albarà i Factura + Registre de Pagament
+  const [loadingDoc, setLoadingDoc] = useState<boolean>(false);
+  const [albaraDetall, setAlbaraDetall] = useState<AlbaraDetallData | null>(null);
+  const [facturaDetall, setFacturaDetall] = useState<FacturaDetallData | null>(null);
+  const [pagEstat, setPagEstat] = useState<"PAGADA" | "PARCIAL" | "PENDENT">("PAGADA");
+  const [pagImport, setPagImport] = useState<string>("");
+  const [pagData, setPagData] = useState<string>(new Date().toISOString().split("T")[0]);
+  const [pagNotes, setPagNotes] = useState<string>("");
+  const [savingPag, setSavingPag] = useState<boolean>(false);
 
   // Formulari Nova Devolució
   const [showDevForm, setShowDevForm] = useState(false);
@@ -478,6 +552,100 @@ export default function ProveidorFitxa360Drawer({
     }
   };
 
+  const obrirDetallAlbara = async (albaraId: string) => {
+    if (!proveidorId) return;
+    setLoadingDoc(true);
+    setFacturaDetall(null);
+    try {
+      const res = await apiFetch<AlbaraDetallData>(
+        `/gestio/proveidors/${proveidorId}/albarans/${albaraId}`
+      );
+      if (res) setAlbaraDetall(res);
+    } catch (err: any) {
+      alert(err?.message || "No s'ha pogut carregar el detall de l'albarà.");
+    } finally {
+      setLoadingDoc(false);
+    }
+  };
+
+  const obrirDetallFactura = async (facturaId: string) => {
+    if (!proveidorId || isEnginyer) return;
+    setLoadingDoc(true);
+    setAlbaraDetall(null);
+    try {
+      const res = await apiFetch<FacturaDetallData>(
+        `/gestio/proveidors/${proveidorId}/factures/${facturaId}`
+      );
+      if (res) {
+        setFacturaDetall(res);
+        setPagEstat(res.pagada ? "PAGADA" : res.estat_pagament === "PARCIAL" ? "PARCIAL" : "PAGADA");
+        setPagImport(Number(res.pagada ? res.import_pagat : res.total).toFixed(2));
+        setPagData(res.data_pagament_real || new Date().toISOString().split("T")[0]);
+        setPagNotes("");
+      }
+    } catch (err: any) {
+      alert(err?.message || "No s'ha pogut carregar el detall de la factura.");
+    } finally {
+      setLoadingDoc(false);
+    }
+  };
+
+  const handleObrirPdfFactura = async (facturaId: string) => {
+    if (!proveidorId) return;
+    try {
+      const token = getAuthToken();
+      const empId = extractTenantId();
+      const headers: Record<string, string> = {};
+      if (token) headers["Authorization"] = `Bearer ${token}`;
+      if (empId) headers["X-Empresa-ID"] = empId;
+      const resp = await fetch(
+        `${getApiBaseUrl()}/gestio/proveidors/${proveidorId}/factures/${facturaId}/pdf`,
+        { headers }
+      );
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      window.open(url, "_blank", "noopener,noreferrer");
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    } catch (err: any) {
+      alert("No s'ha pogut obrir el PDF de la factura: " + (err?.message || err));
+    }
+  };
+
+  const handleRegistrarPagamentFactura = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!proveidorId || !facturaDetall) return;
+    setSavingPag(true);
+    try {
+      const payload: Record<string, any> = {
+        estat_pagament: pagEstat,
+        data_pagament_real: pagEstat === "PENDENT" ? null : pagData || null,
+        notes: pagNotes.trim() || null,
+      };
+      if (pagEstat === "PAGADA") {
+        payload.import_pagat = Number(facturaDetall.total);
+      } else if (pagEstat === "PARCIAL") {
+        payload.import_pagat = Number(pagImport || 0);
+      } else {
+        payload.import_pagat = 0;
+      }
+      const updated = await apiFetch<FacturaDetallData>(
+        `/gestio/proveidors/${proveidorId}/factures/${facturaDetall.id}/pagament`,
+        {
+          method: "PATCH",
+          body: JSON.stringify(payload),
+        }
+      );
+      if (updated) setFacturaDetall(updated);
+      await carregarFitxa(proveidorId);
+      onChanged();
+    } catch (err: any) {
+      alert(err?.message || "No s'ha pogut registrar el pagament de la factura.");
+    } finally {
+      setSavingPag(false);
+    }
+  };
+
   const prov = data?.proveidor;
   const compt = data?.comptabilitat;
   const maxBar = compt
@@ -551,6 +719,26 @@ export default function ProveidorFitxa360Drawer({
               >
                 <Edit3 className="w-3.5 h-3.5" />
                 Editar fitxa
+              </button>
+            )}
+            {prov && !isEnginyer && onDeleteClick && (
+              <button
+                type="button"
+                disabled={(prov.num_factures || 0) > 0}
+                onClick={() => onDeleteClick(prov)}
+                title={
+                  (prov.num_factures || 0) > 0
+                    ? `No es pot eliminar: té ${prov.num_factures} factura(es) registrada(es)`
+                    : "Eliminar proveïdor (sense factures registrades)"
+                }
+                className={`p-1.5 rounded-lg border text-xs transition-colors ${
+                  (prov.num_factures || 0) > 0
+                    ? "border-slate-200 dark:border-slate-800 text-slate-300 dark:text-slate-600 cursor-not-allowed"
+                    : "border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-950"
+                }`}
+                aria-label="Eliminar proveïdor"
+              >
+                <Trash2 className="w-4 h-4" />
               </button>
             )}
             <button
@@ -669,9 +857,23 @@ export default function ProveidorFitxa360Drawer({
                           </p>
                         </div>
                         <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                          <p className="text-xs text-slate-500 dark:text-slate-400">Pendent de pagament</p>
+                          <div className="flex items-center justify-between gap-2">
+                            <p className="text-xs text-slate-500 dark:text-slate-400">
+                              Pendent pagament (només factures)
+                            </p>
+                            <Link
+                              href="/gestio/comptabilitat?tab=PROVEIDORS"
+                              className="text-[10px] font-semibold text-primary hover:underline inline-flex items-center gap-0.5 shrink-0"
+                            >
+                              Comptabilitat
+                              <ExternalLink className="w-2.5 h-2.5" />
+                            </Link>
+                          </div>
                           <p className={`text-base font-bold font-mono tabular-nums mt-0.5 ${compt.pendent_pagament_eur > 0 ? "text-amber-600 dark:text-amber-400" : "text-slate-900 dark:text-white"}`}>
                             {fmtEur(compt.pendent_pagament_eur)}
+                          </p>
+                          <p className="text-[11px] text-slate-500 mt-0.5">
+                            Pagat: {fmtEur(compt.total_pagat_eur)} · Facturat: {fmtEur(compt.total_facturat_eur)}
                           </p>
                           {compt.factures_vencudes_count > 0 && (
                             <p className="text-[11px] text-rose-600 dark:text-rose-400 font-medium mt-0.5">
@@ -685,7 +887,7 @@ export default function ProveidorFitxa360Drawer({
                             {fmtEur(compt.albarans_pendents_facturar_eur)}
                           </p>
                           <p className="text-[11px] text-slate-500 mt-0.5">
-                            {compt.albarans_pendents_facturar_count} albarà(ns) sense factura
+                            {compt.albarans_pendents_facturar_count} albarà(ns) sense factura · No es paguen fins facturar
                           </p>
                         </div>
                         <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
@@ -766,13 +968,25 @@ export default function ProveidorFitxa360Drawer({
                         )}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setTab("documents")}
-                      className="text-xs font-semibold text-primary hover:underline"
-                    >
-                      Veure tots ({data?.albarans.length || 0})
-                    </button>
+                    <div className="flex items-center gap-3">
+                      {data?.ultim_albara && (
+                        <button
+                          type="button"
+                          onClick={() => obrirDetallAlbara(data.ultim_albara!.id)}
+                          className="px-2.5 py-1 rounded-lg bg-primary/10 hover:bg-primary/20 text-primary text-xs font-semibold inline-flex items-center gap-1"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          Consultar
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setTab("documents")}
+                        className="text-xs font-semibold text-primary hover:underline"
+                      >
+                        Veure tots ({data?.albarans.length || 0})
+                      </button>
+                    </div>
                   </div>
 
                   {/* FITXA D'INFORMACIÓ COMPLETA */}
@@ -948,12 +1162,17 @@ export default function ProveidorFitxa360Drawer({
                               <th className="p-3 font-semibold">Estat</th>
                               {!isEnginyer && <th className="p-3 font-semibold text-right">Import</th>}
                               {!isEnginyer && <th className="p-3 font-semibold">Facturació</th>}
+                              <th className="p-3 font-semibold text-right">Consulta</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                             {data?.albarans.map((alb) => (
-                              <tr key={alb.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                                <td className="p-3 font-mono font-semibold text-slate-900 dark:text-white">
+                              <tr
+                                key={alb.id}
+                                onClick={() => obrirDetallAlbara(alb.id)}
+                                className="hover:bg-slate-50 dark:hover:bg-slate-800/40 cursor-pointer transition-colors"
+                              >
+                                <td className="p-3 font-mono font-semibold text-primary">
                                   {alb.numero_albara}
                                 </td>
                                 <td className="p-3 font-mono text-slate-600 dark:text-slate-300">
@@ -988,6 +1207,16 @@ export default function ProveidorFitxa360Drawer({
                                     )}
                                   </td>
                                 )}
+                                <td className="p-3 text-right" onClick={(e) => e.stopPropagation()}>
+                                  <button
+                                    type="button"
+                                    onClick={() => obrirDetallAlbara(alb.id)}
+                                    className="px-2.5 py-1 rounded-lg bg-primary/10 hover:bg-primary/20 text-primary text-[11px] font-semibold inline-flex items-center gap-1"
+                                  >
+                                    <Eye className="w-3 h-3" />
+                                    Consultar
+                                  </button>
+                                </td>
                               </tr>
                             ))}
                           </tbody>
@@ -998,9 +1227,23 @@ export default function ProveidorFitxa360Drawer({
 
                   {!isEnginyer && (
                     <div className="space-y-3">
-                      <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                        Factures de proveïdor ({data?.factures.length || 0})
-                      </h3>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                            Factures de proveïdor ({data?.factures.length || 0})
+                          </h3>
+                          <p className="text-[11px] text-slate-500">
+                            Només es paguen les factures de proveïdor (mai els albarans). Clica una factura per consultar-ne les línies o registrar el pagament.
+                          </p>
+                        </div>
+                        <Link
+                          href="/gestio/comptabilitat?tab=PROVEIDORS"
+                          className="text-xs font-semibold text-primary hover:underline inline-flex items-center gap-1"
+                        >
+                          Gestionar a Comptabilitat
+                          <ExternalLink className="w-3 h-3" />
+                        </Link>
+                      </div>
                       {data?.factures.length === 0 ? (
                         <div className="p-6 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-center text-xs text-slate-500">
                           No hi ha factures de proveïdor registrades.
@@ -1013,53 +1256,77 @@ export default function ProveidorFitxa360Drawer({
                                 <th className="p-3 font-semibold">Nº Factura</th>
                                 <th className="p-3 font-semibold">Data / Venciment</th>
                                 <th className="p-3 font-semibold">Albarans</th>
-                                <th className="p-3 font-semibold text-right">Base</th>
                                 <th className="p-3 font-semibold text-right">Total</th>
                                 <th className="p-3 font-semibold text-center">Pagament</th>
+                                <th className="p-3 font-semibold text-right">Acció</th>
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                              {data?.factures.map((f) => (
-                                <tr key={f.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                                  <td className="p-3 font-mono font-semibold text-slate-900 dark:text-white">
-                                    {f.numero_factura}
-                                  </td>
-                                  <td className="p-3 font-mono text-slate-600 dark:text-slate-300">
-                                    <div>{fmtDate(f.data_factura)}</div>
-                                    {f.data_venciment && (
-                                      <div className={`text-[11px] ${f.vencuda ? "text-rose-600 font-bold" : "text-slate-400"}`}>
-                                        Venc: {fmtDate(f.data_venciment)}
-                                      </div>
-                                    )}
-                                  </td>
-                                  <td className="p-3 font-mono text-slate-500">
-                                    {f.albara_numero || "—"}
-                                  </td>
-                                  <td className="p-3 text-right font-mono tabular-nums">
-                                    {fmtEur(f.base_imposable)}
-                                  </td>
-                                  <td className="p-3 text-right font-mono tabular-nums font-bold">
-                                    {fmtEur(f.total)}
-                                  </td>
-                                  <td className="p-3 text-center">
-                                    <span
-                                      className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
-                                        f.pagada || f.estat_pagament === "PAGADA"
-                                          ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300"
+                              {data?.factures.map((f) => {
+                                const esPagada = f.pagada || f.estat_pagament === "PAGADA";
+                                const esParcial = !esPagada && f.estat_pagament === "PARCIAL";
+                                return (
+                                  <tr
+                                    key={f.id}
+                                    onClick={() => obrirDetallFactura(f.id)}
+                                    className="hover:bg-slate-50 dark:hover:bg-slate-800/40 cursor-pointer transition-colors"
+                                  >
+                                    <td className="p-3 font-mono font-semibold text-primary">
+                                      {f.numero_factura}
+                                    </td>
+                                    <td className="p-3 font-mono text-slate-600 dark:text-slate-300">
+                                      <div>{fmtDate(f.data_factura)}</div>
+                                      {f.data_venciment && (
+                                        <div className={`text-[11px] ${f.vencuda ? "text-rose-600 font-bold" : "text-slate-400"}`}>
+                                          Venc: {fmtDate(f.data_venciment)}
+                                        </div>
+                                      )}
+                                    </td>
+                                    <td className="p-3 font-mono text-slate-500">
+                                      {f.albara_numero || "—"}
+                                    </td>
+                                    <td className="p-3 text-right font-mono tabular-nums">
+                                      <div className="font-bold text-slate-900 dark:text-white">{fmtEur(f.total)}</div>
+                                      {esParcial && (
+                                        <div className="text-[10px] text-amber-600 dark:text-amber-400">
+                                          Pagat: {fmtEur(f.import_pagat)}
+                                        </div>
+                                      )}
+                                    </td>
+                                    <td className="p-3 text-center">
+                                      <span
+                                        className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                                          esPagada
+                                            ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300"
+                                            : f.vencuda
+                                            ? "bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300"
+                                            : esParcial
+                                            ? "bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300"
+                                            : "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300"
+                                        }`}
+                                      >
+                                        {esPagada
+                                          ? "Pagada"
+                                          : esParcial
+                                          ? "Parcial"
                                           : f.vencuda
-                                          ? "bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300"
-                                          : "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300"
-                                      }`}
-                                    >
-                                      {f.pagada || f.estat_pagament === "PAGADA"
-                                        ? "Pagada"
-                                        : f.vencuda
-                                        ? "Vençuda"
-                                        : "Pendent"}
-                                    </span>
-                                  </td>
-                                </tr>
-                              ))}
+                                          ? "Vençuda"
+                                          : "Pendent"}
+                                      </span>
+                                    </td>
+                                    <td className="p-3 text-right" onClick={(e) => e.stopPropagation()}>
+                                      <button
+                                        type="button"
+                                        onClick={() => obrirDetallFactura(f.id)}
+                                        className="px-2.5 py-1 rounded-lg bg-primary/10 hover:bg-primary/20 text-primary text-[11px] font-semibold inline-flex items-center gap-1"
+                                      >
+                                        <CreditCard className="w-3 h-3" />
+                                        {esPagada ? "Veure" : "Consultar / Pagar"}
+                                      </button>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
                             </tbody>
                           </table>
                         </div>
@@ -1619,6 +1886,364 @@ export default function ProveidorFitxa360Drawer({
           ) : null}
         </div>
       </div>
+
+      {/* MODAL DETALL D'ALBARÀ */}
+      {albaraDetall && (
+        <div
+          className="fixed inset-0 z-[60] bg-slate-950/60 backdrop-blur-[2px] flex items-center justify-center p-4"
+          onClick={() => setAlbaraDetall(null)}
+        >
+          <div
+            className="w-full max-w-3xl max-h-[85vh] bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 bg-slate-50 dark:bg-slate-900/90">
+              <div>
+                <div className="flex items-center gap-2">
+                  <FileText className="w-4 h-4 text-primary" />
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white font-mono">
+                    Albarà #{albaraDetall.numero_albara}
+                  </h3>
+                  <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
+                    {albaraDetall.estat}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {albaraDetall.proveidor_nom} ({albaraDetall.proveidor_nif}) · Data: {fmtDate(albaraDetall.data_albara)}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAlbaraDetall(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-200/60 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="text-slate-500">Estat de facturació</p>
+                  {albaraDetall.facturat && albaraDetall.factura_numero ? (
+                    <div className="flex items-center gap-2 mt-0.5">
+                      <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400">
+                        Vinculat a factura {albaraDetall.factura_numero}
+                      </span>
+                      {albaraDetall.factura_id && !isEnginyer && (
+                        <button
+                          type="button"
+                          onClick={() => obrirDetallFactura(albaraDetall.factura_id!)}
+                          className="text-primary font-semibold hover:underline"
+                        >
+                          Obrir factura →
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="font-semibold text-amber-600 dark:text-amber-400 mt-0.5">
+                      Pendent de factura (els albarans no es paguen directament)
+                    </p>
+                  )}
+                </div>
+                {!isEnginyer && (
+                  <div className="text-right">
+                    <p className="text-slate-500">Import net estimat</p>
+                    <p className="text-lg font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+                      {fmtEur(albaraDetall.import_total)}
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              {albaraDetall.linies.length === 0 ? (
+                <div className="p-6 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-center text-slate-500">
+                  Aquest albarà no té detall de línies registrat al disc sobirà ni moviments d&apos;estoc associats.
+                </div>
+              ) : (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+                  <table className="w-full text-left">
+                    <thead className="bg-slate-50 dark:bg-slate-800/70 text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                      <tr>
+                        <th className="p-2.5 font-semibold">Ref.</th>
+                        <th className="p-2.5 font-semibold">Descripció</th>
+                        <th className="p-2.5 font-semibold text-center">Tipus</th>
+                        <th className="p-2.5 font-semibold text-right">Qt.</th>
+                        {!isEnginyer && <th className="p-2.5 font-semibold text-right">Preu u.</th>}
+                        {!isEnginyer && <th className="p-2.5 font-semibold text-right">Dte.</th>}
+                        {!isEnginyer && <th className="p-2.5 font-semibold text-right">Import net</th>}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                      {albaraDetall.linies.map((l, idx) => (
+                        <tr key={idx}>
+                          <td className="p-2.5 font-mono text-slate-500">{l.referencia || "—"}</td>
+                          <td className="p-2.5 font-medium text-slate-900 dark:text-white">{l.nom}</td>
+                          <td className="p-2.5 text-center">
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                l.tipus === "EINA"
+                                  ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300"
+                                  : "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                              }`}
+                            >
+                              {l.tipus}
+                            </span>
+                          </td>
+                          <td className="p-2.5 text-right font-mono tabular-nums">{l.quantitat}</td>
+                          {!isEnginyer && (
+                            <td className="p-2.5 text-right font-mono tabular-nums">
+                              {fmtEur(l.preu_unitari)}
+                            </td>
+                          )}
+                          {!isEnginyer && (
+                            <td className="p-2.5 text-right font-mono tabular-nums text-slate-500">
+                              {(l.descompte_percent ?? 0).toFixed(1)}%
+                            </td>
+                          )}
+                          {!isEnginyer && (
+                            <td className="p-2.5 text-right font-mono tabular-nums font-semibold">
+                              {fmtEur(l.import_net)}
+                            </td>
+                          )}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {albaraDetall.notes && (
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
+                  <strong>Notes:</strong> {albaraDetall.notes}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL DETALL DE FACTURA DE PROVEÏDOR I REGISTRE DE PAGAMENT */}
+      {facturaDetall && !isEnginyer && (
+        <div
+          className="fixed inset-0 z-[60] bg-slate-950/60 backdrop-blur-[2px] flex items-center justify-center p-4"
+          onClick={() => setFacturaDetall(null)}
+        >
+          <div
+            className="w-full max-w-3xl max-h-[88vh] bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 bg-slate-50 dark:bg-slate-900/90">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Receipt className="w-4 h-4 text-primary" />
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white font-mono">
+                    Factura #{facturaDetall.numero_factura}
+                  </h3>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                      facturaDetall.pagada
+                        ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300"
+                        : facturaDetall.vencuda
+                        ? "bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300"
+                        : facturaDetall.estat_pagament === "PARCIAL"
+                        ? "bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300"
+                        : "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300"
+                    }`}
+                  >
+                    {facturaDetall.pagada
+                      ? "Pagada"
+                      : facturaDetall.estat_pagament === "PARCIAL"
+                      ? "Pagament parcial"
+                      : facturaDetall.vencuda
+                      ? "Vençuda"
+                      : "Pendent de pagament"}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {facturaDetall.proveidor_nom} · Data: {fmtDate(facturaDetall.data_factura)}
+                  {facturaDetall.data_venciment ? ` · Venciment: ${fmtDate(facturaDetall.data_venciment)}` : ""}
+                  {facturaDetall.data_pagament_real ? ` · Pagada el: ${fmtDate(facturaDetall.data_pagament_real)}` : ""}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                {facturaDetall.te_pdf && (
+                  <button
+                    type="button"
+                    onClick={() => handleObrirPdfFactura(facturaDetall.id)}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-semibold inline-flex items-center gap-1"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    PDF
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setFacturaDetall(null)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-200/60 dark:hover:bg-slate-800"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-5 text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800">
+                  <p className="text-slate-500">Base imposable</p>
+                  <p className="font-mono font-bold tabular-nums text-sm mt-0.5">
+                    {fmtEur(facturaDetall.base_imposable)}
+                  </p>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800">
+                  <p className="text-slate-500">IVA</p>
+                  <p className="font-mono font-bold tabular-nums text-sm mt-0.5">
+                    {fmtEur(facturaDetall.quota_iva)}
+                  </p>
+                </div>
+                <div className="p-3 rounded-xl bg-primary/5 border border-primary/20">
+                  <p className="text-slate-600 dark:text-slate-300">Total factura</p>
+                  <p className="font-mono font-bold tabular-nums text-sm text-primary mt-0.5">
+                    {fmtEur(facturaDetall.total)}
+                  </p>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800">
+                  <p className="text-slate-500">Pendent de pagament</p>
+                  <p className={`font-mono font-bold tabular-nums text-sm mt-0.5 ${facturaDetall.import_pendent > 0 ? "text-amber-600 dark:text-amber-400" : "text-emerald-600 dark:text-emerald-400"}`}>
+                    {fmtEur(facturaDetall.import_pendent)}
+                  </p>
+                </div>
+              </div>
+
+              {facturaDetall.albarans_vinculats.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-slate-500 font-semibold">Albarans vinculats:</span>
+                  {facturaDetall.albarans_vinculats.map((num) => (
+                    <span
+                      key={num}
+                      className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-slate-700 dark:text-slate-300"
+                    >
+                      #{num}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {facturaDetall.linies.length > 0 && (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+                  <table className="w-full text-left">
+                    <thead className="bg-slate-50 dark:bg-slate-800/70 text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                      <tr>
+                        <th className="p-2.5 font-semibold">Ref.</th>
+                        <th className="p-2.5 font-semibold">Concepte</th>
+                        <th className="p-2.5 font-semibold text-right">Qt.</th>
+                        <th className="p-2.5 font-semibold text-right">Preu u.</th>
+                        <th className="p-2.5 font-semibold text-right">Import net</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                      {facturaDetall.linies.map((l, idx) => (
+                        <tr key={idx}>
+                          <td className="p-2.5 font-mono text-slate-500">{l.referencia || "—"}</td>
+                          <td className="p-2.5 font-medium text-slate-900 dark:text-white">{l.nom}</td>
+                          <td className="p-2.5 text-right font-mono tabular-nums">{l.quantitat}</td>
+                          <td className="p-2.5 text-right font-mono tabular-nums">{fmtEur(l.preu_unitari)}</td>
+                          <td className="p-2.5 text-right font-mono tabular-nums font-semibold">
+                            {fmtEur(l.import_net)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {/* FORMULARI REGISTRE DE PAGAMENT */}
+              <form
+                onSubmit={handleRegistrarPagamentFactura}
+                className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-3"
+              >
+                <p className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                  <CreditCard className="w-4 h-4 text-primary" />
+                  Actualitzar estat de pagament de la factura
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      Estat pagament
+                    </label>
+                    <select
+                      value={pagEstat}
+                      onChange={(e) => {
+                        const v = e.target.value as "PAGADA" | "PARCIAL" | "PENDENT";
+                        setPagEstat(v);
+                        if (v === "PAGADA") setPagImport(Number(facturaDetall.total).toFixed(2));
+                        if (v === "PENDENT") setPagImport("0.00");
+                      }}
+                      className="w-full p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                    >
+                      <option value="PAGADA">Pagada (100%)</option>
+                      <option value="PARCIAL">Pagament parcial</option>
+                      <option value="PENDENT">Pendent (0 €)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      Import pagat (€)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      max={Number(facturaDetall.total)}
+                      disabled={pagEstat !== "PARCIAL"}
+                      value={pagImport}
+                      onChange={(e) => setPagImport(e.target.value)}
+                      className="w-full p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-mono disabled:opacity-60"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      Data de pagament
+                    </label>
+                    <input
+                      type="date"
+                      disabled={pagEstat === "PENDENT"}
+                      value={pagData}
+                      onChange={(e) => setPagData(e.target.value)}
+                      className="w-full p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 disabled:opacity-60"
+                    />
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <input
+                    type="text"
+                    value={pagNotes}
+                    onChange={(e) => setPagNotes(e.target.value)}
+                    placeholder="Referència de transferència o observació (opcional)..."
+                    className="flex-1 min-w-[200px] p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                  />
+                  <button
+                    type="submit"
+                    disabled={savingPag}
+                    className="px-4 py-2 rounded-lg bg-primary text-primary-foreground font-semibold hover:opacity-90 disabled:opacity-50"
+                  >
+                    {savingPag ? "Desant..." : "Guardar pagament"}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {loadingDoc && (
+        <div className="fixed inset-0 z-[70] bg-slate-950/30 flex items-center justify-center">
+          <div className="px-4 py-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-semibold shadow-xl">
+            Carregant detall del document...
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -9,6 +9,7 @@ import {
   Lock,
   GitMerge,
   ShieldCheck,
+  Trash2,
 } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import type { ProveidorSummary } from "./ProveidorFitxa360Drawer";
@@ -48,6 +49,7 @@ interface Props {
   altresProveidors?: ProveidorSummary[];
   onClose: () => void;
   onSaved: () => void;
+  onDeleteClick?: (prov: ProveidorSummary) => void;
 }
 
 export default function ProveidorFormModal({
@@ -59,6 +61,7 @@ export default function ProveidorFormModal({
   altresProveidors = [],
   onClose,
   onSaved,
+  onDeleteClick,
 }: Props) {
   const isEnginyer = rolActiu === "ENGINYER";
   const [reviewSubMode, setReviewSubMode] = useState<"validar" | "fusionar">("validar");
@@ -674,40 +677,70 @@ export default function ProveidorFormModal({
         </div>
 
         {/* PEU DEL MODAL */}
-        <div className="px-6 py-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 flex items-center justify-end gap-3">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800"
-          >
-            Cancel·lar
-          </button>
-          <button
-            type="submit"
-            form="proveidor-full-form"
-            disabled={saving}
-            className="px-5 py-2 rounded-xl bg-primary text-primary-foreground text-xs font-semibold shadow-sm hover:opacity-90 disabled:opacity-50 flex items-center gap-1.5"
-          >
-            {mode === "review" && reviewSubMode === "fusionar" ? (
-              <>
-                <GitMerge className="w-4 h-4" />
-                <span>{saving ? "Fusionant..." : "Fusionar i netejar duplicat"}</span>
-              </>
-            ) : (
-              <>
-                <CheckCircle2 className="w-4 h-4" />
+        <div className="px-6 py-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            {mode !== "create" && proveidor && !isEnginyer && onDeleteClick && (
+              <button
+                type="button"
+                disabled={(proveidor.num_factures || 0) > 0}
+                onClick={() => onDeleteClick(proveidor)}
+                title={
+                  (proveidor.num_factures || 0) > 0
+                    ? `No es pot eliminar: té ${proveidor.num_factures} factura(es) registrada(es)`
+                    : "Eliminar aquest proveïdor (i els seus albarans sense factura)"
+                }
+                className={`px-3.5 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                  (proveidor.num_factures || 0) > 0
+                    ? "border-slate-200 dark:border-slate-800 text-slate-400 cursor-not-allowed"
+                    : "border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-950"
+                }`}
+              >
+                <Trash2 className="w-3.5 h-3.5" />
                 <span>
-                  {saving
-                    ? "Desant..."
-                    : mode === "create"
-                    ? "Crear proveïdor"
+                  {(proveidor.num_factures || 0) > 0
+                    ? `No eliminable (${proveidor.num_factures} fact.)`
                     : mode === "review"
-                    ? "Validar i marcar revisat"
-                    : "Desar canvis"}
+                    ? "Descartar i eliminar proveïdor"
+                    : "Eliminar proveïdor"}
                 </span>
-              </>
+              </button>
             )}
-          </button>
+          </div>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              Cancel·lar
+            </button>
+            <button
+              type="submit"
+              form="proveidor-full-form"
+              disabled={saving}
+              className="px-5 py-2 rounded-xl bg-primary text-primary-foreground text-xs font-semibold shadow-sm hover:opacity-90 disabled:opacity-50 flex items-center gap-1.5"
+            >
+              {mode === "review" && reviewSubMode === "fusionar" ? (
+                <>
+                  <GitMerge className="w-4 h-4" />
+                  <span>{saving ? "Fusionant..." : "Fusionar i netejar duplicat"}</span>
+                </>
+              ) : (
+                <>
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>
+                    {saving
+                      ? "Desant..."
+                      : mode === "create"
+                      ? "Crear proveïdor"
+                      : mode === "review"
+                      ? "Validar i marcar revisat"
+                      : "Desar canvis"}
+                  </span>
+                </>
+              )}
+            </button>
+          </div>
         </div>
       </div>
     </div>

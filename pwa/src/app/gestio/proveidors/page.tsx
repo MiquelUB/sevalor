@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useRef, Suspense } from "react";
+import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import {
   Factory,
@@ -21,6 +22,8 @@ import {
   RotateCcw,
   MessageSquare,
   Sparkles,
+  Trash2,
+  ExternalLink,
 } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { useGestio } from "@/lib/gestio-context";
@@ -91,6 +94,10 @@ function GestioProveidorsContent() {
   const [modalSolicitudBecObert, setModalSolicitudBecObert] = useState<boolean>(false);
   const [provSolicitudBec, setProvSolicitudBec] = useState<ProveidorSummary | null>(null);
   const [nouIbanInput, setNouIbanInput] = useState<string>("");
+
+  // Modal confirmació eliminació de proveïdor (només si 0 factures)
+  const [provAEliminar, setProvAEliminar] = useState<ProveidorSummary | null>(null);
+  const [eliminantProv, setEliminantProv] = useState<boolean>(false);
 
   const fetchProveidors = async () => {
     setCarregant(true);
@@ -251,6 +258,24 @@ function GestioProveidorsContent() {
     setFormOpen(true);
   };
 
+  const handleConfirmarEliminacio = async () => {
+    if (!provAEliminar) return;
+    setEliminantProv(true);
+    try {
+      await apiFetch(`/gestio/proveidors/${provAEliminar.id}`, {
+        method: "DELETE",
+      });
+      if (fitxa360Id === provAEliminar.id) setFitxa360Id(null);
+      if (formProv?.id === provAEliminar.id) setFormOpen(false);
+      setProvAEliminar(null);
+      await fetchProveidors();
+    } catch (err: any) {
+      alert(err?.message || "No s'ha pogut eliminar el proveïdor.");
+    } finally {
+      setEliminantProv(false);
+    }
+  };
+
   // Filtres
   const proveidorsFiltrats = proveidors.filter((p) => {
     if (filtreEspecialitat !== "TOTS" && p.especialitat !== filtreEspecialitat) return false;
@@ -292,6 +317,10 @@ function GestioProveidorsContent() {
   const gastoTotalGlobal = proveidors.reduce((acc, p) => acc + (p.gasto_total_eur || 0), 0);
   const pendentPagamentGlobal = proveidors.reduce(
     (acc, p) => acc + (p.pendent_pagament_eur || 0),
+    0
+  );
+  const albaransPendentsGlobal = proveidors.reduce(
+    (acc, p) => acc + (p.albarans_pendents_facturar_eur || 0),
     0
   );
 
@@ -492,12 +521,26 @@ function GestioProveidorsContent() {
               </div>
 
               <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm">
-                <p className="text-xs text-slate-500 dark:text-slate-400">Volum total i pendent pagament</p>
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Volum total i pendent pagament
+                  </p>
+                  <Link
+                    href="/gestio/comptabilitat?tab=PROVEIDORS"
+                    className="text-[10px] font-semibold text-primary hover:underline inline-flex items-center gap-0.5 shrink-0"
+                  >
+                    Comptabilitat
+                    <ExternalLink className="w-2.5 h-2.5" />
+                  </Link>
+                </div>
                 <p className="text-xl font-bold font-mono tabular-nums text-primary mt-1">
                   {fmtEur(gastoTotalGlobal)}
                 </p>
                 <p className="text-[11px] font-mono text-slate-500 mt-0.5">
-                  Pendent pagament: {fmtEur(pendentPagamentGlobal)}
+                  Pendent factures: <strong className={pendentPagamentGlobal > 0 ? "text-amber-600 dark:text-amber-400" : ""}>{fmtEur(pendentPagamentGlobal)}</strong>
+                </p>
+                <p className="text-[10px] font-mono text-slate-400 mt-0.5">
+                  Albarans sense factura: {fmtEur(albaransPendentsGlobal)}
                 </p>
               </div>
             </>
@@ -821,6 +864,26 @@ function GestioProveidorsContent() {
                           >
                             Docs CAE
                           </button>
+                          {!isEnginyer && (
+                            <button
+                              type="button"
+                              disabled={(p.num_factures || 0) > 0}
+                              onClick={() => setProvAEliminar(p)}
+                              title={
+                                (p.num_factures || 0) > 0
+                                  ? `No es pot eliminar: té ${p.num_factures} factura(es) de proveïdor registrada(es)`
+                                  : "Eliminar proveïdor (sense factures registrades)"
+                              }
+                              className={`px-2 py-1 rounded-lg border text-[11px] font-semibold flex items-center gap-1 transition-colors ${
+                                (p.num_factures || 0) > 0
+                                  ? "bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-300 dark:text-slate-600 cursor-not-allowed"
+                                  : "bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 dark:hover:bg-rose-950 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800"
+                              }`}
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              {p.pendent_revisio ? "Descartar" : "Esborrar"}
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -846,6 +909,7 @@ function GestioProveidorsContent() {
           setTrucadaFeta(false);
           setModalBecObert(true);
         }}
+        onDeleteClick={(p) => setProvAEliminar(p)}
       />
 
       {/* MODAL UNIFICAT: ALTA / EDICIÓ COMPLETA / REVISIÓ & FUSIÓ OCR */}
@@ -858,7 +922,76 @@ function GestioProveidorsContent() {
         altresProveidors={proveidors}
         onClose={() => setFormOpen(false)}
         onSaved={fetchProveidors}
+        onDeleteClick={(p) => setProvAEliminar(p)}
       />
+
+      {/* MODAL CONFIRMACIÓ ELIMINACIÓ PROVEÏDOR */}
+      {provAEliminar && (
+        <div
+          className="fixed inset-0 z-[70] bg-slate-950/60 backdrop-blur-[2px] flex items-center justify-center p-4"
+          onClick={() => !eliminantProv && setProvAEliminar(null)}
+        >
+          <div
+            className="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl border border-rose-300 dark:border-rose-800 p-6 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-rose-100 dark:bg-rose-950/70 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                  <Trash2 className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                    Eliminar proveïdor?
+                  </h3>
+                  <p className="text-xs font-mono text-slate-500">
+                    {provAEliminar.codi} · {provAEliminar.rao_social}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={eliminantProv}
+                onClick={() => setProvAEliminar(null)}
+                className="text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 text-xs text-rose-900 dark:text-rose-200 space-y-1.5">
+              <p>
+                Aquest proveïdor no té cap factura comptable registrada (<strong>0 factures</strong>), de manera que es pot eliminar de forma segura.
+              </p>
+              {provAEliminar.num_albarans > 0 && (
+                <p>
+                  També s&apos;eliminaran els seus <strong>{provAEliminar.num_albarans} albarà(ns)</strong> associats i les fitxes del disc sobirà. Els articles del magatzem es mantindran intactes (desvinculats).
+                </p>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={eliminantProv}
+                onClick={() => setProvAEliminar(null)}
+                className="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-300"
+              >
+                Cancel·lar
+              </button>
+              <button
+                type="button"
+                disabled={eliminantProv}
+                onClick={handleConfirmarEliminacio}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {eliminantProv ? "Eliminant..." : "Sí, eliminar proveïdor"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* MODAL AUDITORIA I DESBLOQUEIG BEC (BOSS) */}
       {modalBecObert && provSeleccionatBec && (

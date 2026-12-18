@@ -128,12 +128,43 @@ def _ultims_12_mesos_keys(avui: date) -> List[str]:
     return keys
 
 
+def calcular_import_net_linies_albara(linies: Any) -> float:
+    """Calcula l'import net total d'una llista de línies (MATERIAL i EINA) amb descompte aplicat."""
+    if not isinstance(linies, list):
+        return 0.0
+    total = 0.0
+    for lin in linies:
+        if not isinstance(lin, dict):
+            continue
+        try:
+            qty = float(lin.get("quantitat") or 0.0)
+            raw_preu = lin.get("preu")
+            if raw_preu is None:
+                raw_preu = lin.get("preu_unitari")
+            preu = float(raw_preu or 0.0)
+            dte = float(lin.get("descompte_percent") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if qty <= 0.0 or preu <= 0.0:
+            continue
+        dte_clamped = max(0.0, min(100.0, dte))
+        total += (qty * preu) * (1.0 - (dte_clamped / 100.0))
+    return round(total, 2)
+
+
 async def estimar_imports_albarans(
     db: AsyncSession,
     empresa_id: uuid.UUID,
     albarans: Sequence[AlbaraProveidor],
+    *,
+    json_albarans: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[uuid.UUID, float]:
-    """Retorna l'import de cada albarà: usa `import_total` si > 0 i fallback via MovimentEstoc * PMP."""
+    """Retorna l'import de cada albarà:
+    1) Usa `AlbaraProveidor.import_total` si > 0.
+    2) Si és 0 (p. ex. albarans històrics o amb línies 100% EINA), llegeix les línies del JSON
+       del disc sobirà (`03_magatzem/albarans_compra/*.json`) incloent MATERIAL i EINA.
+    3) Com a últim recurs, calcula via `MovimentEstoc * PMP`.
+    """
     result: Dict[uuid.UUID, float] = {}
     sense_import: List[AlbaraProveidor] = []
     for a in albarans:
@@ -142,13 +173,59 @@ async def estimar_imports_albarans(
             result[a.id] = round(imp, 2)
         else:
             result[a.id] = 0.0
-            if (a.numero_albara or "").strip():
-                sense_import.append(a)
+            sense_import.append(a)
 
     if not sense_import:
         return result
 
-    nums = list({a.numero_albara.strip() for a in sense_import if a.numero_albara})
+    # 2. Recuperar imports reals des dels JSON del disc sobirà (inclou línies EINA i MATERIAL)
+    docs_json = json_albarans
+    if docs_json is None:
+        try:
+            docs_json = await SovereignStorageGateway.llegir_entitats_json(
+                db, empresa_id, "albarans"
+            )
+        except Exception as exc:
+            logger.debug(
+                "No s'han pogut llegir els JSON d'albarans per estimar imports (%s): %s",
+                empresa_id,
+                exc,
+            )
+            docs_json = []
+
+    by_id_json: Dict[str, Dict[str, Any]] = {}
+    by_num_json: Dict[str, Dict[str, Any]] = {}
+    for doc in docs_json or []:
+        if not isinstance(doc, dict):
+            continue
+        doc_id = str(doc.get("id") or "").strip()
+        if doc_id:
+            by_id_json[doc_id] = doc
+        doc_num = str(doc.get("numero_albara") or "").strip().upper()
+        if doc_num:
+            by_num_json[doc_num] = doc
+
+    encara_sense_import: List[AlbaraProveidor] = []
+    for a in sense_import:
+        doc_match = by_id_json.get(str(a.id)) or by_num_json.get((a.numero_albara or "").strip().upper())
+        imp_json = 0.0
+        if doc_match:
+            try:
+                imp_doc = float(doc_match.get("import_total") or 0.0)
+            except (TypeError, ValueError):
+                imp_doc = 0.0
+            imp_linies = calcular_import_net_linies_albara(doc_match.get("linies"))
+            imp_json = round(imp_doc if imp_doc > 0.0 else imp_linies, 2)
+        if imp_json > 0.0:
+            result[a.id] = imp_json
+        elif (a.numero_albara or "").strip():
+            encara_sense_import.append(a)
+
+    if not encara_sense_import:
+        return result
+
+    # 3. Fallback final via MovimentEstoc * PMP per albarans històrics sense JSON
+    nums = list({a.numero_albara.strip() for a in encara_sense_import if a.numero_albara})
     if not nums:
         return result
 
@@ -178,7 +255,7 @@ async def estimar_imports_albarans(
     )
     rows = (await db.execute(stmt)).all()
     by_ref = {str(ref).strip(): round(float(val or 0.0), 2) for ref, val in rows if ref}
-    for a in sense_import:
+    for a in encara_sense_import:
         ref = (a.numero_albara or "").strip()
         if ref in by_ref and by_ref[ref] > 0:
             result[a.id] = by_ref[ref]
@@ -489,6 +566,23 @@ async def construir_payload_sobirana_proveidor(
                 "import_total": imports_alb.get(a.id, 0.0),
             }
             for a in albarans[:30]
+        ],
+        "factures": [
+            {
+                "id": str(f.id),
+                "numero_factura": f.numero_factura,
+                "data_factura": f.data_factura.isoformat() if f.data_factura else None,
+                "data_venciment": f.data_venciment.isoformat() if f.data_venciment else None,
+                "data_pagament_real": f.data_pagament_real.isoformat() if f.data_pagament_real else None,
+                "base_imposable": float(f.base_imposable or 0.0),
+                "quota_iva": float(f.quota_iva or 0.0),
+                "total": float(f.total or 0.0),
+                "import_pagat": float(f.import_pagat or 0.0),
+                "pagada": bool(f.pagada or str(f.estat_pagament or "").upper() == "PAGADA"),
+                "estat_pagament": str(f.estat_pagament or ("PAGADA" if f.pagada else "PENDENT")).upper(),
+                "albara_numero": f.albara_numero,
+            }
+            for f in factures[:30]
         ],
         "devolucions": [
             {

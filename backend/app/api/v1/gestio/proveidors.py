@@ -9,10 +9,10 @@ import filetype
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.db import get_db_with_tenant_context
+from app.core.db import get_db_with_tenant_context, set_tenant_context
 from app.core.security import get_current_user_claims, require_roles
 from app.models.models import (
     AlbaraProveidor,
@@ -27,11 +27,17 @@ from app.models.models import (
     Proveidor,
     RegistreEsdevenimentsSIF,
 )
+from app.schemas.comptabilitat import (
+    FacturaProveidorPagamentRequestDTO,
+    FacturaProveidorResponseDTO,
+)
 from app.services.codis_service import generar_seguent_codi
+from app.services.economic_suite_service import EconomicSuiteService
 from app.services.pressupost_service import parsejar_adreca_fiscal
 from app.services.proveidors_service import (
     calcular_comptabilitat_proveidor,
     calcular_estat_cae_docs,
+    calcular_import_net_linies_albara,
     detectar_camps_incomplets,
     estimar_imports_albarans,
     sincronitzar_fitxa_proveidor_disc,
@@ -147,6 +153,9 @@ class ProveidorResponse(BaseModel):
     gasto_mensual_eur: Optional[float] = None
     gasto_anual_eur: Optional[float] = None
     gasto_total_eur: Optional[float] = None
+    total_facturat_eur: Optional[float] = None
+    total_pagat_eur: Optional[float] = None
+    albarans_pendents_facturar_eur: Optional[float] = None
     pendent_pagament_eur: Optional[float] = None
     total_devolucions_eur: Optional[float] = None
     retencio_salvaguarda_percent: Optional[float] = None
@@ -157,6 +166,7 @@ class ProveidorResponse(BaseModel):
     num_factures: int = 0
     num_devolucions: int = 0
     num_notes: int = 0
+    pot_eliminar: bool = False
 
 
 class ValidarRevisioRequest(BaseModel):
@@ -275,6 +285,11 @@ def _serialitzar_proveidor_item(
     gasto_mensual = None if is_enginyer else (compt.get("gasto_mensual_eur", 0.0) if compt else 0.0)
     gasto_anual = None if is_enginyer else (compt.get("gasto_anual_eur", 0.0) if compt else 0.0)
     gasto_total = None if is_enginyer else (compt.get("gasto_total_eur", 0.0) if compt else 0.0)
+    total_facturat = None if is_enginyer else (compt.get("total_facturat_eur", 0.0) if compt else 0.0)
+    total_pagat = None if is_enginyer else (compt.get("total_pagat_eur", 0.0) if compt else 0.0)
+    albarans_pend_eur = (
+        None if is_enginyer else (compt.get("albarans_pendents_facturar_eur", 0.0) if compt else 0.0)
+    )
     pendent_pag = None if is_enginyer else (compt.get("pendent_pagament_eur", 0.0) if compt else 0.0)
     tot_dev = None if is_enginyer else (compt.get("total_devolucions_eur", 0.0) if compt else 0.0)
 
@@ -320,6 +335,9 @@ def _serialitzar_proveidor_item(
         "gasto_mensual_eur": gasto_mensual,
         "gasto_anual_eur": gasto_anual,
         "gasto_total_eur": gasto_total,
+        "total_facturat_eur": total_facturat,
+        "total_pagat_eur": total_pagat,
+        "albarans_pendents_facturar_eur": albarans_pend_eur,
         "pendent_pagament_eur": pendent_pag,
         "total_devolucions_eur": tot_dev,
         "retencio_salvaguarda_percent": None if is_enginyer else retencio_eff,
@@ -334,6 +352,7 @@ def _serialitzar_proveidor_item(
         "num_factures": 0 if is_enginyer else num_factures,
         "num_devolucions": num_devolucions,
         "num_notes": num_notes,
+        "pot_eliminar": (not is_enginyer) and (num_factures == 0),
     }
 
 
@@ -769,13 +788,30 @@ async def obtenir_fitxa_360_proveidor(
                     "numero_factura": f.numero_factura,
                     "data_factura": f.data_factura.isoformat() if f.data_factura else None,
                     "data_venciment": f.data_venciment.isoformat() if f.data_venciment else None,
+                    "data_pagament_real": f.data_pagament_real.isoformat() if f.data_pagament_real else None,
                     "base_imposable": float(f.base_imposable or 0.0),
                     "quota_iva": float(f.quota_iva or 0.0),
                     "total": float(f.total or 0.0),
-                    "import_pagat": float(f.import_pagat or 0.0),
-                    "pagada": bool(f.pagada),
+                    "import_pagat": float(
+                        max(float(f.import_pagat or 0.0), float(f.total or 0.0))
+                        if (f.pagada or str(f.estat_pagament or "").upper() == "PAGADA")
+                        else float(f.import_pagat or 0.0)
+                    ),
+                    "import_pendent": round(
+                        max(
+                            0.0,
+                            float(f.total or 0.0)
+                            - (
+                                max(float(f.import_pagat or 0.0), float(f.total or 0.0))
+                                if (f.pagada or str(f.estat_pagament or "").upper() == "PAGADA")
+                                else float(f.import_pagat or 0.0)
+                            ),
+                        ),
+                        2,
+                    ),
+                    "pagada": bool(f.pagada or str(f.estat_pagament or "").upper() == "PAGADA"),
                     "estat": f.estat,
-                    "estat_pagament": f.estat_pagament,
+                    "estat_pagament": str(f.estat_pagament or ("PAGADA" if f.pagada else "PENDENT")).upper(),
                     "estat_conciliacio": f.estat_conciliacio,
                     "albara_numero": f.albara_numero,
                     "vencuda": bool(
@@ -2162,3 +2198,401 @@ async def ocr_proveidor_draft(
     if rol == "ENGINYER":
         resultat["iban"] = None
     return resultat
+
+
+# ---------------------------------------------------------------------------
+# Eliminació controlada de Proveïdor (només si 0 factures emeses/registrades)
+# ---------------------------------------------------------------------------
+
+
+@router.delete(
+    "/{proveidor_id}",
+    dependencies=[Depends(require_roles(["BOSS", "SECRETARIA"]))],
+)
+async def eliminar_proveidor(
+    request: Request,
+    proveidor_id: uuid.UUID,
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+) -> Dict[str, Any]:
+    """Elimina un proveïdor (i els seus albarans/notes/devolucions/CAE) NOMÉS si no té cap factura registrada.
+
+    Si el proveïdor té >= 1 `FacturaProveidor`, bloqueja l'eliminació amb HTTP 409 Conflict per
+    integritat fiscal i comptable. Si només té albarans (o 0 documents), permet esborrar-lo i
+    neteja també les fitxes del disc sobirà de l'empresa.
+    """
+    emp_uuid = _resolve_emp_uuid(request, claims)
+    rol = str(claims.get("rol", "BOSS")).upper()
+
+    prov = (
+        await db.execute(
+            select(Proveidor).where(
+                Proveidor.id == proveidor_id,
+                Proveidor.empresa_id == emp_uuid,
+            )
+        )
+    ).scalars().first()
+    if not prov:
+        raise HTTPException(status_code=404, detail="Proveïdor no trobat")
+
+    num_factures = int(
+        (
+            await db.execute(
+                select(func.count(FacturaProveidor.id)).where(
+                    FacturaProveidor.empresa_id == emp_uuid,
+                    FacturaProveidor.proveidor_id == prov.id,
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    if num_factures > 0:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"No es pot esborrar el proveïdor «{prov.rao_social}»: "
+                f"té {num_factures} factura(es) de proveïdor registrada(es) amb impacte comptable."
+            ),
+        )
+
+    # Recollir recursos del disc sobirà per netejar-los després del commit
+    albarans_rows = (
+        await db.execute(
+            select(AlbaraProveidor).where(
+                AlbaraProveidor.empresa_id == emp_uuid,
+                AlbaraProveidor.proveidor_id == prov.id,
+            )
+        )
+    ).scalars().all()
+    albara_ids = [str(a.id) for a in albarans_rows]
+
+    cae_rows = (
+        await db.execute(
+            select(DocumentCAERC).where(
+                DocumentCAERC.empresa_id == emp_uuid,
+                DocumentCAERC.proveidor_id == prov.id,
+            )
+        )
+    ).scalars().all()
+    cae_paths = [d.fitxer_path for d in cae_rows if d.fitxer_path]
+
+    rao_social_eliminada = prov.rao_social
+
+    # Desvincular articles del proveïdor (SET NULL) abans d'eliminar
+    await db.execute(
+        update(Article)
+        .where(Article.empresa_id == emp_uuid, Article.proveidor_id == prov.id)
+        .values(proveidor_id=None)
+    )
+
+    # Eliminar entitats dependents i el proveïdor
+    await db.execute(
+        delete(DevolucioProveidor).where(
+            DevolucioProveidor.empresa_id == emp_uuid,
+            DevolucioProveidor.proveidor_id == prov.id,
+        )
+    )
+    await db.execute(
+        delete(NotaProveidor).where(
+            NotaProveidor.empresa_id == emp_uuid,
+            NotaProveidor.proveidor_id == prov.id,
+        )
+    )
+    await db.execute(
+        delete(DocumentCAERC).where(
+            DocumentCAERC.empresa_id == emp_uuid,
+            DocumentCAERC.proveidor_id == prov.id,
+        )
+    )
+    await db.execute(
+        delete(AlbaraProveidor).where(
+            AlbaraProveidor.empresa_id == emp_uuid,
+            AlbaraProveidor.proveidor_id == prov.id,
+        )
+    )
+    await db.delete(prov)
+    await db.commit()
+
+    # Neteja al disc sobirà de l'empresa via WSS
+    try:
+        await set_tenant_context(db, str(emp_uuid), role=rol)
+        await SovereignStorageGateway.esborrar_entitat_json(db, emp_uuid, "proveidors", str(proveidor_id))
+        await SovereignStorageGateway.esborrar_entitat_json(
+            db, emp_uuid, "proveidors", f"bec_pend_{proveidor_id}"
+        )
+        for aid in albara_ids:
+            await SovereignStorageGateway.esborrar_entitat_json(db, emp_uuid, "albarans", aid)
+        for cpath in cae_paths:
+            await SovereignStorageGateway.esborrar_fitxer_binari(db, emp_uuid, cpath)
+    except Exception as exc:
+        logger.warning("No s'ha pogut netejar disc sobirà en eliminar proveïdor %s: %s", proveidor_id, exc)
+
+    return {
+        "estat": "ELIMINAT",
+        "id": str(proveidor_id),
+        "rao_social": rao_social_eliminada,
+        "albarans_eliminats": len(albara_ids),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Consulta detallada d'Albarans i Factures de Proveïdor des de Fitxa 360°
+# ---------------------------------------------------------------------------
+
+
+@router.get("/{proveidor_id}/albarans/{albara_id}")
+async def obtenir_detall_albara_proveidor(
+    request: Request,
+    proveidor_id: uuid.UUID,
+    albara_id: uuid.UUID,
+    claims: Dict[str, Any] = Depends(require_roles(["BOSS", "SECRETARIA", "ENGINYER"])),
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+) -> Dict[str, Any]:
+    """Retorna el detall complet d'un albarà de proveïdor (capçalera, línies MATERIAL/EINA, import i factura vinculada)."""
+    emp_uuid = _resolve_emp_uuid(request, claims)
+    rol = str(claims.get("rol", "")).upper()
+    is_enginyer = rol == "ENGINYER"
+
+    prov = (
+        await db.execute(
+            select(Proveidor).where(
+                Proveidor.id == proveidor_id,
+                Proveidor.empresa_id == emp_uuid,
+            )
+        )
+    ).scalars().first()
+    if not prov:
+        raise HTTPException(status_code=404, detail="Proveïdor no trobat")
+
+    albara = (
+        await db.execute(
+            select(AlbaraProveidor).where(
+                AlbaraProveidor.id == albara_id,
+                AlbaraProveidor.proveidor_id == proveidor_id,
+                AlbaraProveidor.empresa_id == emp_uuid,
+            )
+        )
+    ).scalars().first()
+    if not albara:
+        raise HTTPException(status_code=404, detail="Albarà no trobat per a aquest proveïdor")
+
+    # Carregar línies del disc sobirà (inclou MATERIAL i EINA)
+    doc_json: Optional[Dict[str, Any]] = None
+    try:
+        docs_alb = await SovereignStorageGateway.llegir_entitats_json(db, emp_uuid, "albarans")
+        doc_json = next(
+            (
+                d
+                for d in docs_alb
+                if isinstance(d, dict)
+                and (
+                    str(d.get("id") or "") == str(albara.id)
+                    or (
+                        albara.numero_albara
+                        and str(d.get("numero_albara") or "").strip().upper()
+                        == albara.numero_albara.strip().upper()
+                    )
+                )
+            ),
+            None,
+        )
+    except Exception:
+        doc_json = None
+
+    linies_out: List[Dict[str, Any]] = []
+    if doc_json and isinstance(doc_json.get("linies"), list) and doc_json["linies"]:
+        for lin in doc_json["linies"]:
+            if not isinstance(lin, dict):
+                continue
+            qty = float(lin.get("quantitat") or 0.0)
+            raw_preu = lin.get("preu")
+            if raw_preu is None:
+                raw_preu = lin.get("preu_unitari")
+            preu = float(raw_preu or 0.0)
+            dte = max(0.0, min(100.0, float(lin.get("descompte_percent") or 0.0)))
+            imp_net = round((qty * preu) * (1.0 - dte / 100.0), 2)
+            linies_out.append(
+                {
+                    "referencia": str(lin.get("referencia") or "").strip() or None,
+                    "nom": str(lin.get("nom") or "Article").strip(),
+                    "tipus": str(lin.get("tipus") or "MATERIAL").upper(),
+                    "quantitat": qty,
+                    "preu_unitari": None if is_enginyer else round(preu, 2),
+                    "descompte_percent": None if is_enginyer else round(dte, 2),
+                    "import_net": None if is_enginyer else imp_net,
+                }
+            )
+    elif albara.numero_albara:
+        # Fallback: reconstruir línies des de MovimentEstoc
+        rows_mov = (
+            await db.execute(
+                select(MovimentEstoc, Article)
+                .join(Article, MovimentEstoc.article_id == Article.id)
+                .where(
+                    MovimentEstoc.empresa_id == emp_uuid,
+                    MovimentEstoc.tipus_moviment == "ENTRADA",
+                    MovimentEstoc.referencia_document == albara.numero_albara,
+                )
+            )
+        ).all()
+        for mov, art in rows_mov:
+            qty = float(mov.quantitat or 0.0)
+            preu = float(art.preu_cost_ultim or art.pmp_actual or art.preu_cost or 0.0)
+            linies_out.append(
+                {
+                    "referencia": art.referencia_inventari,
+                    "nom": art.nom,
+                    "tipus": "MATERIAL",
+                    "quantitat": qty,
+                    "preu_unitari": None if is_enginyer else round(preu, 2),
+                    "descompte_percent": None if is_enginyer else 0.0,
+                    "import_net": None if is_enginyer else round(qty * preu, 2),
+                }
+            )
+
+    import_total_real = float(albara.import_total or 0.0)
+    if import_total_real <= 0.0 and doc_json:
+        import_total_real = float(doc_json.get("import_total") or 0.0) or calcular_import_net_linies_albara(
+            doc_json.get("linies")
+        )
+    if import_total_real <= 0.0 and linies_out and not is_enginyer:
+        import_total_real = round(sum(float(lin.get("import_net") or 0.0) for lin in linies_out), 2)
+
+    factura_vinc_id: Optional[str] = None
+    factura_vinc_num: Optional[str] = None
+    if not is_enginyer and albara.numero_albara:
+        facs = (
+            await db.execute(
+                select(FacturaProveidor).where(
+                    FacturaProveidor.empresa_id == emp_uuid,
+                    FacturaProveidor.proveidor_id == prov.id,
+                )
+            )
+        ).scalars().all()
+        num_up = albara.numero_albara.strip().upper()
+        for f in facs:
+            toks = [t.strip().upper() for t in (f.albara_numero or "").replace(";", ",").split(",") if t.strip()]
+            if num_up in toks:
+                factura_vinc_id = str(f.id)
+                factura_vinc_num = f.numero_factura
+                break
+
+    return {
+        "id": str(albara.id),
+        "proveidor_id": str(prov.id),
+        "proveidor_nom": prov.rao_social,
+        "proveidor_nif": prov.nif,
+        "numero_albara": albara.numero_albara,
+        "data_albara": albara.data_albara.isoformat() if albara.data_albara else None,
+        "estat": albara.estat,
+        "import_total": None if is_enginyer else round(import_total_real, 2),
+        "notes": albara.notes,
+        "facturat": factura_vinc_num is not None,
+        "factura_id": None if is_enginyer else factura_vinc_id,
+        "factura_numero": None if is_enginyer else factura_vinc_num,
+        "es_pagable": False,
+        "avis_comptable": "Els albarans no es paguen directament; passen a pagament quan s'emet i vincula la factura del proveïdor.",
+        "linies": linies_out,
+    }
+
+
+@router.get(
+    "/{proveidor_id}/factures/{factura_id}",
+    response_model=FacturaProveidorResponseDTO,
+    dependencies=[Depends(require_roles(["BOSS", "SECRETARIA"]))],
+)
+async def obtenir_detall_factura_proveidor(
+    request: Request,
+    proveidor_id: uuid.UUID,
+    factura_id: uuid.UUID,
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+) -> FacturaProveidorResponseDTO:
+    """Retorna el detall complet d'una factura de proveïdor (línies, imports, pagament i albarans vinculats). Només BOSS/SECRETARIA."""
+    emp_uuid = _resolve_emp_uuid(request, claims)
+
+    row = (
+        await db.execute(
+            select(FacturaProveidor, Proveidor)
+            .join(Proveidor, FacturaProveidor.proveidor_id == Proveidor.id)
+            .where(
+                FacturaProveidor.id == factura_id,
+                FacturaProveidor.proveidor_id == proveidor_id,
+                FacturaProveidor.empresa_id == emp_uuid,
+            )
+        )
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Factura de proveïdor no trobada")
+    factura, prov = row
+    linies = await EconomicSuiteService.carregar_linies_factura_proveidor(db, emp_uuid, factura)
+    return EconomicSuiteService._serialitzar_factura_proveidor_dto(factura, prov, linies)
+
+
+@router.get(
+    "/{proveidor_id}/factures/{factura_id}/pdf",
+    dependencies=[Depends(require_roles(["BOSS", "SECRETARIA"]))],
+)
+async def descarregar_pdf_factura_proveidor(
+    request: Request,
+    proveidor_id: uuid.UUID,
+    factura_id: uuid.UUID,
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+) -> Response:
+    """Descarrega el PDF adjunt d'una factura de proveïdor des del disc sobirà (si existeix)."""
+    emp_uuid = _resolve_emp_uuid(request, claims)
+    factura = (
+        await db.execute(
+            select(FacturaProveidor).where(
+                FacturaProveidor.id == factura_id,
+                FacturaProveidor.proveidor_id == proveidor_id,
+                FacturaProveidor.empresa_id == emp_uuid,
+            )
+        )
+    ).scalars().first()
+    if not factura:
+        raise HTTPException(status_code=404, detail="Factura de proveïdor no trobada")
+    if not factura.fitxer_pdf_path:
+        raise HTTPException(status_code=404, detail="Aquesta factura no té cap PDF adjunt")
+
+    return await SovereignStorageGateway.servir_fitxer(
+        db,
+        emp_uuid,
+        factura.fitxer_pdf_path,
+        media_type="application/pdf",
+        disposition="inline",
+    )
+
+
+@router.patch(
+    "/{proveidor_id}/factures/{factura_id}/pagament",
+    response_model=FacturaProveidorResponseDTO,
+    dependencies=[Depends(require_roles(["BOSS", "SECRETARIA"]))],
+)
+async def registrar_pagament_factura_des_de_proveidor(
+    request: Request,
+    proveidor_id: uuid.UUID,
+    factura_id: uuid.UUID,
+    payload: FacturaProveidorPagamentRequestDTO,
+    claims: Dict[str, Any] = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_db_with_tenant_context),
+) -> FacturaProveidorResponseDTO:
+    """Marca una factura de proveïdor com a PAGADA, PARCIAL o PENDENT des de la Fitxa 360° del proveïdor."""
+    emp_uuid = _resolve_emp_uuid(request, claims)
+    rol = str(claims.get("rol", "BOSS")).upper()
+    raw_uid = claims.get("sub") or claims.get("user_id")
+    try:
+        usuari_id = uuid.UUID(str(raw_uid))
+    except Exception:
+        usuari_id = uuid.uuid4()
+
+    return await EconomicSuiteService.registrar_pagament_factura_proveidor(
+        db=db,
+        empresa_id=emp_uuid,
+        usuari_id=usuari_id,
+        factura_id=factura_id,
+        payload=payload,
+        proveidor_id=proveidor_id,
+        rol=rol,
+    )

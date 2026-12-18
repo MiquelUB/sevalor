@@ -1,6 +1,6 @@
 import logging
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -27,6 +27,7 @@ from app.models.models import (  # noqa: E402
     Empresa,
     EstocMagatzem,
     FacturaProveidor,
+    FacturaProveidorLinia,
     FullaPicking,
     LiniaPicking,
     Magatzem,
@@ -1309,6 +1310,22 @@ async def processar_document_ocr(
             linies_factura=ocr_result.get("linies") or [],
         )
 
+    linies_ocr = ocr_result.get("linies") or []
+    linies_valides_ocr = [
+        lin
+        for lin in linies_ocr
+        if isinstance(lin, dict)
+        and (str(lin.get("nom") or "").strip() or str(lin.get("referencia") or "").strip())
+        and float(lin.get("quantitat") or 0.0) > 0.0
+    ]
+    dades_insuficients = len(linies_valides_ocr) == 0
+    avis_lectura = (
+        "Dades insuficients: l'OCR no ha pogut llegir cap línia d'article d'aquest document. "
+        "No es crearà cap proveïdor ni albarà fins que afegeixis línies vàlides o pugis un document llegible."
+        if dades_insuficients
+        else None
+    )
+
     # Retorna l'estructura estandarditzada per a la interfície
     return {
         "task_id": "ocr-" + str(uuid.uuid4())[:8],
@@ -1339,7 +1356,9 @@ async def processar_document_ocr(
         ),
         "tipus_document": tipus_doc,
         "data_document": data_doc_str,
-        "linies": ocr_result.get("linies") or [],
+        "linies": linies_ocr,
+        "dades_insuficients": dades_insuficients,
+        "avis_lectura": avis_lectura,
         "ocr_meta": ocr_result.get("ocr_meta"),
     }
 
@@ -1374,6 +1393,28 @@ async def conciliar_factura_preview(
         numero_albarans_vinculats=payload.numero_albarans_vinculats,
         linies_factura=[lin.model_dump() for lin in payload.linies],
     )
+
+
+def _validar_dades_suficients_document_ocr(payload: ConfirmarDocumentRequest) -> List[LiniaOcr]:
+    """Impedeix crear proveïdors o documents quan l'albarà/factura no s'ha llegit o no té línies vàlides."""
+    if not (payload.numero_document or "").strip():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Dades insuficients: manca el número de document. No s'ha creat el proveïdor ni l'albarà.",
+        )
+
+    linies_valides = [
+        lin
+        for lin in (payload.linies or [])
+        if ((lin.nom or "").strip() or (lin.referencia or "").strip())
+        and float(lin.quantitat or 0.0) > 0.0
+    ]
+    if not linies_valides:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Dades insuficients: l'albarà no s'ha pogut llegir o no conté cap línia d'article vàlida. No s'ha creat el proveïdor ni el document.",
+        )
+    return linies_valides
 
 
 async def _resoldre_o_crear_proveidor_albara(
@@ -1693,6 +1734,10 @@ async def confirmar_document(
     empresa_id = valida_uuid(str(raw_emp))
     rol_usuari = str(claims.get("rol") or "BOSS").upper()
 
+    # 0. Validar dades suficients ABANS de crear cap proveïdor o document
+    linies_valides = _validar_dades_suficients_document_ocr(payload)
+    payload.linies = linies_valides
+
     # 1. Buscar o crear Proveïdor dins del tenant (per NIF o nom)
     prov = await _resoldre_o_crear_proveidor_albara(db, empresa_id, payload.proveidor)
 
@@ -1771,30 +1816,66 @@ async def confirmar_document(
                 status_code=400, detail="Aquesta factura ja ha estat registrada prèviament."
             )
 
+        dies_pag = int(prov.dies_pagament if prov.dies_pagament is not None else 30)
+        data_venc = payload.data_document + timedelta(days=max(0, dies_pag))
+
         factura = FacturaProveidor(
             empresa_id=empresa_id,
             proveidor_id=prov.id,
             numero_factura=payload.numero_document,
             data_factura=payload.data_document,
-            base_imposable=base_imposable,
-            quota_iva=quota_iva,
-            total=base_imposable + quota_iva,
+            data_venciment=data_venc,
+            base_imposable=round(base_imposable, 2),
+            quota_iva=round(quota_iva, 2),
+            total=round(base_imposable + quota_iva, 2),
             albara_numero=",".join(payload.numero_albarans_vinculats),
+            estat="VALIDADA",
+            estat_conciliacio="CONCILIADA",
+            es_recc_passiu_4729=bool(prov.es_recc),
+            pagada=False,
+            estat_pagament="PENDENT",
+            import_pagat=0.0,
         )
         db.add(factura)
+        await db.flush()
+
+        for lin in payload.linies:
+            art_match = None
+            if (lin.referencia or "").strip():
+                art_match = (
+                    await db.execute(
+                        select(Article.id).where(
+                            Article.empresa_id == empresa_id,
+                            Article.referencia_inventari == lin.referencia.strip(),
+                        )
+                    )
+                ).scalar_one_or_none()
+            if art_match is None and (lin.nom or "").strip():
+                art_match = (
+                    await db.execute(
+                        select(Article.id).where(
+                            Article.empresa_id == empresa_id,
+                            func.lower(Article.nom) == lin.nom.strip().lower(),
+                        )
+                    )
+                ).scalar_one_or_none()
+            db.add(
+                FacturaProveidorLinia(
+                    empresa_id=empresa_id,
+                    factura_id=factura.id,
+                    article_id=art_match,
+                    quantitat=float(lin.quantitat or 0.0),
+                    preu_unitari=float(lin.preu or 0.0),
+                )
+            )
+
         await db.commit()
 
         try:
+            from app.core.db import set_tenant_context
             from app.services.proveidors_service import sincronitzar_fitxa_proveidor_disc
 
-            ruta_sync = await sincronitzar_fitxa_proveidor_disc(
-                db=db,
-                empresa_id=empresa_id,
-                prov=prov,
-                rol=rol_usuari,
-            )
-            if ruta_sync:
-                ruta_sobirana_proveidor = ruta_sync
+            await set_tenant_context(db, str(empresa_id), role=rol_usuari)
             await SovereignStorageGateway.desar_entitat_json(
                 db=db,
                 empresa_id=empresa_id,
@@ -1804,14 +1885,28 @@ async def confirmar_document(
                     "id": str(factura.id),
                     "proveidor_id": str(prov.id),
                     "proveidor_nom": prov.rao_social,
+                    "proveidor_nif": prov.nif,
                     "numero_factura": factura.numero_factura,
                     "data_factura": factura.data_factura.isoformat(),
+                    "data_venciment": data_venc.isoformat(),
                     "base_imposable": float(factura.base_imposable),
                     "quota_iva": float(factura.quota_iva),
                     "total": float(factura.total),
+                    "import_pagat": 0.0,
+                    "pagada": False,
+                    "estat_pagament": "PENDENT",
                     "albarans": payload.numero_albarans_vinculats,
+                    "linies": [lin.model_dump() for lin in payload.linies],
                 },
             )
+            ruta_sync = await sincronitzar_fitxa_proveidor_disc(
+                db=db,
+                empresa_id=empresa_id,
+                prov=prov,
+                rol=rol_usuari,
+            )
+            if ruta_sync:
+                ruta_sobirana_proveidor = ruta_sync
             if not str(ruta_sobirana_proveidor).startswith("transit://"):
                 await SovereignStorageGateway.drenar_cua_transit_empresa(db, empresa_id)
         except Exception as exc:
@@ -1991,6 +2086,10 @@ async def desar_albara_pendent_auditoria(
     if not raw_emp or raw_emp in ("undefined", "null", "None"):
         raise HTTPException(status_code=401, detail="No identificat")
     empresa_id = valida_uuid(str(raw_emp))
+
+    # Validar dades suficients ABANS de crear el proveïdor o l'albarà pendent
+    linies_valides = _validar_dades_suficients_document_ocr(payload)
+    payload.linies = linies_valides
 
     prov = await _resoldre_o_crear_proveidor_albara(db, empresa_id, payload.proveidor)
 
@@ -2247,11 +2346,22 @@ async def consolidar_albara_pendent(
             linies=linies_aplicar,
         )
 
+    import_total_consolidat = round(
+        sum(
+            (float(lin.quantitat or 0.0) * float(lin.preu or 0.0))
+            * (1.0 - (max(0.0, min(100.0, float(lin.descompte_percent or 0.0))) / 100.0))
+            for lin in linies_aplicar
+        ),
+        2,
+    )
+    if import_total_consolidat > 0.0:
+        albara.import_total = import_total_consolidat
     albara.estat = "CONSOLIDAT"
     await db.commit()
 
     try:
         from app.core.db import set_tenant_context
+        from app.services.proveidors_service import sincronitzar_fitxa_proveidor_disc
 
         await set_tenant_context(db, str(emp_uuid), role=rol_usuari)
         await SovereignStorageGateway.desar_entitat_json(
@@ -2271,11 +2381,18 @@ async def consolidar_albara_pendent(
                 "numero_albara": albara.numero_albara,
                 "data_albara": albara.data_albara.isoformat(),
                 "estat": "CONSOLIDAT",
+                "import_total": float(albara.import_total or import_total_consolidat or 0.0),
                 "linies": [lin.model_dump() for lin in linies_aplicar],
             },
         )
         for art_afectat in articles_afectats:
             await _sync_article_disc(db, emp_uuid, art_afectat)
+        await sincronitzar_fitxa_proveidor_disc(
+            db=db,
+            empresa_id=emp_uuid,
+            prov=prov,
+            rol=rol_usuari,
+        )
     except Exception as exc:
         logger.warning("No s'ha pogut sincronitzar consolidació d'albarà %s: %s", albara.id, exc)
 

@@ -172,6 +172,50 @@ class FacturaCobramentRequestDTO(BaseModel):
     notes: Optional[str] = Field(default=None, max_length=500)
 
 
+class FacturaProveidorPagamentRequestDTO(BaseModel):
+    estat_pagament: str = Field(..., pattern="^(PAGADA|PARCIAL|PENDENT)$")
+    import_pagat: Optional[Decimal] = Field(default=None, ge=Decimal("0.00"))
+    data_pagament_real: Optional[date] = None
+    notes: Optional[str] = Field(default=None, max_length=500)
+
+
+class FacturaProveidorLiniaDTO(BaseModel):
+    referencia: Optional[str] = None
+    nom: str
+    tipus: str = "MATERIAL"
+    quantitat: Decimal = Decimal("0.00")
+    preu_unitari: Decimal = Decimal("0.00")
+    descompte_percent: Decimal = Decimal("0.00")
+    import_net: Decimal = Decimal("0.00")
+
+
+class FacturaProveidorResponseDTO(BaseModel):
+    id: uuid.UUID
+    proveidor_id: uuid.UUID
+    proveidor_codi: Optional[str] = None
+    proveidor_nom: str
+    proveidor_nif: Optional[str] = None
+    numero_factura: str
+    data_factura: date
+    data_venciment: Optional[date] = None
+    data_pagament_real: Optional[date] = None
+    base_imposable: Decimal
+    quota_iva: Decimal
+    total: Decimal
+    import_pagat: Decimal
+    import_pendent: Decimal
+    pagada: bool
+    estat: str
+    estat_pagament: str
+    estat_conciliacio: str
+    es_recc_passiu_4729: bool = False
+    albara_numero: Optional[str] = None
+    albarans_vinculats: List[str] = Field(default_factory=list)
+    te_pdf: bool = False
+    vencuda: bool = False
+    linies: List[FacturaProveidorLiniaDTO] = Field(default_factory=list)
+
+
 # --- DTOs DE LES 6 MILLORES I SUITE ECONÒMICA ---
 class WIPItemDTO(BaseModel):
     ordre_treball_id: uuid.UUID
@@ -423,3 +467,10 @@ class DashboardEconomicResponseDTO(BaseModel):
     waterfall_mensual: Dict[str, Decimal]
     evolucio_12m: List[Dict[str, object]]
     marges_per_vertical: List[Dict[str, object]]
+
+    # Bloc F: Compres i Pagaments a Proveïdors (només factures són pagables; albarans pendents de facturar)
+    compres_proveidors_facturades_eur: Decimal = Decimal("0.00")
+    pagat_proveidors_eur: Decimal = Decimal("0.00")
+    pendent_pagament_proveidors_eur: Decimal = Decimal("0.00")
+    albarans_pendents_facturar_eur: Decimal = Decimal("0.00")
+    num_factures_proveidors_pendents: int = 0

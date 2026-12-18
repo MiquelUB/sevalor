@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.contractes import ContracteManteniment, RevisionsContracte
 from app.models.models import (
+    AlbaraProveidor,
     ApuntBancariNorma43,
     Article,
     Client,
@@ -23,12 +24,14 @@ from app.models.models import (
     FacturaCapcalera,
     FacturaLinia,
     FacturaProveidor,
+    FacturaProveidorLinia,
     FullaPicking,
     LiniaPicking,
     MantenimentVehicle,
     OrdreTreball,
     OrdreTreballTramTemps,
     OutboxEnviamentAEAT,
+    Proveidor,
     RegistreEsdevenimentsSIF,
     RegistreJornadaLaboral,
     RetencioGarantia,
@@ -49,6 +52,9 @@ from app.schemas.comptabilitat import (
     FacturaCobramentRequestDTO,
     FacturaEmissioCreateDTO,
     FacturaLiniaCreateDTO,
+    FacturaProveidorLiniaDTO,
+    FacturaProveidorPagamentRequestDTO,
+    FacturaProveidorResponseDTO,
     Norma43MovimentDTO,
     OperariCostEfectiuDTO,
     PrefacturaEmetreDTO,
@@ -1624,6 +1630,382 @@ class EconomicSuiteService:
         await db.commit()
         return factura
 
+    # --- COMPTABILITAT I PAGAMENTS DE FACTURES DE PROVEÏDORS ---
+    @classmethod
+    def _serialitzar_factura_proveidor_dto(
+        cls,
+        fp: FacturaProveidor,
+        prov: Optional[Proveidor],
+        linies: List[FacturaProveidorLiniaDTO],
+        avui: Optional[date] = None,
+    ) -> FacturaProveidorResponseDTO:
+        ref = avui or date.today()
+        total_dec = q2(Decimal(str(fp.total or 0)))
+        pagat_raw = q2(Decimal(str(fp.import_pagat or 0)))
+        estat_pag = str(fp.estat_pagament or ("PAGADA" if fp.pagada else "PENDENT")).upper()
+        pagada_bool = bool(fp.pagada or estat_pag == "PAGADA")
+        if pagada_bool:
+            pagat_dec = max(pagat_raw, total_dec)
+            estat_pag = "PAGADA"
+        else:
+            pagat_dec = pagat_raw
+            if pagat_dec > Decimal("0.00") and pagat_dec < total_dec:
+                estat_pag = "PARCIAL"
+            elif pagat_dec >= total_dec and total_dec > Decimal("0.00"):
+                pagada_bool = True
+                estat_pag = "PAGADA"
+            else:
+                estat_pag = "PENDENT"
+        pendent_dec = max(Decimal("0.00"), q2(total_dec - pagat_dec))
+        vencuda = bool(pendent_dec > Decimal("0.01") and fp.data_venciment and fp.data_venciment < ref)
+        albarans_list = [
+            tok.strip()
+            for tok in (fp.albara_numero or "").replace(";", ",").split(",")
+            if tok.strip()
+        ]
+        return FacturaProveidorResponseDTO(
+            id=fp.id,
+            proveidor_id=fp.proveidor_id,
+            proveidor_codi=prov.codi if prov else None,
+            proveidor_nom=prov.rao_social if prov else "Proveïdor",
+            proveidor_nif=prov.nif if prov else None,
+            numero_factura=fp.numero_factura,
+            data_factura=fp.data_factura,
+            data_venciment=fp.data_venciment,
+            data_pagament_real=fp.data_pagament_real,
+            base_imposable=q2(Decimal(str(fp.base_imposable or 0))),
+            quota_iva=q2(Decimal(str(fp.quota_iva or 0))),
+            total=total_dec,
+            import_pagat=pagat_dec,
+            import_pendent=pendent_dec,
+            pagada=pagada_bool,
+            estat=fp.estat or "VALIDADA",
+            estat_pagament=estat_pag,
+            estat_conciliacio=fp.estat_conciliacio or "PENDENT",
+            es_recc_passiu_4729=bool(fp.es_recc_passiu_4729),
+            albara_numero=fp.albara_numero,
+            albarans_vinculats=albarans_list,
+            te_pdf=bool(fp.fitxer_pdf_path),
+            vencuda=vencuda,
+            linies=linies,
+        )
+
+    @classmethod
+    async def carregar_linies_factura_proveidor(
+        cls,
+        db: AsyncSession,
+        empresa_id: uuid.UUID,
+        factura: FacturaProveidor,
+        *,
+        json_factures_map: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> List[FacturaProveidorLiniaDTO]:
+        """Obté les línies d'una factura de proveïdor (disc sobirà JSON -> FacturaProveidorLinia -> albarans vinculats)."""
+        linies_out: List[FacturaProveidorLiniaDTO] = []
+
+        # 1. JSON del disc sobirà (preserva referència, nom, tipus MATERIAL/EINA i descompte)
+        doc_json: Optional[Dict[str, Any]] = None
+        if json_factures_map is not None:
+            doc_json = json_factures_map.get(str(factura.id))
+        else:
+            try:
+                docs = await SovereignStorageGateway.llegir_entitats_json(
+                    db, empresa_id, "factures_proveidors"
+                )
+                doc_json = next(
+                    (d for d in docs if isinstance(d, dict) and str(d.get("id") or "") == str(factura.id)),
+                    None,
+                )
+            except Exception:
+                doc_json = None
+
+        if doc_json and isinstance(doc_json.get("linies"), list) and doc_json["linies"]:
+            for lin in doc_json["linies"]:
+                if not isinstance(lin, dict):
+                    continue
+                qty = Decimal(str(lin.get("quantitat") or 0))
+                preu = Decimal(
+                    str(
+                        lin.get("preu")
+                        if lin.get("preu") is not None
+                        else (lin.get("preu_unitari") or 0)
+                    )
+                )
+                dte = max(Decimal("0"), min(Decimal("100"), Decimal(str(lin.get("descompte_percent") or 0))))
+                imp_net = q2(qty * preu * (Decimal("1") - (dte / Decimal("100"))))
+                linies_out.append(
+                    FacturaProveidorLiniaDTO(
+                        referencia=str(lin.get("referencia") or "").strip() or None,
+                        nom=str(lin.get("nom") or lin.get("concepte") or "Línia factura").strip(),
+                        tipus=str(lin.get("tipus") or "MATERIAL").upper(),
+                        quantitat=q2(qty),
+                        preu_unitari=q2(preu),
+                        descompte_percent=q2(dte),
+                        import_net=imp_net,
+                    )
+                )
+            if linies_out:
+                return linies_out
+
+        # 2. Fallback a taula relacional FacturaProveidorLinia
+        rows_lin = (
+            await db.execute(
+                select(FacturaProveidorLinia, Article.referencia_inventari, Article.nom)
+                .outerjoin(Article, FacturaProveidorLinia.article_id == Article.id)
+                .where(
+                    FacturaProveidorLinia.empresa_id == empresa_id,
+                    FacturaProveidorLinia.factura_id == factura.id,
+                )
+            )
+        ).all()
+        for fpl, art_ref, art_nom in rows_lin:
+            qty = Decimal(str(fpl.quantitat or 0))
+            preu = Decimal(str(fpl.preu_unitari or 0))
+            linies_out.append(
+                FacturaProveidorLiniaDTO(
+                    referencia=art_ref,
+                    nom=art_nom or "Article facturat",
+                    tipus="MATERIAL",
+                    quantitat=q2(qty),
+                    preu_unitari=q2(preu),
+                    descompte_percent=Decimal("0.00"),
+                    import_net=q2(qty * preu),
+                )
+            )
+        return linies_out
+
+    @classmethod
+    async def llistar_factures_proveidors(
+        cls,
+        db: AsyncSession,
+        empresa_id: uuid.UUID,
+        *,
+        proveidor_id: Optional[uuid.UUID] = None,
+        estat_pagament: Optional[str] = None,
+    ) -> List[FacturaProveidorResponseDTO]:
+        """Llista totes les factures de proveïdors del tenant amb estat de pagament i línies."""
+        stmt = (
+            select(FacturaProveidor, Proveidor)
+            .join(Proveidor, FacturaProveidor.proveidor_id == Proveidor.id)
+            .where(FacturaProveidor.empresa_id == empresa_id)
+            .order_by(FacturaProveidor.data_factura.desc(), FacturaProveidor.created_at.desc())
+        )
+        if proveidor_id is not None:
+            stmt = stmt.where(FacturaProveidor.proveidor_id == proveidor_id)
+
+        rows = (await db.execute(stmt)).all()
+        if not rows:
+            return []
+
+        json_map: Dict[str, Dict[str, Any]] = {}
+        try:
+            docs_json = await SovereignStorageGateway.llegir_entitats_json(
+                db, empresa_id, "factures_proveidors"
+            )
+            for d in docs_json:
+                if isinstance(d, dict) and d.get("id"):
+                    json_map[str(d["id"])] = d
+        except Exception:
+            json_map = {}
+
+        avui = date.today()
+        filtre = (estat_pagament or "").strip().upper()
+        out: List[FacturaProveidorResponseDTO] = []
+        for fp, prov in rows:
+            linies = await cls.carregar_linies_factura_proveidor(
+                db, empresa_id, fp, json_factures_map=json_map
+            )
+            dto = cls._serialitzar_factura_proveidor_dto(fp, prov, linies, avui=avui)
+            if filtre and filtre != "TOTS":
+                if filtre == "VENCUDA":
+                    if not dto.vencuda:
+                        continue
+                elif dto.estat_pagament != filtre:
+                    continue
+            out.append(dto)
+        return out
+
+    @classmethod
+    async def registrar_pagament_factura_proveidor(
+        cls,
+        db: AsyncSession,
+        empresa_id: uuid.UUID,
+        usuari_id: uuid.UUID,
+        factura_id: uuid.UUID,
+        payload: FacturaProveidorPagamentRequestDTO,
+        *,
+        proveidor_id: Optional[uuid.UUID] = None,
+        rol: str = "BOSS",
+    ) -> FacturaProveidorResponseDTO:
+        """Registra un pagament total, parcial o reversió a PENDENT d'una FacturaProveidor.
+
+        Només les factures de proveïdor es paguen (mai els albarans). Actualitza el disc sobirà
+        i la fitxa 360° del proveïdor perquè `/gestio/proveidors` i `/gestio/comptabilitat`
+        mostrin exactament les mateixes dades.
+        """
+        stmt = (
+            select(FacturaProveidor, Proveidor)
+            .join(Proveidor, FacturaProveidor.proveidor_id == Proveidor.id)
+            .where(
+                FacturaProveidor.id == factura_id,
+                FacturaProveidor.empresa_id == empresa_id,
+            )
+        )
+        if proveidor_id is not None:
+            stmt = stmt.where(FacturaProveidor.proveidor_id == proveidor_id)
+
+        row = (await db.execute(stmt)).first()
+        if not row:
+            raise HTTPException(status_code=404, detail="Factura de proveïdor no trobada.")
+        factura, prov = row
+
+        total_dec = q2(Decimal(str(factura.total or 0)))
+        estat_nou = payload.estat_pagament.strip().upper()
+        import_final: Decimal
+        data_pag: Optional[date]
+
+        if estat_nou == "PAGADA":
+            import_final = q2(payload.import_pagat) if payload.import_pagat is not None else total_dec
+            if total_dec > Decimal("0.00"):
+                if import_final > total_dec:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail="L'import pagat no pot superar el total de la factura.",
+                    )
+                if import_final <= Decimal("0.00"):
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail="Per marcar la factura com a PAGADA cal indicar un import positiu.",
+                    )
+                if import_final < total_dec:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail="Per a pagaments inferiors al total de la factura utilitza l'estat PARCIAL.",
+                    )
+            data_pag = payload.data_pagament_real or date.today()
+            pagada_bool = True
+        elif estat_nou == "PARCIAL":
+            if payload.import_pagat is None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="Cal indicar import_pagat per a un pagament PARCIAL.",
+                )
+            import_final = q2(payload.import_pagat)
+            if import_final <= Decimal("0.00"):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="L'import d'un pagament parcial ha de ser superior a 0.",
+                )
+            if total_dec > Decimal("0.00") and import_final > total_dec:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="L'import pagat no pot superar el total de la factura.",
+                )
+            if total_dec > Decimal("0.00") and import_final == total_dec:
+                estat_nou = "PAGADA"
+                pagada_bool = True
+            else:
+                pagada_bool = False
+            data_pag = payload.data_pagament_real or date.today()
+        else:
+            # PENDENT
+            import_final = q2(payload.import_pagat) if payload.import_pagat is not None else Decimal("0.00")
+            if total_dec > Decimal("0.00") and import_final >= total_dec:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="Si s'ha pagat la totalitat de la factura, utilitza l'estat PAGADA.",
+                )
+            if import_final > Decimal("0.00"):
+                estat_nou = "PARCIAL"
+                data_pag = payload.data_pagament_real or date.today()
+            else:
+                data_pag = None
+            pagada_bool = False
+
+        factura.estat_pagament = estat_nou
+        factura.import_pagat = float(import_final)
+        factura.pagada = pagada_bool
+        factura.data_pagament_real = data_pag
+
+        usuari_id_sif: Optional[uuid.UUID] = None
+        if usuari_id is not None:
+            usuari_id_sif = (
+                await db.execute(
+                    select(Usuari.id).where(
+                        Usuari.id == usuari_id,
+                        Usuari.empresa_id == empresa_id,
+                    )
+                )
+            ).scalar_one_or_none()
+
+        await cls.registrar_esdeveniment_sif(
+            db,
+            empresa_id,
+            usuari_id_sif,
+            "EV-06",
+            f"Registre pagament factura proveïdor {factura.numero_factura} ({prov.rao_social}): "
+            f"{estat_nou} ({import_final} EUR)",
+            dades_event={
+                "factura_proveidor_id": str(factura.id),
+                "proveidor_id": str(prov.id),
+                "usuari_sub": str(usuari_id) if usuari_id else None,
+                "estat_pagament": estat_nou,
+                "import_pagat": str(import_final),
+                "data_pagament_real": data_pag.isoformat() if data_pag else None,
+                "notes": payload.notes,
+            },
+        )
+        await db.commit()
+
+        from app.core.db import set_tenant_context
+        from app.services.proveidors_service import sincronitzar_fitxa_proveidor_disc
+
+        await set_tenant_context(db, str(empresa_id), role=rol)
+        linies = await cls.carregar_linies_factura_proveidor(db, empresa_id, factura)
+        dto = cls._serialitzar_factura_proveidor_dto(factura, prov, linies)
+
+        try:
+            await SovereignStorageGateway.desar_entitat_json(
+                db=db,
+                empresa_id=empresa_id,
+                categoria="factures_proveidors",
+                item_id=str(factura.id),
+                dades={
+                    "id": str(factura.id),
+                    "proveidor_id": str(prov.id),
+                    "proveidor_nom": prov.rao_social,
+                    "proveidor_nif": prov.nif,
+                    "numero_factura": factura.numero_factura,
+                    "data_factura": factura.data_factura.isoformat(),
+                    "data_venciment": factura.data_venciment.isoformat() if factura.data_venciment else None,
+                    "data_pagament_real": data_pag.isoformat() if data_pag else None,
+                    "base_imposable": float(dto.base_imposable),
+                    "quota_iva": float(dto.quota_iva),
+                    "total": float(dto.total),
+                    "import_pagat": float(dto.import_pagat),
+                    "import_pendent": float(dto.import_pendent),
+                    "pagada": dto.pagada,
+                    "estat_pagament": dto.estat_pagament,
+                    "albarans": dto.albarans_vinculats,
+                    "notes_pagament": payload.notes,
+                    "linies": [
+                        {
+                            "referencia": lin.referencia or "",
+                            "nom": lin.nom,
+                            "tipus": lin.tipus,
+                            "quantitat": float(lin.quantitat),
+                            "preu": float(lin.preu_unitari),
+                            "descompte_percent": float(lin.descompte_percent),
+                        }
+                        for lin in linies
+                    ],
+                },
+            )
+            await sincronitzar_fitxa_proveidor_disc(db, empresa_id, prov, rol=rol)
+        except Exception as exc:
+            logger.warning("No s'ha pogut sincronitzar pagament factura proveïdor %s al disc sobirà: %s", factura.id, exc)
+
+        return dto
+
     # --- MILLORA 3: SEMÀFOR DE RISC DE CRÈDIT I BLOQUEIG OPERATIU A CAMP (RF-35, RF-36) ---
     @classmethod
     async def evaluar_risc_client(
@@ -3080,10 +3462,62 @@ class EconomicSuiteService:
                         capital_immobilitzat += q2(estoc_fisic * p_mitja)
 
         # Factures proveïdors i Guardacaixa IVA
-        stmt_fp = select(FacturaProveidor).where(FacturaProveidor.empresa_id == empresa_id)
-        if data_inici_periode is not None:
-            stmt_fp = stmt_fp.where(FacturaProveidor.data_factura >= data_inici_periode)
-        factures_prov = (await db.execute(stmt_fp)).scalars().all()
+        factures_prov_totes = (
+            await db.execute(
+                select(FacturaProveidor).where(FacturaProveidor.empresa_id == empresa_id)
+            )
+        ).scalars().all()
+        factures_prov = [
+            fp
+            for fp in factures_prov_totes
+            if data_inici_periode is None or fp.data_factura >= data_inici_periode
+        ]
+
+        # Resum comptable global de proveïdors (100% consistent amb /gestio/proveidors)
+        # Només les factures són pagables; els albarans sense factura es mostren a part.
+        compres_prov_facturades_eur = Decimal("0.00")
+        pagat_prov_eur = Decimal("0.00")
+        pendent_pag_prov_eur = Decimal("0.00")
+        num_factures_prov_pendents = 0
+        for fp in factures_prov_totes:
+            tot_fp = q2(Decimal(str(fp.total or 0)))
+            pag_fp = q2(Decimal(str(fp.import_pagat or 0)))
+            if fp.pagada or str(fp.estat_pagament or "").upper() == "PAGADA":
+                pag_fp = max(pag_fp, tot_fp)
+            pend_fp = max(Decimal("0.00"), q2(tot_fp - pag_fp))
+            compres_prov_facturades_eur += tot_fp
+            pagat_prov_eur += pag_fp
+            pendent_pag_prov_eur += pend_fp
+            if pend_fp > Decimal("0.01"):
+                num_factures_prov_pendents += 1
+
+        albarans_prov_tots = (
+            await db.execute(
+                select(AlbaraProveidor).where(
+                    AlbaraProveidor.empresa_id == empresa_id,
+                    AlbaraProveidor.estat != "ANULAT",
+                )
+            )
+        ).scalars().all()
+        from app.services.proveidors_service import (
+            _albara_numeros_facturats,
+            estimar_imports_albarans,
+        )
+
+        albarans_ja_fact_set = _albara_numeros_facturats(factures_prov_totes)
+        albarans_sense_fact = [
+            a
+            for a in albarans_prov_tots
+            if (a.numero_albara or "").strip().upper() not in albarans_ja_fact_set
+        ]
+        imports_alb_map = await estimar_imports_albarans(db, empresa_id, albarans_sense_fact)
+        albarans_pendents_facturar_eur = q2(
+            sum(
+                (Decimal(str(imports_alb_map.get(a.id, 0.0))) for a in albarans_sense_fact),
+                Decimal("0.00"),
+            )
+        )
+
         iva_prov_deduible = q2(
             sum(
                 (
@@ -3407,4 +3841,9 @@ class EconomicSuiteService:
             },
             evolucio_12m=evolucio_12m,
             marges_per_vertical=marges_vertical_list,
+            compres_proveidors_facturades_eur=q2(compres_prov_facturades_eur),
+            pagat_proveidors_eur=q2(pagat_prov_eur),
+            pendent_pagament_proveidors_eur=q2(pendent_pag_prov_eur),
+            albarans_pendents_facturar_eur=albarans_pendents_facturar_eur,
+            num_factures_proveidors_pendents=num_factures_prov_pendents,
         )
